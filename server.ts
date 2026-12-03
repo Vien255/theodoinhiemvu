@@ -387,32 +387,205 @@ function checkAuthRateLimit(key: string): boolean {
   return true;
 }
 
-function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+const OWNER_ADMIN_EMAIL = 'hoanganhtuan.xc10@gmail.com';
+const GOOGLE_SECURETOKEN_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
+let cachedFirebaseCfg: { projectId: string; firestoreDatabaseId: string } | null = null;
+function getFirebaseServerConfig(): { projectId: string; firestoreDatabaseId: string } {
+  if (cachedFirebaseCfg) return cachedFirebaseCfg;
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+        projectId?: string;
+        firestoreDatabaseId?: string;
+      };
+      cachedFirebaseCfg = {
+        projectId: String(parsed.projectId || '').trim(),
+        firestoreDatabaseId: String(parsed.firestoreDatabaseId || '(default)').trim(),
+      };
+      return cachedFirebaseCfg;
+    }
+  } catch {
+    // ignore
+  }
+  cachedFirebaseCfg = { projectId: '', firestoreDatabaseId: '(default)' };
+  return cachedFirebaseCfg;
+}
+
+let cachedGoogleCerts: { map: Record<string, string>; expiresAt: number } | null = null;
+async function getSecureTokenCerts(forceRefresh = false): Promise<Record<string, string>> {
+  if (!forceRefresh && cachedGoogleCerts && cachedGoogleCerts.expiresAt > Date.now()) {
+    return cachedGoogleCerts.map;
+  }
+  const res = await fetch(GOOGLE_SECURETOKEN_CERTS_URL);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Firebase public certs (${res.status})`);
+  }
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = /max-age=(\d+)/i.exec(cacheControl);
+  const maxAgeSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
+  const map = (await res.json()) as Record<string, string>;
+  cachedGoogleCerts = { map, expiresAt: Date.now() + maxAgeSec * 1000 };
+  return map;
+}
+
+async function verifyFirebaseUserAccount(idToken: string): Promise<PublicAccount | null> {
+  const { projectId, firestoreDatabaseId } = getFirebaseServerConfig();
+  if (!projectId) return null;
+
+  const segments = idToken.split('.');
+  if (segments.length !== 3) return null;
+  const [headerB64, payloadB64, sigB64] = segments;
+  if (!headerB64 || !payloadB64 || !sigB64) return null;
+
+  try {
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+      return null;
+    }
+
+    let certs = await getSecureTokenCerts(false);
+    let certPem = certs[header.kid];
+    if (!certPem) {
+      certs = await getSecureTokenCerts(true);
+      certPem = certs[header.kid];
+    }
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const sigOk = verifier.verify(certPem, Buffer.from(sigB64, 'base64url'));
+    if (!sigOk) return null;
+
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+      auth_time?: number;
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      payload.aud !== projectId ||
+      payload.iss !== `https://securetoken.google.com/${projectId}` ||
+      typeof payload.sub !== 'string' ||
+      payload.sub.length === 0 ||
+      payload.sub.length > 128 ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= nowSec ||
+      typeof payload.iat !== 'number' ||
+      payload.iat > nowSec + 300 ||
+      payload.email_verified !== true ||
+      typeof payload.email !== 'string'
+    ) {
+      return null;
+    }
+
+    const email = payload.email.trim().toLowerCase();
+    const uid = payload.sub;
+    const nowISO = new Date().toISOString();
+
+    if (email === OWNER_ADMIN_EMAIL) {
+      return {
+        id: uid,
+        phone: '',
+        fullName: String(payload.name || 'Hoàng Anh Tuấn').trim().slice(0, 120),
+        role: 'admin',
+        unitName: 'Đảng ủy xã Hướng Lập',
+        active: true,
+        createdAt: nowISO,
+        updatedAt: nowISO,
+      };
+    }
+
+    // Verify user profile & role directly in Firestore using the caller's Firebase ID token
+    const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      projectId
+    )}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents/users/${encodeURIComponent(
+      uid
+    )}`;
+    const docRes = await fetch(docUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (!docRes.ok) return null;
+
+    const docJson = (await docRes.json()) as {
+      fields?: {
+        active?: { booleanValue?: boolean };
+        role?: { stringValue?: string };
+        fullName?: { stringValue?: string };
+        phone?: { stringValue?: string };
+        unitName?: { stringValue?: string };
+      };
+    };
+    const fields = docJson.fields;
+    if (!fields || fields.active?.booleanValue !== true) {
+      return null;
+    }
+
+    return {
+      id: uid,
+      phone: String(fields.phone?.stringValue || ''),
+      fullName: String(fields.fullName?.stringValue || payload.name || email),
+      role: fields.role?.stringValue === 'admin' ? 'admin' : 'viewer',
+      unitName: String(fields.unitName?.stringValue || ''),
+      active: true,
+      createdAt: nowISO,
+      updatedAt: nowISO,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Vui lòng đăng nhập để thực hiện thao tác này.' });
     return;
   }
   const token = authHeader.slice(7).trim();
+
+  // 1. Check legacy HMAC token if present
   const payload = verifyToken(token);
-  if (!payload) {
-    res.status(401).json({ error: 'Phiên đăng nhập đã hết hạn hoặc không hợp lệ.' });
+  if (payload) {
+    const accounts = readAccounts();
+    const account = accounts.find((a) => a.id === payload.sub);
+    if (account && account.active) {
+      req.authUser = toPublicAccount(account);
+      next();
+      return;
+    }
+  }
+
+  // 2. Verify Firebase ID Token (RS256 + Firestore users/{uid})
+  const firebaseAccount = await verifyFirebaseUserAccount(token);
+  if (firebaseAccount && firebaseAccount.active) {
+    req.authUser = firebaseAccount;
+    next();
     return;
   }
 
-  const accounts = readAccounts();
-  const account = accounts.find((a) => a.id === payload.sub);
-  if (!account || !account.active) {
-    res.status(401).json({ error: 'Tài khoản không tồn tại hoặc đã bị khóa.' });
-    return;
-  }
-
-  req.authUser = toPublicAccount(account);
-  next();
+  res.status(401).json({ error: 'Phiên đăng nhập đã hết hạn hoặc không có quyền truy cập.' });
 }
 
 function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  requireAuth(req, res, () => {
+  void requireAuth(req, res, () => {
     if (!req.authUser || req.authUser.role !== 'admin') {
       res.status(403).json({ error: 'Chỉ quản trị viên mới có quyền thực hiện thao tác này.' });
       return;

@@ -1,0 +1,313 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile and assigned RBAC role in the system.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email",
+          "maxLength": 200
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Display full name",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "phone": {
+          "type": "string",
+          "description": "Contact phone number",
+          "maxLength": 30
+        },
+        "unitName": {
+          "type": "string",
+          "description": "Assigned unit or agency name",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "viewer"],
+          "description": "Application-wide access role"
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether account is active"
+        },
+        "inviteId": {
+          "type": "string",
+          "description": "Deterministic invite key matching accountInvites document ID",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated"
+        }
+      },
+      "required": ["uid", "email", "fullName", "role", "active", "createdAt", "updatedAt"]
+    },
+    "AccountInvite": {
+      "title": "AccountInvite",
+      "description": "Admin-managed invite/allowlist entry keyed by SHA-256 hash of lowercase email.",
+      "type": "object",
+      "properties": {
+        "inviteId": {
+          "type": "string",
+          "description": "SHA-256 hex of lowercase email",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Authorized Google account email",
+          "maxLength": 200
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Full name",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "phone": {
+          "type": "string",
+          "description": "Phone number",
+          "maxLength": 30
+        },
+        "unitName": {
+          "type": "string",
+          "description": "Unit name",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "viewer"],
+          "description": "Assigned role"
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the account is enabled"
+        },
+        "linkedUid": {
+          "type": "string",
+          "description": "Linked Firebase Auth UID after first sign-in",
+          "maxLength": 128
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "Admin UID that created this invite",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated"
+        }
+      },
+      "required": ["inviteId", "email", "fullName", "role", "active", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "WorkspaceTasksDoc": {
+      "title": "WorkspaceTasksDoc",
+      "description": "Shared tasks and reference documents collection document.",
+      "type": "object",
+      "properties": {
+        "tasks": {
+          "type": "array",
+          "description": "List of tracked mission tasks"
+        },
+        "vanban": {
+          "type": "array",
+          "description": "List of reference official documents"
+        },
+        "luuLuc": {
+          "type": "string",
+          "description": "ISO timestamp label of last save",
+          "maxLength": 64
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Admin UID who updated the document",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated"
+        }
+      },
+      "required": ["tasks", "vanban", "luuLuc", "updatedByUid", "updatedAt"]
+    },
+    "WorkspaceSocioEconomicDoc": {
+      "title": "WorkspaceSocioEconomicDoc",
+      "description": "Socio-economic indicators table document.",
+      "type": "object",
+      "properties": {
+        "nam": {
+          "type": "integer",
+          "description": "Target year (e.g. 2027)"
+        },
+        "tieuDe": {
+          "type": "string",
+          "description": "Table title",
+          "maxLength": 260
+        },
+        "capNhatLuc": {
+          "type": "string",
+          "description": "ISO timestamp of last update",
+          "maxLength": 64
+        },
+        "tepNguon": {
+          "type": "string",
+          "description": "Source Word filename if imported",
+          "maxLength": 200
+        },
+        "rows": {
+          "type": "array",
+          "description": "Socio-economic indicator rows"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Admin UID who updated the document",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated"
+        }
+      },
+      "required": ["nam", "tieuDe", "rows", "updatedByUid", "updatedAt"]
+    },
+    "WorkspaceDriveDoc": {
+      "title": "WorkspaceDriveDoc",
+      "description": "Google Drive sync configuration, folder mappings, and scanned files.",
+      "type": "object",
+      "properties": {
+        "driveUrl": {
+          "type": "string",
+          "description": "Root Google Drive folder URL",
+          "maxLength": 500
+        },
+        "customOverrides": {
+          "type": "object",
+          "description": "Manual unit-to-folder overrides"
+        },
+        "discoveredFolders": {
+          "type": "array",
+          "description": "Discovered Drive subfolders"
+        },
+        "driveMappings": {
+          "type": "array",
+          "description": "Unit-to-Drive-folder mapping records"
+        },
+        "scannedFiles": {
+          "type": "array",
+          "description": "Scanned Drive files metadata"
+        },
+        "driveSummary": {
+          "type": "object",
+          "description": "Summary statistics of latest Drive sync"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Admin UID who updated Drive state",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated"
+        }
+      },
+      "required": ["driveUrl", "customOverrides", "discoveredFolders", "driveMappings", "scannedFiles", "updatedByUid", "updatedAt"]
+    },
+    "WorkspaceRosterDoc": {
+      "title": "WorkspaceRosterDoc",
+      "description": "Admin-only directory summary of all managed accounts.",
+      "type": "object",
+      "properties": {
+        "accounts": {
+          "type": "array",
+          "description": "List of account summaries"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Admin UID who updated the roster",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated"
+        }
+      },
+      "required": ["accounts", "updatedByUid", "updatedAt"]
+    },
+    "ConnectionCheck": {
+      "title": "ConnectionCheck",
+      "description": "Public startup connectivity check document.",
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "description": "Connection ping flag"
+        }
+      }
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile and RBAC role keyed by Firebase Auth UID"
+    },
+    "/accountInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/AccountInvite" },
+      "description": "Admin-created Google account authorizations keyed by SHA-256 hash of lowercase email"
+    },
+    "/workspace/tasks": {
+      "schema": { "$ref": "#/entities/WorkspaceTasksDoc" },
+      "description": "Shared tasks and reference documents"
+    },
+    "/workspace/socioEconomic": {
+      "schema": { "$ref": "#/entities/WorkspaceSocioEconomicDoc" },
+      "description": "Shared socio-economic indicators table"
+    },
+    "/workspace/drive": {
+      "schema": { "$ref": "#/entities/WorkspaceDriveDoc" },
+      "description": "Shared Google Drive folder mapping and scan state"
+    },
+    "/workspace/roster": {
+      "schema": { "$ref": "#/entities/WorkspaceRosterDoc" },
+      "description": "Admin-only roster of managed accounts"
+    },
+    "/test/connection": {
+      "schema": { "$ref": "#/entities/ConnectionCheck" },
+      "description": "Startup Firestore connection check path"
+    }
+  }
+}

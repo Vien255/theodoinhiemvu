@@ -18,7 +18,7 @@ import {
 } from 'docx';
 import JSZip from 'jszip';
 import type { SocioEconomicDataset, SocioEconomicIndicator } from '../types/mission';
-import { getAdminToken } from '../services/adminAuth';
+import { getFirebaseIdToken } from '../services/firebaseAuth';
 import { boDau, isoHomNay, ngayTep, p2 } from './missionHelpers';
 
 export const DEFAULT_SOCIO_ECONOMIC_YEAR = 2027;
@@ -592,8 +592,8 @@ export async function parseWordSocioEconomicFile(
     return buildRowsFromTableMatrix(tables, paragraphTexts, currentDataset, name);
   }
 
-  // Fallback to server endpoint for legacy binary .doc (OLE2) if admin token exists
-  const token = getAdminToken();
+  // Fallback to server endpoint for legacy binary .doc (OLE2) if Firebase ID token exists
+  const token = await getFirebaseIdToken();
   if (token && ext === 'doc') {
     const res = await fetch('/api/socio-economic/parse-word', {
       method: 'POST',

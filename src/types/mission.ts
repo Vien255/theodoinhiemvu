@@ -206,6 +206,10 @@ export type AccountRole = 'admin' | 'viewer';
 
 export interface AdminAccount {
   id: string;
+  uid?: string;
+  inviteId?: string;
+  linkedUid?: string;
+  email?: string;
   phone: string;
   fullName: string;
   role: AccountRole;

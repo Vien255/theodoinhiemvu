@@ -11,22 +11,24 @@ import { TaskDetailModal } from './components/TaskDetailModal';
 import { TaskListTab } from './components/TaskListTab';
 import { UpdateLogTab } from './components/UpdateLogTab';
 import {
-  clearAdminToken,
-  fetchAuthStatus,
-  fetchCommuneData,
-  fetchServerAppState,
-  getAdminToken,
-  saveServerDriveState,
-  saveServerSocioEconomic,
-  saveServerTasks,
-} from './services/adminAuth';
-import {
+  appGoogleSignIn,
   clearAccessToken,
+  clearDriveTokenOnly,
   getAccessToken,
+  getFirebaseIdToken,
   googleSignIn,
-  initAuth,
   logout,
+  onAppAuthStateChanged,
 } from './services/firebaseAuth';
+import {
+  ensureInitialWorkspaceSeed,
+  loadCommuneSeedData,
+  resolveAuthorizedUser,
+  saveFirestoreDriveState,
+  saveFirestoreSocioEconomic,
+  saveFirestoreTasks,
+  subscribeWorkspace,
+} from './services/firestoreSync';
 import {
   DEFAULT_DRIVE_FOLDER_URL,
   DriveAuthExpiredError,
@@ -41,7 +43,6 @@ import {
 } from './services/googleDrive';
 import type {
   AdminAccount,
-  AuthStatusResponse,
   CommuneDataset,
   DriveFolderInfo,
   DriveScannedFile,
@@ -66,13 +67,11 @@ import {
 } from './utils/socioEconomic';
 
 const KHOA_TQ = 'theo-doi-nhiem-vu-tinh-uy:pham-vi';
-const KHOA_TASKS = 'theo-doi-nhiem-vu-hl:tasks';
 const KHOA_DRIVE_URL = 'theo-doi-nhiem-vu-hl:drive-url';
 const KHOA_DRIVE_OVERRIDES = 'theo-doi-nhiem-vu-hl:drive-overrides';
 const KHOA_DRIVE_AUTO_SYNC = 'theo-doi-nhiem-vu-hl:drive-auto-sync';
 const KHOA_DRIVE_AUTO_CREATE = 'theo-doi-nhiem-vu-hl:drive-auto-create';
 const KHOA_DRIVE_AUTO_ANALYZE = 'theo-doi-nhiem-vu-hl:drive-auto-analyze';
-const KHOA_DRIVE_CACHE = 'theo-doi-nhiem-vu-hl:drive-cache';
 
 const VALID_TABS: TabId[] = [
   'tong-quan',
@@ -187,12 +186,13 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [todayTick, setTodayTick] = useState(() => new Date());
 
-  // Admin Phone Auth states
-  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  // Firebase Auth & RBAC states
+  const [authReady, setAuthReady] = useState(false);
+  const [authGateError, setAuthGateError] = useState<string | null>(null);
   const [currentAdmin, setCurrentAdmin] = useState<AdminAccount | null>(null);
-
-  // Google Auth & Drive Sync states
   const [authUser, setAuthUser] = useState<User | null>(null);
+
+  // Google Drive Sync states
   const [hasDriveToken, setHasDriveToken] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [isSyncingDrive, setIsSyncingDrive] = useState(false);
@@ -234,6 +234,8 @@ export default function App() {
   const analysisErrorsRef = useRef<Record<string, string>>({});
   const tasksRef = useRef<Task[]>(tasks);
   tasksRef.current = tasks;
+  const vanbanListRef = useRef<VanBanDoc[]>([]);
+  const seededRef = useRef(false);
   const isAdmin = currentAdmin?.role === 'admin';
 
   const notify = useCallback((msg: string) => {
@@ -252,36 +254,72 @@ export default function App() {
     return () => clearInterval(id);
   }, []);
 
-  // Initialize Firebase Auth listener
-  useEffect(() => {
-    const unsubscribe = initAuth(
-      (user) => {
-        setAuthUser(user);
-        setHasDriveToken(true);
-      },
-      (user) => {
-        setAuthUser(user);
-        setHasDriveToken(false);
-      }
-    );
-    return () => unsubscribe();
-  }, []);
-
-  const refreshAuthStatus = useCallback(async () => {
+  const switchTab = useCallback((tab: TabId) => {
+    setActiveTab(tab);
     try {
-      const status = await fetchAuthStatus();
-      setAuthStatus(status);
+      history.replaceState(null, '', `#${tab}`);
     } catch {
-      // ignore if offline
+      // ignore
     }
   }, []);
 
-  // Load auth status on mount (no tracking data is fetched until authenticated)
+  // Listen to Firebase Auth state & resolve authorized RBAC profile
   useEffect(() => {
-    void refreshAuthStatus();
-  }, [refreshAuthStatus]);
+    let active = true;
+    const unsubscribe = onAppAuthStateChanged((user) => {
+      if (!active) return;
+      setAuthUser(user);
+      if (!user) {
+        clearDriveTokenOnly();
+        setHasDriveToken(false);
+        setCurrentAdmin(null);
+        setAuthGateError(null);
+        seededRef.current = false;
+        setAuthReady(true);
+        return;
+      }
 
-  // Fetch protected tracking data only after user signs in
+      void resolveAuthorizedUser(user)
+        .then((res) => {
+          if (!active) return;
+          if (res.authorized) {
+            setCurrentAdmin(res.account);
+            setAuthGateError(null);
+            if (res.account.role === 'admin' && !seededRef.current) {
+              seededRef.current = true;
+              void ensureInitialWorkspaceSeed(res.account.uid || res.account.id).catch((err) => {
+                notify(err instanceof Error ? err.message : 'Không khởi tạo được dữ liệu mẫu.');
+              });
+            }
+          } else {
+            clearDriveTokenOnly();
+            setHasDriveToken(false);
+            setCurrentAdmin(null);
+            setAuthGateError(res.reason);
+          }
+        })
+        .catch((err) => {
+          if (!active) return;
+          clearDriveTokenOnly();
+          setHasDriveToken(false);
+          setCurrentAdmin(null);
+          setAuthGateError(
+            err instanceof Error
+              ? err.message
+              : 'Không xác minh được tài khoản với cơ sở dữ liệu Firebase.'
+          );
+        })
+        .finally(() => {
+          if (active) setAuthReady(true);
+        });
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [notify]);
+
+  // Subscribe to protected Firestore workspace only after authorized user signs in
   useEffect(() => {
     if (!currentAdmin) {
       setLoaded(false);
@@ -293,85 +331,81 @@ export default function App() {
     setLoaded(false);
     setLoadError(false);
 
-    Promise.all([fetchServerAppState(), fetchCommuneData()])
-      .then(([serverState, xh]) => {
-        if (!active) return;
-        let baseTasks = (serverState.tasks || []).map((t) => chuanNgayNV(t as Task));
-        if (baseTasks.length === 0 && !serverState.luuLuc && currentAdmin.role === 'admin') {
-          const legacyLocal = readStorageJson<Task[]>(KHOA_TASKS, []);
-          if (legacyLocal.length > 0) {
-            baseTasks = legacyLocal.map((t) => chuanNgayNV(t));
-            void saveServerTasks(baseTasks).catch(() => {
-              // ignore
-            });
-          }
-        }
-        const mergedMap = new Map<string, Task>();
-        for (const t of baseTasks) mergedMap.set(t.id, t);
+    void loadCommuneSeedData().then((xh) => {
+      if (active) setBaseCommuneData(xh);
+    });
 
+    const unsubscribe = subscribeWorkspace({
+      onTasks: (state) => {
+        if (!active) return;
+        const normalizedTasks = (state.tasks || []).map((t) => chuanNgayNV(t));
+        const mergedMap = new Map<string, Task>();
+        for (const t of normalizedTasks) mergedMap.set(t.id, t);
+
+        const vbList = (state.vanban || []).map((v) => ({
+          ...v,
+          kyHieu: chuanNgayChu(v.kyHieu),
+          trichYeu: typeof v.trichYeu === 'string' ? chuanNgayChu(v.trichYeu) : v.trichYeu,
+        }));
+        vanbanListRef.current = vbList;
         const vbMap: Record<string, VanBanDoc> = {};
-        for (const v of (serverState.vanban || []) as VanBanDoc[]) {
-          const nv = {
-            ...v,
-            kyHieu: chuanNgayChu(v.kyHieu),
-            trichYeu: typeof v.trichYeu === 'string' ? chuanNgayChu(v.trichYeu) : v.trichYeu,
-          };
+        for (const nv of vbList) {
           vbMap[khoaVB(nv.kyHieu)] = nv;
         }
+
         setTasks([...mergedMap.values()]);
         setVanbanMap(vbMap);
-        setSavedAt(serverState.luuLuc || '');
-        setBaseCommuneData(xh);
-
-        if (serverState.driveUrl) setDriveUrl(serverState.driveUrl);
-        if (
-          serverState.customOverrides &&
-          Object.keys(serverState.customOverrides).length > 0
-        ) {
-          setCustomOverrides(serverState.customOverrides);
-        }
-        if (Array.isArray(serverState.discoveredFolders)) {
-          setDiscoveredFolders(serverState.discoveredFolders as DriveFolderInfo[]);
-        }
-        if (Array.isArray(serverState.driveMappings)) {
-          setDriveMappings(serverState.driveMappings as UnitDriveMapping[]);
-        }
-        if (Array.isArray(serverState.scannedFiles)) {
-          const loadedFiles = serverState.scannedFiles as DriveScannedFile[];
-          setScannedFiles(loadedFiles);
-          const hydratedCache: Record<string, DriveDocumentAnalysisResult> = {};
-          for (const sf of loadedFiles) {
-            if (sf && sf.fileId && sf.analyzedAt) {
-              hydratedCache[analysisCacheKey(sf.fileId, sf.modifiedTime)] = {
-                docDate: sf.docDate || '',
-                docDateRaw: sf.docDateRaw || '',
-                docSymbol: sf.docSymbol || '',
-                taskCode: sf.extractedCode || '',
-                extractedDeadline: sf.extractedDeadline || '',
-                extractedDeadlineRaw: '',
-                documentRole: sf.documentRole || 'unknown',
-                summary: sf.aiSummary || '',
-                confidence: 'high',
-                analyzedAt: sf.analyzedAt,
-              };
-            }
-          }
-          analysisCacheRef.current = hydratedCache;
-        }
-        setDriveSummary((serverState.driveSummary as DriveSyncSummary | null) || null);
-        setSocioEconomic(normalizeSocioEconomicDataset(serverState.socioEconomic));
-
+        setSavedAt(state.luuLuc || '');
         setLoaded(true);
-      })
-      .catch(() => {
+        setLoadError(false);
+      },
+      onSocioEconomic: (dataset) => {
+        if (!active) return;
+        setSocioEconomic(normalizeSocioEconomicDataset(dataset));
+      },
+      onDrive: (drive) => {
+        if (!active) return;
+        if (drive.driveUrl) setDriveUrl(drive.driveUrl);
+        setCustomOverrides(drive.customOverrides || {});
+        setDiscoveredFolders(drive.discoveredFolders || []);
+        setDriveMappings(drive.driveMappings || []);
+        const loadedFiles = drive.scannedFiles || [];
+        setScannedFiles(loadedFiles);
+
+        const hydratedCache: Record<string, DriveDocumentAnalysisResult> = {
+          ...analysisCacheRef.current,
+        };
+        for (const sf of loadedFiles) {
+          if (sf && sf.fileId && sf.analyzedAt) {
+            hydratedCache[analysisCacheKey(sf.fileId, sf.modifiedTime)] = {
+              docDate: sf.docDate || '',
+              docDateRaw: sf.docDateRaw || '',
+              docSymbol: sf.docSymbol || '',
+              taskCode: sf.extractedCode || '',
+              extractedDeadline: sf.extractedDeadline || '',
+              extractedDeadlineRaw: '',
+              documentRole: sf.documentRole || 'unknown',
+              summary: sf.aiSummary || '',
+              confidence: 'high',
+              analyzedAt: sf.analyzedAt,
+            };
+          }
+        }
+        analysisCacheRef.current = hydratedCache;
+        setDriveSummary(drive.driveSummary || null);
+      },
+      onError: (err) => {
         if (!active) return;
         setLoadError(true);
-      });
+        notify(err instanceof Error ? err.message : 'Lỗi kết nối kho dữ liệu Firebase.');
+      },
+    });
 
     return () => {
       active = false;
+      unsubscribe();
     };
-  }, [currentAdmin]);
+  }, [currentAdmin?.uid, currentAdmin?.id, notify]);
 
   // Redirect non-admin viewers away from admin-only Drive tab
   useEffect(() => {
@@ -405,21 +439,22 @@ export default function App() {
 
   const persistTasks = useCallback(
     (nextTasks: Task[]) => {
-      if (!isAdmin) return;
+      if (!isAdmin || !currentAdmin) return;
+      const adminUid = currentAdmin.uid || currentAdmin.id;
       setTasks(nextTasks);
       const nowISO = new Date().toISOString();
       setSavedAt(nowISO);
-      if (getAdminToken()) {
-        void saveServerTasks(nextTasks)
-          .then((res) => {
-            if (res.luuLuc) setSavedAt(res.luuLuc);
-          })
-          .catch((err) => {
-            notify(err instanceof Error ? err.message : 'Không lưu được dữ liệu lên máy chủ.');
-          });
-      }
+      void saveFirestoreTasks(adminUid, nextTasks, vanbanListRef.current, nowISO)
+        .then((savedIso) => {
+          if (savedIso) setSavedAt(savedIso);
+        })
+        .catch((err) => {
+          notify(
+            err instanceof Error ? err.message : 'Không lưu được dữ liệu lên Firebase.'
+          );
+        });
     },
-    [isAdmin, notify]
+    [isAdmin, currentAdmin, notify]
   );
 
   const applyTreeAndUpdate = useCallback(
@@ -440,14 +475,17 @@ export default function App() {
       });
 
       tasksRef.current = result.updatedTasks;
+      setTasks(result.updatedTasks);
       setDiscoveredFolders(tree.unitSubfolders);
       setDriveMappings(result.mappings);
       setScannedFiles(result.scannedFiles);
       setDriveSummary(result.summary);
-      persistTasks(result.updatedTasks);
+      const nowISO = new Date().toISOString();
+      setSavedAt(nowISO);
 
-      if (getAdminToken()) {
-        void saveServerDriveState({
+      if (currentAdmin && isAdmin) {
+        const adminUid = currentAdmin.uid || currentAdmin.id;
+        void saveFirestoreDriveState(adminUid, {
           driveUrl,
           customOverrides: overrides,
           discoveredFolders: tree.unitSubfolders,
@@ -455,14 +493,23 @@ export default function App() {
           scannedFiles: result.scannedFiles,
           driveSummary: result.summary,
           tasks: result.updatedTasks,
-        }).catch(() => {
-          // ignore
-        });
+          vanban: vanbanListRef.current,
+        })
+          .then((savedIso) => {
+            if (savedIso) setSavedAt(savedIso);
+          })
+          .catch((err) => {
+            notify(
+              err instanceof Error
+                ? err.message
+                : 'Không lưu được dữ liệu đồng bộ Drive lên Firebase.'
+            );
+          });
       }
 
       return result;
     },
-    [unitNames, driveUrl, persistTasks]
+    [unitNames, driveUrl, currentAdmin, isAdmin, notify]
   );
 
   const analyzeFilesBatch = useCallback(
@@ -473,14 +520,19 @@ export default function App() {
       silent = false
     ) => {
       if (!isAdmin) return;
-      const adminToken = getAdminToken();
-      if (!adminToken) return;
+      const adminToken = await getFirebaseIdToken();
+      if (!adminToken) {
+        if (!silent) {
+          notify('Phiên đăng nhập chưa sẵn sàng để phân tích tài liệu.');
+        }
+        return;
+      }
 
       const driveToken = explicitToken || (await getAccessToken());
       if (!driveToken) {
         setHasDriveToken(false);
         if (!silent) {
-          notify('Vui lòng đăng nhập Google để đọc nội dung tài liệu trên Drive.');
+          notify('Vui lòng kết nối Google Drive để đọc nội dung tài liệu.');
         }
         return;
       }
@@ -585,7 +637,7 @@ export default function App() {
       if (!token) {
         setHasDriveToken(false);
         if (!silent) {
-          notify('Vui lòng đăng nhập Google để đồng bộ minh chứng Drive.');
+          notify('Vui lòng kết nối Google Drive để đồng bộ minh chứng.');
         }
         return;
       }
@@ -654,7 +706,7 @@ export default function App() {
     ]
   );
 
-  // Periodic auto-sync every 5 minutes when authenticated as admin and enabled
+  // Periodic auto-sync every 5 minutes when authenticated as admin with Drive token
   useEffect(() => {
     if (!isAdmin || !hasDriveToken || !autoSyncEnabled) return;
     const id = setInterval(() => {
@@ -662,6 +714,27 @@ export default function App() {
     }, 5 * 60 * 1000);
     return () => clearInterval(id);
   }, [isAdmin, hasDriveToken, autoSyncEnabled, runDriveSync]);
+
+  const handleAppGoogleLogin = useCallback(async () => {
+    try {
+      setAuthGateError(null);
+      await appGoogleSignIn();
+      if (activeTab === 'quan-tri') {
+        switchTab('tong-quan');
+      }
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Đăng nhập Google không thành công. Vui lòng thử lại.';
+      setAuthGateError(msg);
+      notify(msg);
+    }
+  }, [activeTab, switchTab, notify]);
 
   const handleGoogleSignIn = useCallback(async () => {
     setIsLoggingIn(true);
@@ -675,7 +748,7 @@ export default function App() {
       const message =
         err instanceof Error
           ? err.message
-          : 'Đăng nhập Google không thành công. Vui lòng thử lại.';
+          : 'Đăng nhập Google Drive không thành công. Vui lòng thử lại.';
       setDriveSyncError(message);
       notify(message);
     } finally {
@@ -683,24 +756,27 @@ export default function App() {
     }
   }, [runDriveSync, notify]);
 
-  const handleGoogleSignOut = useCallback(async () => {
-    await logout();
-    setAuthUser(null);
+  const handleGoogleSignOut = useCallback(() => {
+    clearDriveTokenOnly();
     setHasDriveToken(false);
-    notify('Đã ngắt kết nối Google Drive.');
+    notify('Đã ngắt phiên kết nối Google Drive (tài khoản đăng nhập ứng dụng vẫn giữ nguyên).');
   }, [notify]);
 
   const handleChangeDriveUrl = useCallback(
     (url: string) => {
-      if (!isAdmin) return;
+      if (!isAdmin || !currentAdmin) return;
       setDriveUrl(url);
       try {
         localStorage.setItem(KHOA_DRIVE_URL, url);
       } catch {
         // ignore
       }
+      const adminUid = currentAdmin.uid || currentAdmin.id;
+      void saveFirestoreDriveState(adminUid, { driveUrl: url }).catch(() => {
+        // ignore
+      });
     },
-    [isAdmin]
+    [isAdmin, currentAdmin]
   );
 
   const handleResetDriveUrl = useCallback(() => {
@@ -757,7 +833,7 @@ export default function App() {
 
   const handleChangeUnitOverride = useCallback(
     (unitName: string, folderId: string) => {
-      if (!isAdmin) return;
+      if (!isAdmin || !currentAdmin) return;
       const next = { ...customOverrides };
       if (folderId) {
         next[unitName] = folderId;
@@ -777,9 +853,14 @@ export default function App() {
           next,
           autoCreateMissingTasks
         );
+      } else {
+        const adminUid = currentAdmin.uid || currentAdmin.id;
+        void saveFirestoreDriveState(adminUid, { customOverrides: next }).catch(() => {
+          // ignore
+        });
       }
     },
-    [isAdmin, customOverrides, applyTreeAndUpdate, autoCreateMissingTasks]
+    [isAdmin, currentAdmin, customOverrides, applyTreeAndUpdate, autoCreateMissingTasks]
   );
 
   const handleAddTask = useCallback(
@@ -849,7 +930,7 @@ export default function App() {
 
   const handleDeleteTasks = useCallback(
     (taskIds: string[]) => {
-      if (!isAdmin || taskIds.length === 0) return;
+      if (!isAdmin || !currentAdmin || taskIds.length === 0) return;
       const idSet = new Set(taskIds.filter(Boolean));
       const removed = tasksRef.current.filter((t) => idSet.has(t.id));
       if (removed.length === 0) return;
@@ -899,21 +980,29 @@ export default function App() {
         setScannedFiles(nextScannedFiles);
         setDriveMappings(nextMappings);
         setDriveSummary(nextSummary);
-        persistTasks(nextTasks);
+        setTasks(nextTasks);
+        const nowISO = new Date().toISOString();
+        setSavedAt(nowISO);
 
-        if (getAdminToken()) {
-          void saveServerDriveState({
-            driveUrl,
-            customOverrides,
-            discoveredFolders,
-            driveMappings: nextMappings,
-            scannedFiles: nextScannedFiles,
-            driveSummary: nextSummary,
-            tasks: nextTasks,
-          }).catch(() => {
-            // ignore
+        const adminUid = currentAdmin.uid || currentAdmin.id;
+        void saveFirestoreDriveState(adminUid, {
+          driveUrl,
+          customOverrides,
+          discoveredFolders,
+          driveMappings: nextMappings,
+          scannedFiles: nextScannedFiles,
+          driveSummary: nextSummary,
+          tasks: nextTasks,
+          vanban: vanbanListRef.current,
+        })
+          .then((savedIso) => {
+            if (savedIso) setSavedAt(savedIso);
+          })
+          .catch((err) => {
+            notify(
+              err instanceof Error ? err.message : 'Không lưu được thay đổi lên Firebase.'
+            );
           });
-        }
       } else {
         persistTasks(nextTasks);
       }
@@ -926,6 +1015,7 @@ export default function App() {
     },
     [
       isAdmin,
+      currentAdmin,
       selectedTaskId,
       scannedFiles,
       driveMappings,
@@ -945,11 +1035,15 @@ export default function App() {
     [handleDeleteTasks]
   );
 
-  const handleAdminLogout = useCallback(() => {
-    clearAdminToken();
+  const handleAdminLogout = useCallback(async () => {
+    await logout();
     setCurrentAdmin(null);
+    setAuthUser(null);
+    setHasDriveToken(false);
+    setAuthGateError(null);
     setTasks([]);
     setVanbanMap({});
+    vanbanListRef.current = [];
     setSavedAt('');
     setBaseCommuneData(null);
     setDiscoveredFolders([]);
@@ -963,20 +1057,12 @@ export default function App() {
     setSelectedNguon('');
     setLoaded(false);
     setLoadError(false);
+    seededRef.current = false;
     lastTreeRef.current = null;
     analysisCacheRef.current = {};
     analysisErrorsRef.current = {};
     notify('Đã đăng xuất khỏi hệ thống.');
   }, [notify]);
-
-  const switchTab = useCallback((tab: TabId) => {
-    setActiveTab(tab);
-    try {
-      history.replaceState(null, '', `#${tab}`);
-    } catch {
-      // ignore
-    }
-  }, []);
 
   const handleChangeNguon = useCallback((nguon: string) => {
     setSelectedNguon(nguon);
@@ -989,12 +1075,13 @@ export default function App() {
 
   const handleSaveSocioEconomic = useCallback(
     async (next: SocioEconomicDataset) => {
-      if (!isAdmin) return;
-      const res = await saveServerSocioEconomic(next);
+      if (!isAdmin || !currentAdmin) return;
+      const adminUid = currentAdmin.uid || currentAdmin.id;
+      const res = await saveFirestoreSocioEconomic(adminUid, next);
       setSocioEconomic(normalizeSocioEconomicDataset(res.socioEconomic));
       if (res.luuLuc) setSavedAt(res.luuLuc);
     },
-    [isAdmin]
+    [isAdmin, currentAdmin]
   );
 
   const handleJumpToList = useCallback(
@@ -1042,22 +1129,25 @@ export default function App() {
               xã Hướng Lập, ngày {p2(todayTick.getDate())} tháng {p2(todayTick.getMonth() + 1)} năm{' '}
               {todayTick.getFullYear()}
             </span>
-            <span className={`dongbo ${loadError ? 'loi' : currentAdmin && loaded ? 'ok' : ''}`} id="dongbo">
+            <span
+              className={`dongbo ${loadError ? 'loi' : currentAdmin && loaded ? 'ok' : ''}`}
+              id="dongbo"
+            >
               <i />
               <span>
-                {!currentAdmin
-                  ? authStatus?.bootstrapRequired
-                    ? 'Chưa khởi tạo quản trị'
-                    : 'Yêu cầu đăng nhập'
-                  : loadError
-                    ? 'Không tải được kho dữ liệu'
-                    : loaded
-                      ? driveSummary
-                        ? `Đã đồng bộ Drive${formattedSavedTime}`
-                        : tasks.length
-                          ? `Đã lưu${formattedSavedTime}`
-                          : 'Chưa có dữ liệu'
-                      : 'Đang kết nối kho dữ liệu…'}
+                {!authReady
+                  ? 'Đang kiểm tra đăng nhập…'
+                  : !currentAdmin
+                    ? 'Yêu cầu đăng nhập Google'
+                    : loadError
+                      ? 'Không tải được kho dữ liệu'
+                      : loaded
+                        ? driveSummary
+                          ? `Đã đồng bộ Drive${formattedSavedTime}`
+                          : tasks.length
+                            ? `Đã đồng bộ Firebase${formattedSavedTime}`
+                            : 'Chưa có dữ liệu'
+                        : 'Đang kết nối kho dữ liệu Firebase…'}
               </span>
             </span>
             {currentAdmin ? (
@@ -1068,22 +1158,21 @@ export default function App() {
                   style={{ fontSize: '12px', color: '#FCE9B8', textDecoration: 'underline' }}
                   onClick={() => switchTab('quan-tri')}
                 >
-                  {isAdmin ? 'Quản trị' : 'Chỉ xem'}: {currentAdmin.fullName} ({currentAdmin.phone})
+                  {isAdmin ? 'Quản trị' : 'Chỉ xem'}: {currentAdmin.fullName} (
+                  {currentAdmin.email || currentAdmin.phone})
                 </button>
                 <button
                   type="button"
                   className="lienket"
                   style={{ fontSize: '12px', color: '#FFF8E8', textDecoration: 'underline' }}
-                  onClick={handleAdminLogout}
+                  onClick={() => void handleAdminLogout()}
                 >
                   Đăng xuất
                 </button>
               </div>
             ) : (
               <span style={{ fontSize: '12px', color: '#FCE9B8' }}>
-                {authStatus?.bootstrapRequired
-                  ? 'Khởi tạo tài khoản quản trị lần đầu'
-                  : 'Đăng nhập để xem nội dung'}
+                Đăng nhập Google để xem nội dung
               </span>
             )}
           </div>
@@ -1179,16 +1268,12 @@ export default function App() {
       <main className="wrap">
         {!currentAdmin ? (
           <AdminTab
-            authStatus={authStatus}
+            authReady={authReady}
+            authGateError={authGateError}
+            pendingEmail={authUser?.email || null}
             currentUser={null}
             unitNames={unitNames}
-            onAuthSuccess={(account) => {
-              setCurrentAdmin(account);
-              if (activeTab === 'quan-tri' || (account.role !== 'admin' && activeTab === 'lien-ket-drive')) {
-                switchTab('tong-quan');
-              }
-            }}
-            onRefreshStatus={refreshAuthStatus}
+            onGoogleLogin={handleAppGoogleLogin}
             onLogout={handleAdminLogout}
             onNotify={notify}
           />
@@ -1281,11 +1366,12 @@ export default function App() {
 
             {activeTab === 'quan-tri' && (
               <AdminTab
-                authStatus={authStatus}
+                authReady={authReady}
+                authGateError={authGateError}
+                pendingEmail={authUser?.email || null}
                 currentUser={currentAdmin}
                 unitNames={unitNames}
-                onAuthSuccess={(account) => setCurrentAdmin(account)}
-                onRefreshStatus={refreshAuthStatus}
+                onGoogleLogin={handleAppGoogleLogin}
                 onLogout={handleAdminLogout}
                 onNotify={notify}
               />

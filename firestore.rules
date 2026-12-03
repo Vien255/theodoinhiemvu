@@ -1,0 +1,249 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email is string;
+    }
+
+    function isBootstrappedOwner() {
+      return isEmailVerified() && request.auth.token.email == 'hoanganhtuan.xc10@gmail.com';
+    }
+
+    function isAdmin() {
+      return isEmailVerified() && (
+        isBootstrappedOwner() || (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true
+        )
+      );
+    }
+
+    function isAuthorizedMember() {
+      return isEmailVerified() && (
+        isBootstrappedOwner() || (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true
+        )
+      );
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'fullName', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'fullName', 'phone', 'unitName', 'role', 'active', 'inviteId', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() > 3 && data.email.size() <= 200 &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 30)) &&
+        (!('unitName' in data) || (data.unitName is string && data.unitName.size() <= 120)) &&
+        (!('inviteId' in data) || isValidId(data.inviteId)) &&
+        data.role in ['admin', 'viewer'] &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAccountInvite(data) {
+      return data.keys().hasAll(['inviteId', 'email', 'fullName', 'role', 'active', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['inviteId', 'email', 'fullName', 'phone', 'unitName', 'role', 'active', 'linkedUid', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        isValidId(data.inviteId) &&
+        data.email is string && data.email.size() > 3 && data.email.size() <= 200 &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 30)) &&
+        (!('unitName' in data) || (data.unitName is string && data.unitName.size() <= 120)) &&
+        (!('linkedUid' in data) || (data.linkedUid is string && data.linkedUid.size() <= 128)) &&
+        data.role in ['admin', 'viewer'] &&
+        data.active is bool &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function inviteMatchesUser(inviteId, email, role, active) {
+      return isValidId(inviteId) &&
+        exists(/databases/$(database)/documents/accountInvites/$(inviteId)) &&
+        get(/databases/$(database)/documents/accountInvites/$(inviteId)).data.email == email &&
+        get(/databases/$(database)/documents/accountInvites/$(inviteId)).data.active == active &&
+        get(/databases/$(database)/documents/accountInvites/$(inviteId)).data.role == role;
+    }
+
+    function isValidWorkspaceTasks(data) {
+      return data.keys().hasAll(['tasks', 'vanban', 'luuLuc', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['tasks', 'vanban', 'luuLuc', 'updatedByUid', 'updatedAt']) &&
+        data.tasks is list && data.tasks.size() <= 1500 && (data.tasks.size() == 0 || data.tasks[0] is map) &&
+        data.vanban is list && data.vanban.size() <= 500 && (data.vanban.size() == 0 || data.vanban[0] is map) &&
+        data.luuLuc is string && data.luuLuc.size() <= 64 &&
+        isValidId(data.updatedByUid) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceSocioEconomic(data) {
+      return data.keys().hasAll(['nam', 'tieuDe', 'rows', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['nam', 'tieuDe', 'capNhatLuc', 'tepNguon', 'rows', 'updatedByUid', 'updatedAt']) &&
+        data.nam is int && data.nam >= 2020 && data.nam <= 2050 &&
+        data.tieuDe is string && data.tieuDe.size() <= 260 &&
+        (!('capNhatLuc' in data) || (data.capNhatLuc is string && data.capNhatLuc.size() <= 64)) &&
+        (!('tepNguon' in data) || (data.tepNguon is string && data.tepNguon.size() <= 200)) &&
+        data.rows is list && data.rows.size() <= 500 && (data.rows.size() == 0 || data.rows[0] is map) &&
+        isValidId(data.updatedByUid) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceDrive(data) {
+      return data.keys().hasAll(['driveUrl', 'customOverrides', 'discoveredFolders', 'driveMappings', 'scannedFiles', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['driveUrl', 'customOverrides', 'discoveredFolders', 'driveMappings', 'scannedFiles', 'driveSummary', 'updatedByUid', 'updatedAt']) &&
+        data.driveUrl is string && data.driveUrl.size() <= 500 &&
+        data.customOverrides is map && data.customOverrides.size() <= 100 &&
+        data.discoveredFolders is list && data.discoveredFolders.size() <= 300 && (data.discoveredFolders.size() == 0 || data.discoveredFolders[0] is map) &&
+        data.driveMappings is list && data.driveMappings.size() <= 300 && (data.driveMappings.size() == 0 || data.driveMappings[0] is map) &&
+        data.scannedFiles is list && data.scannedFiles.size() <= 1500 && (data.scannedFiles.size() == 0 || data.scannedFiles[0] is map) &&
+        (!('driveSummary' in data) || data.driveSummary == null || data.driveSummary is map) &&
+        isValidId(data.updatedByUid) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceRoster(data) {
+      return data.keys().hasAll(['accounts', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['accounts', 'updatedByUid', 'updatedAt']) &&
+        data.accounts is list && data.accounts.size() <= 200 && (data.accounts.size() == 0 || data.accounts[0] is map) &&
+        isValidId(data.updatedByUid) &&
+        data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isEmailVerified() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+
+      allow create: if isEmailVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (request.auth.uid == userId && isBootstrappedOwner() && incoming().email == request.auth.token.email && incoming().role == 'admin' && incoming().active == true) ||
+          (request.auth.uid == userId && incoming().email == request.auth.token.email && ('inviteId' in incoming()) && inviteMatchesUser(incoming().inviteId, request.auth.token.email, incoming().role, true) && incoming().active == true) ||
+          isAdmin()
+        );
+
+      allow update: if isEmailVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            request.auth.uid == userId &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'unitName', 'role', 'active', 'inviteId', 'updatedAt']) &&
+            ('inviteId' in incoming()) &&
+            inviteMatchesUser(incoming().inviteId, request.auth.token.email, incoming().role, incoming().active)
+          ) ||
+          (
+            request.auth.uid == userId &&
+            isBootstrappedOwner() &&
+            incoming().role == 'admin' &&
+            incoming().active == true
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(userId) && request.auth.uid != userId;
+    }
+
+    match /accountInvites/{inviteId} {
+      allow get: if isEmailVerified() && isValidId(inviteId) && (
+        isAdmin() ||
+        (resource != null && existing().email == request.auth.token.email)
+      );
+
+      allow create: if isAdmin() &&
+        isValidId(inviteId) &&
+        isValidAccountInvite(incoming()) &&
+        incoming().inviteId == inviteId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isEmailVerified() &&
+        isValidId(inviteId) &&
+        isValidAccountInvite(incoming()) &&
+        incoming().inviteId == existing().inviteId &&
+        incoming().email == existing().email &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().email == request.auth.token.email &&
+            existing().active == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['linkedUid', 'updatedAt']) &&
+            incoming().linkedUid == request.auth.uid
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(inviteId);
+    }
+
+    match /workspace/roster {
+      allow get: if isAdmin();
+      allow create, update: if isAdmin() &&
+        isValidWorkspaceRoster(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /workspace/tasks {
+      allow get: if isAuthorizedMember();
+      allow create, update: if isAdmin() &&
+        isValidWorkspaceTasks(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /workspace/socioEconomic {
+      allow get: if isAuthorizedMember();
+      allow create, update: if isAdmin() &&
+        isValidWorkspaceSocioEconomic(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /workspace/drive {
+      allow get: if isAuthorizedMember();
+      allow create, update: if isAdmin() &&
+        isValidWorkspaceDrive(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /test/connection {
+      allow get: if true;
+    }
+  }
+}
