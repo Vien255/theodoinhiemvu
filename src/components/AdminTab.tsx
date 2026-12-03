@@ -6,6 +6,7 @@ import {
   createAdminAccount,
   deleteAdminAccount,
   fetchAdminAccounts,
+  isStaticLocalMode,
   loginAdminWithPhone,
   updateAdminAccount,
 } from '../services/adminAuth';
@@ -297,6 +298,8 @@ export function AdminTab({
     }
   };
 
+  const isLocalMode = isStaticLocalMode();
+
   // 1. Unauthenticated gate (must log in to view any tracking content)
   if (!currentUser) {
     if (!authStatus) {
@@ -305,6 +308,13 @@ export function AdminTab({
           <div className="panel auth-gate">
             <div className="than">
               <p className="trong">Đang kiểm tra trạng thái xác thực hệ thống…</p>
+              <button
+                type="button"
+                className="btn nho"
+                onClick={() => void onRefreshStatus()}
+              >
+                Thử lại
+              </button>
             </div>
           </div>
         </section>
@@ -320,6 +330,22 @@ export function AdminTab({
               <span className="chuthich">Thiết lập tài khoản quản trị viên đầu tiên</span>
             </header>
             <div className="than">
+              {isLocalMode && (
+                <div className="admin-inline-confirm" role="note">
+                  <h3>Đang chạy ở chế độ web tĩnh (lưu dữ liệu trên trình duyệt)</h3>
+                  <p>
+                    Trang web hiện chưa kết nối tới máy chủ Node.js (<code>/api/*</code>), nên tài khoản và dữ liệu nhiệm vụ sẽ được lưu trực tiếp trên trình duyệt này. Để đồng bộ dữ liệu chung giữa nhiều máy, hãy triển khai kèm máy chủ Node.js (<code>npm start</code>).
+                  </p>
+                  <button
+                    type="button"
+                    className="btn nho"
+                    onClick={() => void onRefreshStatus()}
+                  >
+                    Thử kết nối lại máy chủ
+                  </button>
+                </div>
+              )}
+
               <p className="auth-gate-lead">
                 Hệ thống chưa có tài khoản nào. Tài khoản quản trị viên này có toàn quyền xem, cập
                 nhật nhiệm vụ, đồng bộ Google Drive và tạo tài khoản chỉ xem hoặc cấp quyền quản
@@ -415,6 +441,22 @@ export function AdminTab({
             <span className="chuthich">Sử dụng số điện thoại đã được cấp tài khoản</span>
           </header>
           <div className="than">
+            {isLocalMode && (
+              <div className="admin-inline-confirm" role="note">
+                <h3>Đang chạy ở chế độ web tĩnh (lưu dữ liệu trên trình duyệt)</h3>
+                <p>
+                  Trang web hiện chưa kết nối tới máy chủ Node.js (<code>/api/*</code>), nên tài khoản đăng nhập là tài khoản được tạo trên trình duyệt này.
+                </p>
+                <button
+                  type="button"
+                  className="btn nho"
+                  onClick={() => void onRefreshStatus()}
+                >
+                  Thử kết nối lại máy chủ
+                </button>
+              </div>
+            )}
+
             <p className="auth-gate-lead">
               Nội dung theo dõi nhiệm vụ chỉ hiển thị cho người dùng đã đăng nhập. Mọi tài khoản được
               cấp đều có thể xem toàn bộ các nhiệm vụ trên hệ thống; chỉ tài khoản quản trị mới được
