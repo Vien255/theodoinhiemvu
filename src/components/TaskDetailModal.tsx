@@ -1,5 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import type { Task, TaskHistoryItem } from '../types/mission';
+import {
+  deleteTaskAssignmentFile,
+  formatFileSize,
+  MAX_TASK_FILE_BYTES,
+  uploadTaskAssignmentFile,
+} from '../services/firestoreSync';
 import {
   CO_QUAN_DAU_MOI,
   LINH_VUC,
@@ -15,24 +21,31 @@ import { StatusPill } from './StatusPill';
 
 interface TaskDetailModalProps {
   task: Task | null;
+  adminUid?: string;
   canEdit?: boolean;
   unitNames?: string[];
   onClose: () => void;
   onUpdateTask?: (updated: Task) => void;
   onDeleteTask?: (taskId: string) => void;
+  onViewAssignmentFile?: (task: Task) => void;
 }
 
 export function TaskDetailModal({
   task,
+  adminUid = '',
   canEdit = false,
   unitNames = [],
   onClose,
   onUpdateTask,
   onDeleteTask,
+  onViewAssignmentFile,
 }: TaskDetailModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [fileError, setFileError] = useState('');
 
   const [noiDung, setNoiDung] = useState('');
   const [nguon, setNguon] = useState('');
@@ -47,6 +60,8 @@ export function TaskDetailModal({
   const [tienDo, setTienDo] = useState(0);
   const [ketQua, setKetQua] = useState('');
   const [ghiChu, setGhiChu] = useState('');
+  const [pendingFile, setPendingFile] = useState<File | null>(null);
+  const [removeExistingFile, setRemoveExistingFile] = useState(false);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -54,6 +69,10 @@ export function TaskDetailModal({
     if (task) {
       setEditing(false);
       setConfirmDelete(false);
+      setSaving(false);
+      setFileError('');
+      setPendingFile(null);
+      setRemoveExistingFile(false);
       setNoiDung(task.noiDung || '');
       setNguon(task.nguon || '');
       setVanBan(task.vanBan || '');
@@ -81,42 +100,83 @@ export function TaskDetailModal({
   const ls = Array.isArray(task.lichSu) ? [...task.lichSu].reverse() : [];
   const nguonOptions = [...new Set(task.nguon ? [...NGUON, task.nguon] : NGUON)];
 
-  const handleSave = () => {
-    if (!onUpdateTask) return;
-    const nowISO = new Date().toISOString();
-    const prevStatus = task.trangThai || 'Đang thực hiện';
-    const nextProgress = trangThai === 'Đã hoàn thành' ? 100 : Math.max(0, Math.min(100, tienDo));
+  const handlePickFile = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    e.target.value = '';
+    if (!file) return;
+    setFileError('');
+    if (file.size <= 0) {
+      setFileError('Tệp văn bản giao nhiệm vụ trống, vui lòng chọn tệp khác.');
+      return;
+    }
+    if (file.size > MAX_TASK_FILE_BYTES) {
+      setFileError(
+        `Tệp "${file.name}" (${formatFileSize(file.size)}) vượt quá giới hạn 700 KB. Vui lòng nén nhẹ tệp PDF/ảnh.`
+      );
+      return;
+    }
+    setPendingFile(file);
+    setRemoveExistingFile(false);
+  };
 
-    const history = Array.isArray(task.lichSu) ? [...task.lichSu] : [];
-    const entry: TaskHistoryItem = {
-      luc: nowISO,
-      tt: trangThai,
-      ttCu: prevStatus !== trangThai ? prevStatus : undefined,
-      td: nextProgress,
-      nd: ketQua.trim() || `Cập nhật thông tin nhiệm vụ ${task.ma}`,
-    };
-    history.push(entry);
+  const handleSave = async () => {
+    if (!onUpdateTask || saving) return;
+    setSaving(true);
+    setFileError('');
 
-    onUpdateTask({
-      ...task,
-      noiDung: noiDung.trim() || task.noiDung,
-      nguon: nguon.trim(),
-      vanBan: vanBan.trim(),
-      linhVuc: linhVuc.trim(),
-      donVi: donVi.trim(),
-      dauMoi: dauMoi.trim() || undefined,
-      phoiHop: phoiHop.trim() || undefined,
-      han: han || undefined,
-      hanGoc: han ? `${han.slice(8, 10)}/${han.slice(5, 7)}/${han.slice(0, 4)}` : task.hanGoc,
-      ngayBanHanh: hopLeISO(ngayBanHanh) ? ngayBanHanh : undefined,
-      trangThai,
-      tienDo: nextProgress,
-      ketQua: ketQua.trim(),
-      ghiChu: ghiChu.trim() || undefined,
-      lichSu: history,
-      capNhat: nowISO,
-    });
-    setEditing(false);
+    try {
+      let nextVbGiaoFile = removeExistingFile ? undefined : task.vbGiaoFile;
+      if (pendingFile) {
+        nextVbGiaoFile = await uploadTaskAssignmentFile(adminUid, pendingFile, task.id);
+      }
+      if ((pendingFile || removeExistingFile) && task.vbGiaoFile?.id) {
+        void deleteTaskAssignmentFile(task.vbGiaoFile.id);
+      }
+
+      const nowISO = new Date().toISOString();
+      const prevStatus = task.trangThai || 'Đang thực hiện';
+      const nextProgress = trangThai === 'Đã hoàn thành' ? 100 : Math.max(0, Math.min(100, tienDo));
+
+      const history = Array.isArray(task.lichSu) ? [...task.lichSu] : [];
+      const entry: TaskHistoryItem = {
+        luc: nowISO,
+        tt: trangThai,
+        ttCu: prevStatus !== trangThai ? prevStatus : undefined,
+        td: nextProgress,
+        nd: ketQua.trim() || `Cập nhật thông tin nhiệm vụ ${task.ma}`,
+      };
+      history.push(entry);
+
+      onUpdateTask({
+        ...task,
+        noiDung: noiDung.trim() || task.noiDung,
+        nguon: nguon.trim(),
+        vanBan: vanBan.trim(),
+        linhVuc: linhVuc.trim(),
+        donVi: donVi.trim(),
+        dauMoi: dauMoi.trim() || undefined,
+        phoiHop: phoiHop.trim() || undefined,
+        han: han || undefined,
+        hanGoc: han ? `${han.slice(8, 10)}/${han.slice(5, 7)}/${han.slice(0, 4)}` : task.hanGoc,
+        ngayBanHanh: hopLeISO(ngayBanHanh) ? ngayBanHanh : undefined,
+        vbGiaoFile: nextVbGiaoFile,
+        trangThai,
+        tienDo: nextProgress,
+        ketQua: ketQua.trim(),
+        ghiChu: ghiChu.trim() || undefined,
+        lichSu: history,
+        capNhat: nowISO,
+      });
+      setPendingFile(null);
+      setRemoveExistingFile(false);
+      setEditing(false);
+    } catch (err) {
+      setFileError(
+        err instanceof Error ? err.message : 'Không lưu được tệp văn bản giao nhiệm vụ.'
+      );
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -227,6 +287,93 @@ export function TaskDetailModal({
               disabled={!editing}
             />
           </label>
+
+          {(task.vbGiaoFile || editing) && (
+            <div className="o day">
+              <span>Tệp văn bản giao nhiệm vụ</span>
+              <div className="vb-upload-box">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".pdf,.docx,.doc,.png,.jpg,.jpeg,.webp,.txt"
+                  style={{ display: 'none' }}
+                  onChange={handlePickFile}
+                />
+                <div className="vb-upload-info">
+                  {pendingFile ? (
+                    <>
+                      <b>{pendingFile.name}</b>
+                      <span className="chuthich">
+                        ({formatFileSize(pendingFile.size)} · tệp mới chờ lưu)
+                      </span>
+                    </>
+                  ) : !removeExistingFile && task.vbGiaoFile ? (
+                    <>
+                      <b>{task.vbGiaoFile.name}</b>
+                      <span className="chuthich">
+                        ({formatFileSize(task.vbGiaoFile.size)} · tải lên{' '}
+                        {gioVN(task.vbGiaoFile.uploadedAt)})
+                      </span>
+                    </>
+                  ) : (
+                    <span className="chuthich">
+                      Chưa có tệp văn bản giao nhiệm vụ đính kèm (tối đa 700 KB)
+                    </span>
+                  )}
+                </div>
+                <div className="vb-upload-actions">
+                  {!removeExistingFile && task.vbGiaoFile && !pendingFile && (
+                    <button
+                      type="button"
+                      className="btn nho chinh"
+                      onClick={() => onViewAssignmentFile?.(task)}
+                    >
+                      Kiểm tra văn bản
+                    </button>
+                  )}
+                  {editing && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn nho"
+                        disabled={saving}
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        {pendingFile || (!removeExistingFile && task.vbGiaoFile)
+                          ? 'Thay tệp khác'
+                          : 'Tải lên văn bản…'}
+                      </button>
+                      {(pendingFile || (!removeExistingFile && task.vbGiaoFile)) && (
+                        <button
+                          type="button"
+                          className="btn nho"
+                          style={{ color: 'var(--st-crit)' }}
+                          disabled={saving}
+                          onClick={() => {
+                            if (pendingFile) {
+                              setPendingFile(null);
+                            } else {
+                              setRemoveExistingFile(true);
+                            }
+                          }}
+                        >
+                          Gỡ tệp
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+              {fileError && (
+                <div className="canhbao" role="alert" style={{ marginTop: '8px', marginBottom: 0 }}>
+                  <span className="bieu" aria-hidden="true">
+                    !
+                  </span>
+                  <p>{fileError}</p>
+                </div>
+              )}
+            </div>
+          )}
 
           <label className="o">
             <span>Lĩnh vực</span>
@@ -510,6 +657,7 @@ export function TaskDetailModal({
               type="button"
               className="btn nho"
               style={{ color: 'var(--st-crit)' }}
+              disabled={saving}
               onClick={() => setConfirmDelete(true)}
             >
               Xóa nhiệm vụ
@@ -518,12 +666,23 @@ export function TaskDetailModal({
               <button
                 type="button"
                 className="btn nho"
-                onClick={() => setEditing(false)}
+                disabled={saving}
+                onClick={() => {
+                  setPendingFile(null);
+                  setRemoveExistingFile(false);
+                  setFileError('');
+                  setEditing(false);
+                }}
               >
                 Hủy
               </button>
-              <button type="button" className="btn chinh" onClick={handleSave}>
-                Lưu thay đổi
+              <button
+                type="button"
+                className="btn chinh"
+                disabled={saving}
+                onClick={() => void handleSave()}
+              >
+                {saving ? 'Đang lưu…' : 'Lưu thay đổi'}
               </button>
             </div>
           </div>

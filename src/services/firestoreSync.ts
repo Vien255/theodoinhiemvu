@@ -1,5 +1,6 @@
 import type { User } from 'firebase/auth';
 import {
+  deleteDoc,
   doc,
   getDoc,
   onSnapshot,
@@ -18,6 +19,7 @@ import type {
   DriveSyncSummary,
   SocioEconomicDataset,
   Task,
+  TaskAssignmentFileMeta,
   UnitDriveMapping,
   VanBanDoc,
 } from '../types/mission';
@@ -884,3 +886,156 @@ export async function deleteFirestoreAccount(
     handleFirestoreError(err, OperationType.DELETE, `accountInvites/${inviteId}`);
   }
 }
+
+export const MAX_TASK_FILE_BYTES = 700 * 1024; // 700 KB raw (~933 KB base64, safe under Firestore 1 MiB limit)
+
+export interface TaskAssignmentFileData extends TaskAssignmentFileMeta {
+  dataBase64: string;
+  taskId?: string;
+}
+
+const taskFileCache = new Map<string, TaskAssignmentFileData>();
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export function inferTaskFileMime(file: File): string {
+  const raw = (file.type || '').trim().toLowerCase();
+  if (raw) return raw.slice(0, 160);
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  if (ext === 'pdf') return 'application/pdf';
+  if (ext === 'docx') {
+    return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  }
+  if (ext === 'doc') return 'application/msword';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'txt') return 'text/plain';
+  return 'application/octet-stream';
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round((bytes / 1024) * 10) / 10} KB`;
+  return `${Math.round((bytes / (1024 * 1024)) * 100) / 100} MB`;
+}
+
+export async function uploadTaskAssignmentFile(
+  adminUid: string,
+  file: File,
+  taskId?: string
+): Promise<TaskAssignmentFileMeta> {
+  if (!file || file.size <= 0) {
+    throw new Error('Tệp văn bản giao nhiệm vụ trống hoặc không hợp lệ.');
+  }
+  if (file.size > MAX_TASK_FILE_BYTES) {
+    throw new Error(
+      `Tệp "${file.name}" (${formatFileSize(file.size)}) vượt quá giới hạn 700 KB để lưu trực tiếp trên Firebase. Vui lòng nén nhẹ tệp PDF/ảnh hoặc tách trang văn bản giao.`
+    );
+  }
+
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const dataBase64 = bytesToBase64(bytes);
+  if (!dataBase64 || dataBase64.length > 1000000) {
+    throw new Error('Dung lượng mã hóa của tệp vượt quá giới hạn cho phép của Firebase.');
+  }
+
+  const fileId = `tf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const name = file.name.trim().slice(0, 240) || 'van-ban-giao';
+  const mimeType = inferTaskFileMime(file);
+  const size = bytes.byteLength;
+  const uploadedAt = new Date().toISOString();
+  const path = `taskFiles/${fileId}`;
+
+  try {
+    const payload: Record<string, unknown> = {
+      fileId,
+      name,
+      mimeType,
+      size,
+      dataBase64,
+      createdByUid: adminUid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (taskId) {
+      payload.taskId = taskId.slice(0, 128);
+    }
+
+    await setDoc(doc(db, 'taskFiles', fileId), payload);
+
+    const record: TaskAssignmentFileData = {
+      id: fileId,
+      name,
+      mimeType,
+      size,
+      uploadedAt,
+      dataBase64,
+      taskId,
+    };
+    taskFileCache.set(fileId, record);
+
+    return {
+      id: fileId,
+      name,
+      mimeType,
+      size,
+      uploadedAt,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function getTaskAssignmentFile(
+  meta: TaskAssignmentFileMeta
+): Promise<TaskAssignmentFileData> {
+  const cached = taskFileCache.get(meta.id);
+  if (cached) return cached;
+
+  const path = `taskFiles/${meta.id}`;
+  try {
+    const snap = await getDoc(doc(db, 'taskFiles', meta.id));
+    if (!snap.exists()) {
+      throw new Error(`Không tìm thấy tệp "${meta.name}" trên kho lưu trữ Firebase.`);
+    }
+    const d = snap.data();
+    const record: TaskAssignmentFileData = {
+      id: String(d.fileId || meta.id),
+      name: String(d.name || meta.name),
+      mimeType: String(d.mimeType || meta.mimeType),
+      size: Number(d.size || meta.size || 0),
+      uploadedAt: tsToIso(d.updatedAt || d.createdAt || meta.uploadedAt),
+      dataBase64: String(d.dataBase64 || ''),
+      taskId: typeof d.taskId === 'string' ? d.taskId : undefined,
+    };
+    taskFileCache.set(meta.id, record);
+    return record;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Không tìm thấy tệp')) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function deleteTaskAssignmentFile(fileId: string): Promise<void> {
+  if (!fileId) return;
+  taskFileCache.delete(fileId);
+  try {
+    await deleteDoc(doc(db, 'taskFiles', fileId));
+  } catch {
+    // non-fatal cleanup error
+  }
+}
+

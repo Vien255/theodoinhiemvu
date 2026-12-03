@@ -1,3 +1,11 @@
+export interface TaskAssignmentFileMeta {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  uploadedAt: string;
+}
+
 export interface TaskHistoryItem {
   luc: string;
   nd?: string;
@@ -104,6 +112,7 @@ export interface Task {
   chuTriUB?: string;
   dauMoi?: string;
   vbPhanCong?: string;
+  vbGiaoFile?: TaskAssignmentFileMeta;
   trangThai: string;
   tienDo?: number;
   ketQua?: string;

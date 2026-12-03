@@ -1,16 +1,29 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import type { Task } from '../types/mission';
+import {
+  formatFileSize,
+  MAX_TASK_FILE_BYTES,
+  uploadTaskAssignmentFile,
+} from '../services/firestoreSync';
 import { CO_QUAN_DAU_MOI, LINH_VUC, NGUON } from '../utils/missionHelpers';
 
 interface AddTaskModalProps {
   open: boolean;
+  adminUid: string;
   unitNames: string[];
   onClose: () => void;
   onSave: (task: Task) => void;
 }
 
-export function AddTaskModal({ open, unitNames, onClose, onSave }: AddTaskModalProps) {
+export function AddTaskModal({
+  open,
+  adminUid,
+  unitNames,
+  onClose,
+  onSave,
+}: AddTaskModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [ma, setMa] = useState('');
   const [noiDung, setNoiDung] = useState('');
@@ -22,6 +35,8 @@ export function AddTaskModal({ open, unitNames, onClose, onSave }: AddTaskModalP
   const [phoiHop, setPhoiHop] = useState('');
   const [han, setHan] = useState('');
   const [ghiChu, setGhiChu] = useState('');
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -38,8 +53,32 @@ export function AddTaskModal({ open, unitNames, onClose, onSave }: AddTaskModalP
 
   const nguonChoices = [...new Set(['Ban Thường vụ Đảng ủy', ...NGUON])];
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    e.target.value = '';
+    if (!file) return;
+    setError('');
+    if (file.size <= 0) {
+      setError('Tệp văn bản giao nhiệm vụ trống, vui lòng chọn tệp khác.');
+      return;
+    }
+    if (file.size > MAX_TASK_FILE_BYTES) {
+      setError(
+        `Tệp "${file.name}" (${formatFileSize(file.size)}) vượt quá giới hạn 700 KB. Vui lòng nén nhẹ tệp PDF/ảnh trước khi tải lên.`
+      );
+      return;
+    }
+    setSelectedFile(file);
+    if (!vanBan.trim()) {
+      const baseName = file.name.replace(/\.[^/.]+$/, '').replace(/[_]+/g, ' ').trim();
+      if (baseName) setVanBan(baseName);
+    }
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (saving) return;
+
     const cleanMa = ma.trim().toUpperCase();
     const cleanNoiDung = noiDung.trim();
     if (!cleanMa) {
@@ -51,44 +90,65 @@ export function AddTaskModal({ open, unitNames, onClose, onSave }: AddTaskModalP
       return;
     }
 
-    const nowISO = new Date().toISOString();
-    const newTask: Task = {
-      id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      ma: cleanMa,
-      nguon: nguon.trim(),
-      vanBan: vanBan.trim(),
-      linhVuc: linhVuc.trim(),
-      noiDung: cleanNoiDung,
-      donVi: donVi.trim(),
-      dauMoi: dauMoi.trim() || undefined,
-      phoiHop: phoiHop.trim() || undefined,
-      han: han || undefined,
-      hanGoc: han ? `${han.slice(8, 10)}/${han.slice(5, 7)}/${han.slice(0, 4)}` : undefined,
-      trangThai: 'Đang thực hiện',
-      tienDo: 0,
-      ketQua: '',
-      ghiChu: ghiChu.trim() || undefined,
-      lichSu: [
-        {
-          luc: nowISO,
-          tt: 'Đang thực hiện',
-          td: 0,
-          nd: `Tạo mới nhiệm vụ ${cleanMa} (${donVi.trim() || 'chưa rõ đơn vị'})`,
-        },
-      ],
-      taoLuc: nowISO,
-      capNhat: nowISO,
-    };
+    setSaving(true);
+    setError('');
+    try {
+      const taskId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const vbGiaoFile = selectedFile
+        ? await uploadTaskAssignmentFile(adminUid, selectedFile, taskId)
+        : undefined;
 
-    onSave(newTask);
-    setMa('');
-    setNoiDung('');
-    setVanBan('');
-    setDauMoi('');
-    setPhoiHop('');
-    setHan('');
-    setGhiChu('');
-    onClose();
+      const nowISO = new Date().toISOString();
+      const newTask: Task = {
+        id: taskId,
+        ma: cleanMa,
+        nguon: nguon.trim(),
+        vanBan: vanBan.trim(),
+        linhVuc: linhVuc.trim(),
+        noiDung: cleanNoiDung,
+        donVi: donVi.trim(),
+        dauMoi: dauMoi.trim() || undefined,
+        phoiHop: phoiHop.trim() || undefined,
+        han: han || undefined,
+        hanGoc: han ? `${han.slice(8, 10)}/${han.slice(5, 7)}/${han.slice(0, 4)}` : undefined,
+        vbGiaoFile,
+        trangThai: 'Đang thực hiện',
+        tienDo: 0,
+        ketQua: '',
+        ghiChu: ghiChu.trim() || undefined,
+        lichSu: [
+          {
+            luc: nowISO,
+            tt: 'Đang thực hiện',
+            td: 0,
+            nd: `Tạo mới nhiệm vụ ${cleanMa} (${donVi.trim() || 'chưa rõ đơn vị'})${
+              vbGiaoFile ? ` · đính kèm VB giao: ${vbGiaoFile.name}` : ''
+            }`,
+          },
+        ],
+        taoLuc: nowISO,
+        capNhat: nowISO,
+      };
+
+      onSave(newTask);
+      setMa('');
+      setNoiDung('');
+      setVanBan('');
+      setDauMoi('');
+      setPhoiHop('');
+      setHan('');
+      setGhiChu('');
+      setSelectedFile(null);
+      onClose();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Không tải lên được tệp văn bản giao nhiệm vụ.'
+      );
+    } finally {
+      setSaving(false);
+    }
   };
 
   if (!open) {
@@ -102,16 +162,16 @@ export function AddTaskModal({ open, unitNames, onClose, onSave }: AddTaskModalP
       aria-labelledby="dlg-them-tieude"
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        if (!saving) onClose();
       }}
       onClick={(e) => {
-        if (e.target === dialogRef.current) onClose();
+        if (e.target === dialogRef.current && !saving) onClose();
       }}
     >
-      <form onSubmit={handleSubmit}>
+      <form onSubmit={(e) => void handleSubmit(e)}>
         <div className="dlg-dau">
           <h2 id="dlg-them-tieude">Thêm nhiệm vụ mới</h2>
-          <button type="button" className="btn nho" onClick={onClose}>
+          <button type="button" className="btn nho" disabled={saving} onClick={onClose}>
             Đóng
           </button>
         </div>
@@ -205,6 +265,52 @@ export function AddTaskModal({ open, unitNames, onClose, onSave }: AddTaskModalP
             </select>
           </label>
 
+          <div className="o day">
+            <span>Tệp văn bản giao nhiệm vụ (để kiểm tra, đối chiếu)</span>
+            <div className="vb-upload-box">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".pdf,.docx,.doc,.png,.jpg,.jpeg,.webp,.txt"
+                style={{ display: 'none' }}
+                onChange={handleFileChange}
+              />
+              <div className="vb-upload-info">
+                {selectedFile ? (
+                  <>
+                    <b>{selectedFile.name}</b>
+                    <span className="chuthich">({formatFileSize(selectedFile.size)})</span>
+                  </>
+                ) : (
+                  <span className="chuthich">
+                    Hỗ trợ PDF, Word (.docx, .doc), ảnh chụp văn bản (PNG/JPG) hoặc TXT — tối đa
+                    700 KB
+                  </span>
+                )}
+              </div>
+              <div className="vb-upload-actions">
+                <button
+                  type="button"
+                  className="btn nho"
+                  disabled={saving}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {selectedFile ? 'Đổi tệp khác' : 'Chọn tệp văn bản…'}
+                </button>
+                {selectedFile ? (
+                  <button
+                    type="button"
+                    className="btn nho"
+                    disabled={saving}
+                    onClick={() => setSelectedFile(null)}
+                  >
+                    Bỏ tệp
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </div>
+
           <label className="o">
             <span>Tên cơ quan đầu mối</span>
             <select value={dauMoi} onChange={(e) => setDauMoi(e.target.value)}>
@@ -244,11 +350,11 @@ export function AddTaskModal({ open, unitNames, onClose, onSave }: AddTaskModalP
             sẽ tự động cập nhật nhiệm vụ này.
           </span>
           <div style={{ marginLeft: 'auto', display: 'flex', gap: '8px' }}>
-            <button type="button" className="btn nho" onClick={onClose}>
+            <button type="button" className="btn nho" disabled={saving} onClick={onClose}>
               Hủy
             </button>
-            <button type="submit" className="btn chinh">
-              Lưu nhiệm vụ
+            <button type="submit" className="btn chinh" disabled={saving}>
+              {saving ? 'Đang tải tệp & lưu…' : 'Lưu nhiệm vụ'}
             </button>
           </div>
         </div>

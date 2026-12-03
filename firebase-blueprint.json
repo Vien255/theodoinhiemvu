@@ -268,6 +268,62 @@
       },
       "required": ["accounts", "updatedByUid", "updatedAt"]
     },
+    "TaskAssignmentFileDoc": {
+      "title": "TaskAssignmentFileDoc",
+      "description": "Uploaded assignment document file attached to a task for inspection.",
+      "type": "object",
+      "properties": {
+        "fileId": {
+          "type": "string",
+          "description": "Document ID matching /taskFiles/{fileId}",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Original uploaded filename",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "File MIME type",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "size": {
+          "type": "integer",
+          "description": "Original byte size (max 700 KB)"
+        },
+        "dataBase64": {
+          "type": "string",
+          "description": "Base64-encoded file payload",
+          "maxLength": 1000000
+        },
+        "taskId": {
+          "type": "string",
+          "description": "Associated task ID",
+          "maxLength": 128
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "Admin UID who uploaded the file",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when uploaded"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated"
+        }
+      },
+      "required": ["fileId", "name", "mimeType", "size", "dataBase64", "createdByUid", "createdAt", "updatedAt"]
+    },
     "ConnectionCheck": {
       "title": "ConnectionCheck",
       "description": "Public startup connectivity check document.",
@@ -304,6 +360,10 @@
     "/workspace/roster": {
       "schema": { "$ref": "#/entities/WorkspaceRosterDoc" },
       "description": "Admin-only roster of managed accounts"
+    },
+    "/taskFiles/{fileId}": {
+      "schema": { "$ref": "#/entities/TaskAssignmentFileDoc" },
+      "description": "Uploaded assignment document files attached to individual tasks"
     },
     "/test/connection": {
       "schema": { "$ref": "#/entities/ConnectionCheck" },

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { AddTaskModal } from './components/AddTaskModal';
 import { AdminTab } from './components/AdminTab';
+import { AssignmentDocViewerModal } from './components/AssignmentDocViewerModal';
 import { CommuneRankingTab } from './components/CommuneRankingTab';
 import { DriveSyncTab } from './components/DriveSyncTab';
 import { FloatingTooltip } from './components/FloatingTooltip';
@@ -21,6 +22,7 @@ import {
   onAppAuthStateChanged,
 } from './services/firebaseAuth';
 import {
+  deleteTaskAssignmentFile,
   ensureInitialWorkspaceSeed,
   loadCommuneSeedData,
   resolveAuthorizedUser,
@@ -182,6 +184,7 @@ export default function App() {
   }));
 
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [viewingDocTaskId, setViewingDocTaskId] = useState<string | null>(null);
   const [addTaskOpen, setAddTaskOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [todayTick, setTodayTick] = useState(() => new Date());
@@ -939,6 +942,14 @@ export default function App() {
       if (selectedTaskId && idSet.has(selectedTaskId)) {
         setSelectedTaskId(null);
       }
+      if (viewingDocTaskId && idSet.has(viewingDocTaskId)) {
+        setViewingDocTaskId(null);
+      }
+      for (const rem of removed) {
+        if (rem.vbGiaoFile?.id) {
+          void deleteTaskAssignmentFile(rem.vbGiaoFile.id);
+        }
+      }
 
       const hasAffectedDriveFiles = scannedFiles.some(
         (f) => f.matchedTaskId && idSet.has(f.matchedTaskId)
@@ -1017,6 +1028,7 @@ export default function App() {
       isAdmin,
       currentAdmin,
       selectedTaskId,
+      viewingDocTaskId,
       scannedFiles,
       driveMappings,
       driveSummary,
@@ -1052,6 +1064,7 @@ export default function App() {
     setDriveSummary(null);
     setSocioEconomic(createDefaultSocioEconomicDataset());
     setSelectedTaskId(null);
+    setViewingDocTaskId(null);
     setAddTaskOpen(false);
     setFilters(EMPTY_FILTERS);
     setSelectedNguon('');
@@ -1100,6 +1113,11 @@ export default function App() {
   const selectedTask = useMemo(
     () => (selectedTaskId ? tasks.find((t) => t.id === selectedTaskId) || null : null),
     [tasks, selectedTaskId]
+  );
+
+  const viewingDocTask = useMemo(
+    () => (viewingDocTaskId ? tasks.find((t) => t.id === viewingDocTaskId) || null : null),
+    [tasks, viewingDocTaskId]
   );
 
   const formattedSavedTime = useMemo(() => {
@@ -1301,6 +1319,7 @@ export default function App() {
                 onChangeFilters={setFilters}
                 onClearFilters={() => setFilters(EMPTY_FILTERS)}
                 onSelectTask={setSelectedTaskId}
+                onViewAssignmentFile={(t) => setViewingDocTaskId(t.id)}
                 onNotify={notify}
                 onOpenAddTask={() => isAdmin && setAddTaskOpen(true)}
                 onDeleteTask={handleDeleteTask}
@@ -1392,15 +1411,22 @@ export default function App() {
         <>
           <TaskDetailModal
             task={selectedTask}
+            adminUid={currentAdmin.uid || currentAdmin.id}
             canEdit={isAdmin}
             unitNames={unitNames}
             onClose={() => setSelectedTaskId(null)}
             onUpdateTask={handleUpdateTask}
             onDeleteTask={handleDeleteTask}
+            onViewAssignmentFile={(t) => setViewingDocTaskId(t.id)}
+          />
+          <AssignmentDocViewerModal
+            task={viewingDocTask}
+            onClose={() => setViewingDocTaskId(null)}
           />
           {isAdmin && (
             <AddTaskModal
               open={addTaskOpen}
+              adminUid={currentAdmin.uid || currentAdmin.id}
               unitNames={unitNames}
               onClose={() => setAddTaskOpen(false)}
               onSave={handleAddTask}
