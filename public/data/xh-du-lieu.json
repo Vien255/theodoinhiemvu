@@ -1,0 +1,88 @@
+{
+  "moc": "",
+  "rows": [
+    {
+      "hang": 1,
+      "xa": "Ủy ban nhân dân xã",
+      "loai": "Khối chính quyền",
+      "giao": 0,
+      "ht": 0,
+      "ht_tre": 0,
+      "dth": 0,
+      "qh": 0,
+      "tl": 0,
+      "diem": 0,
+      "qh_ngay": 0,
+      "tre_ngay": 0,
+      "xep_loai": ""
+    },
+    {
+      "hang": 2,
+      "xa": "Ủy ban MTTQ Việt Nam xã",
+      "loai": "Mặt trận - Đoàn thể",
+      "giao": 0,
+      "ht": 0,
+      "ht_tre": 0,
+      "dth": 0,
+      "qh": 0,
+      "tl": 0,
+      "diem": 0,
+      "qh_ngay": 0,
+      "tre_ngay": 0,
+      "xep_loai": ""
+    },
+    {
+      "hang": 3,
+      "xa": "Văn phòng Đảng ủy",
+      "loai": "Cơ quan tham mưu, giúp việc Đảng ủy",
+      "giao": 0,
+      "ht": 0,
+      "ht_tre": 0,
+      "dth": 0,
+      "qh": 0,
+      "tl": 0,
+      "diem": 0,
+      "qh_ngay": 0,
+      "tre_ngay": 0,
+      "xep_loai": ""
+    },
+    {
+      "hang": 4,
+      "xa": "Ban Xây dựng Đảng",
+      "loai": "Cơ quan tham mưu, giúp việc Đảng ủy",
+      "giao": 0,
+      "ht": 0,
+      "ht_tre": 0,
+      "dth": 0,
+      "qh": 0,
+      "tl": 0,
+      "diem": 0,
+      "qh_ngay": 0,
+      "tre_ngay": 0,
+      "xep_loai": ""
+    },
+    {
+      "hang": 5,
+      "xa": "Ủy ban kiểm tra Đảng ủy",
+      "loai": "Cơ quan tham mưu, giúp việc Đảng ủy",
+      "giao": 0,
+      "ht": 0,
+      "ht_tre": 0,
+      "dth": 0,
+      "qh": 0,
+      "tl": 0,
+      "diem": 0,
+      "qh_ngay": 0,
+      "tre_ngay": 0,
+      "xep_loai": ""
+    }
+  ],
+  "nv": {},
+  "ds": {
+    "Ủy ban nhân dân xã": { "ht": [], "tre": [], "dth": [], "qh": [] },
+    "Ủy ban MTTQ Việt Nam xã": { "ht": [], "tre": [], "dth": [], "qh": [] },
+    "Văn phòng Đảng ủy": { "ht": [], "tre": [], "dth": [], "qh": [] },
+    "Ban Xây dựng Đảng": { "ht": [], "tre": [], "dth": [], "qh": [] },
+    "Ủy ban kiểm tra Đảng ủy": { "ht": [], "tre": [], "dth": [], "qh": [] }
+  }
+}

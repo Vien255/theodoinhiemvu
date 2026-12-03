@@ -1,0 +1,8 @@
+{
+  "name": "Theo dõi nhiệm vụ Đảng ủy xã Hướng Lập",
+  "description": "Hệ thống theo dõi, đôn đốc thực hiện nhiệm vụ do Ban Thường vụ Tỉnh ủy Quảng Trị, Ban Thường vụ Đảng ủy xã giao.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

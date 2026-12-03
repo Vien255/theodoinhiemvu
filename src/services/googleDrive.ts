@@ -1,0 +1,1072 @@
+import type {
+  CommuneDataset,
+  CommuneRow,
+  CommuneTaskDetail,
+  DriveEvidenceItem,
+  DriveFolderInfo,
+  DriveScannedFile,
+  DriveSyncSummary,
+  Task,
+  TaskHistoryItem,
+  UnitDriveMapping,
+} from '../types/mission';
+import {
+  boDau,
+  diffDaysISO,
+  hopLeISO,
+  isoHomNay,
+  ngayVN,
+  p2,
+  tachDV,
+  tinhTrang,
+} from '../utils/missionHelpers';
+
+export const DEFAULT_DRIVE_FOLDER_URL =
+  'https://drive.google.com/drive/folders/1smkgJn6tyCEofjvdfMqsdm7R31PlaU6a?usp=sharing';
+export const DEFAULT_DRIVE_FOLDER_ID = '1smkgJn6tyCEofjvdfMqsdm7R31PlaU6a';
+
+const FOLDER_MIME = 'application/vnd.google-apps.folder';
+const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
+
+interface RawDriveFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  webViewLink?: string;
+  modifiedTime?: string;
+  createdTime?: string;
+  parents?: string[];
+  shortcutDetails?: {
+    targetId?: string;
+    targetMimeType?: string;
+  };
+}
+
+export class DriveAuthExpiredError extends Error {
+  constructor(message = 'Phiên truy cập Google Drive đã hết hạn. Vui lòng đăng nhập lại.') {
+    super(message);
+    this.name = 'DriveAuthExpiredError';
+  }
+}
+
+export interface DriveDocumentAnalysisResult {
+  docDate: string;
+  docDateRaw: string;
+  docSymbol: string;
+  taskCode: string;
+  extractedDeadline: string;
+  extractedDeadlineRaw: string;
+  documentRole: 'evidence' | 'assignment' | 'unknown';
+  summary: string;
+  confidence: 'high' | 'medium' | 'low';
+  analyzedAt: string;
+}
+
+export function analysisCacheKey(fileId: string, modifiedTime?: string): string {
+  return `${fileId}:${modifiedTime || ''}`;
+}
+
+const GOOGLE_DOC_MIME = 'application/vnd.google-apps.document';
+const GOOGLE_SLIDE_MIME = 'application/vnd.google-apps.presentation';
+const GOOGLE_SHEET_MIME = 'application/vnd.google-apps.spreadsheet';
+const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const DIRECT_ANALYZABLE_MIMES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'text/plain',
+  'text/csv',
+  'text/html',
+  DOCX_MIME,
+]);
+
+export function isDriveFileAnalyzable(mimeType?: string): boolean {
+  const m = String(mimeType || '').toLowerCase();
+  return (
+    m === GOOGLE_DOC_MIME ||
+    m === GOOGLE_SLIDE_MIME ||
+    m === GOOGLE_SHEET_MIME ||
+    DIRECT_ANALYZABLE_MIMES.has(m)
+  );
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export async function analyzeDriveFileWithAI(options: {
+  accessToken: string;
+  adminToken: string;
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  knownCodes?: string[];
+}): Promise<DriveDocumentAnalysisResult> {
+  const { accessToken, adminToken, fileId, fileName, mimeType, knownCodes = [] } = options;
+  const normalizedMime = String(mimeType || '').toLowerCase();
+
+  let downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+    fileId
+  )}?alt=media&supportsAllDrives=true`;
+  let targetMime = normalizedMime;
+
+  if (normalizedMime === GOOGLE_DOC_MIME || normalizedMime === GOOGLE_SLIDE_MIME) {
+    targetMime = 'application/pdf';
+    downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+      fileId
+    )}/export?mimeType=${encodeURIComponent(targetMime)}`;
+  } else if (normalizedMime === GOOGLE_SHEET_MIME) {
+    targetMime = 'text/csv';
+    downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+      fileId
+    )}/export?mimeType=${encodeURIComponent(targetMime)}`;
+  } else if (!DIRECT_ANALYZABLE_MIMES.has(normalizedMime)) {
+    throw new Error(`Định dạng tệp "${fileName}" chưa hỗ trợ phân tích nội dung.`);
+  }
+
+  const driveRes = await fetch(downloadUrl, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (driveRes.status === 401) {
+    throw new DriveAuthExpiredError();
+  }
+  if (!driveRes.ok) {
+    let detail = '';
+    try {
+      const errJson = (await driveRes.json()) as { error?: { message?: string } };
+      detail = errJson?.error?.message || '';
+    } catch {
+      // ignore
+    }
+    throw new Error(detail || `Không tải được nội dung tệp từ Google Drive (${driveRes.status}).`);
+  }
+
+  const maxBytes = 15 * 1024 * 1024;
+  let payload: Record<string, unknown>;
+  if (targetMime === 'text/plain' || targetMime === 'text/csv' || targetMime === 'text/html') {
+    const textContent = await driveRes.text();
+    payload = {
+      fileName,
+      mimeType: targetMime,
+      textContent: textContent.slice(0, 80000),
+      knownCodes: knownCodes.slice(0, 150),
+    };
+  } else {
+    const buf = await driveRes.arrayBuffer();
+    if (buf.byteLength === 0) {
+      throw new Error(`Tệp "${fileName}" trống, không có nội dung.`);
+    }
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`Tệp "${fileName}" vượt quá giới hạn 15MB để phân tích nội dung.`);
+    }
+    payload = {
+      fileName,
+      mimeType: targetMime,
+      base64Data: arrayBufferToBase64(buf),
+      knownCodes: knownCodes.slice(0, 150),
+    };
+  }
+
+  const apiRes = await fetch('/api/drive/analyze-document', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const data = (await apiRes.json().catch(() => ({}))) as Partial<DriveDocumentAnalysisResult> & {
+    error?: string;
+  };
+  if (!apiRes.ok) {
+    throw new Error(data.error || `Lỗi phân tích tài liệu (${apiRes.status}).`);
+  }
+
+  return {
+    docDate: data.docDate || '',
+    docDateRaw: data.docDateRaw || '',
+    docSymbol: data.docSymbol || '',
+    taskCode: data.taskCode || '',
+    extractedDeadline: data.extractedDeadline || '',
+    extractedDeadlineRaw: data.extractedDeadlineRaw || '',
+    documentRole: data.documentRole || 'unknown',
+    summary: data.summary || '',
+    confidence: data.confidence || 'low',
+    analyzedAt: data.analyzedAt || new Date().toISOString(),
+  };
+}
+
+export function extractDriveFolderId(urlOrId: string): string {
+  const trimmed = String(urlOrId || '').trim();
+  if (!trimmed) return DEFAULT_DRIVE_FOLDER_ID;
+  const folderMatch = /\/folders\/([a-zA-Z0-9_-]+)/.exec(trimmed);
+  if (folderMatch) return folderMatch[1];
+  const idParamMatch = /[?&]id=([a-zA-Z0-9_-]+)/.exec(trimmed);
+  if (idParamMatch) return idParamMatch[1];
+  if (/^[a-zA-Z0-9_-]{10,}$/.test(trimmed)) return trimmed;
+  return DEFAULT_DRIVE_FOLDER_ID;
+}
+
+export function buildDriveFolderUrl(folderId: string): string {
+  return `https://drive.google.com/drive/folders/${folderId}`;
+}
+
+async function driveFetch<T>(url: string, accessToken: string): Promise<T> {
+  const res = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (res.status === 401) {
+    throw new DriveAuthExpiredError();
+  }
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const errJson = (await res.json()) as { error?: { message?: string } };
+      detail = errJson?.error?.message || '';
+    } catch {
+      // ignore
+    }
+    if (res.status === 403) {
+      throw new Error(
+        detail ||
+          'Tài khoản Google chưa được cấp quyền xem thư mục Drive minh chứng này.'
+      );
+    }
+    if (res.status === 404) {
+      throw new Error('Không tìm thấy thư mục Google Drive. Vui lòng kiểm tra lại đường dẫn.');
+    }
+    throw new Error(detail || `Lỗi Google Drive API (${res.status}).`);
+  }
+  return (await res.json()) as T;
+}
+
+async function resolveTargetFolder(
+  accessToken: string,
+  folderId: string
+): Promise<DriveFolderInfo> {
+  const fields = 'id,name,mimeType,webViewLink,modifiedTime,shortcutDetails';
+  const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+    folderId
+  )}?fields=${encodeURIComponent(fields)}&supportsAllDrives=true`;
+  const meta = await driveFetch<RawDriveFile>(url, accessToken);
+  if (meta.mimeType === SHORTCUT_MIME && meta.shortcutDetails?.targetId) {
+    return resolveTargetFolder(accessToken, meta.shortcutDetails.targetId);
+  }
+  return {
+    id: meta.id,
+    name: meta.name,
+    webViewLink: meta.webViewLink || buildDriveFolderUrl(meta.id),
+    modifiedTime: meta.modifiedTime,
+  };
+}
+
+async function listFolderChildren(
+  accessToken: string,
+  folderId: string
+): Promise<RawDriveFile[]> {
+  const all: RawDriveFile[] = [];
+  let pageToken = '';
+  const fields =
+    'nextPageToken,files(id,name,mimeType,webViewLink,modifiedTime,createdTime,parents,shortcutDetails)';
+
+  do {
+    const params = new URLSearchParams({
+      q: `'${folderId}' in parents and trashed = false`,
+      fields,
+      pageSize: '1000',
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+      orderBy: 'folder,name',
+    });
+    if (pageToken) params.set('pageToken', pageToken);
+    const url = `https://www.googleapis.com/drive/v3/files?${params.toString()}`;
+    const data = await driveFetch<{ nextPageToken?: string; files?: RawDriveFile[] }>(
+      url,
+      accessToken
+    );
+    if (Array.isArray(data.files)) {
+      all.push(...data.files);
+    }
+    pageToken = data.nextPageToken || '';
+  } while (pageToken);
+
+  return all;
+}
+
+export interface DriveFolderTreeResult {
+  rootFolder: DriveFolderInfo;
+  unitSubfolders: DriveFolderInfo[];
+  filesByTopFolderId: Record<string, RawDriveFile[]>;
+  rootDirectFiles: RawDriveFile[];
+}
+
+export async function fetchDriveFolderTree(
+  accessToken: string,
+  rawFolderIdOrUrl: string
+): Promise<DriveFolderTreeResult> {
+  const targetId = extractDriveFolderId(rawFolderIdOrUrl);
+  const rootFolder = await resolveTargetFolder(accessToken, targetId);
+  const rootChildren = await listFolderChildren(accessToken, rootFolder.id);
+
+  const unitSubfolders: DriveFolderInfo[] = [];
+  const rootDirectFiles: RawDriveFile[] = [];
+  const filesByTopFolderId: Record<string, RawDriveFile[]> = {};
+
+  const folderEntries: Array<{ id: string; name: string; webViewLink: string; modifiedTime?: string }> =
+    [];
+
+  for (const item of rootChildren) {
+    if (item.mimeType === FOLDER_MIME) {
+      folderEntries.push({
+        id: item.id,
+        name: item.name,
+        webViewLink: item.webViewLink || buildDriveFolderUrl(item.id),
+        modifiedTime: item.modifiedTime,
+      });
+    } else if (
+      item.mimeType === SHORTCUT_MIME &&
+      item.shortcutDetails?.targetId &&
+      item.shortcutDetails?.targetMimeType === FOLDER_MIME
+    ) {
+      folderEntries.push({
+        id: item.shortcutDetails.targetId,
+        name: item.name,
+        webViewLink: buildDriveFolderUrl(item.shortcutDetails.targetId),
+        modifiedTime: item.modifiedTime,
+      });
+    } else {
+      rootDirectFiles.push(item);
+    }
+  }
+
+  for (const sub of folderEntries) {
+    unitSubfolders.push(sub);
+    const collected: RawDriveFile[] = [];
+    const visited = new Set<string>([rootFolder.id, sub.id]);
+    const queue: Array<{ id: string; depth: number }> = [{ id: sub.id, depth: 0 }];
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const children = await listFolderChildren(accessToken, current.id);
+      for (const child of children) {
+        if (child.mimeType === FOLDER_MIME) {
+          if (current.depth < 3 && !visited.has(child.id)) {
+            visited.add(child.id);
+            queue.push({ id: child.id, depth: current.depth + 1 });
+          }
+        } else if (
+          child.mimeType === SHORTCUT_MIME &&
+          child.shortcutDetails?.targetId &&
+          child.shortcutDetails?.targetMimeType === FOLDER_MIME
+        ) {
+          if (current.depth < 3 && !visited.has(child.shortcutDetails.targetId)) {
+            visited.add(child.shortcutDetails.targetId);
+            queue.push({ id: child.shortcutDetails.targetId, depth: current.depth + 1 });
+          }
+        } else {
+          collected.push(child);
+        }
+      }
+    }
+
+    filesByTopFolderId[sub.id] = collected;
+  }
+
+  return {
+    rootFolder,
+    unitSubfolders,
+    filesByTopFolderId,
+    rootDirectFiles,
+  };
+}
+
+const UNIT_ALIASES: Record<string, string[]> = {
+  'uy ban kiem tra dang uy': ['uy ban kiem tra', 'ubkt dang uy', 'ubkt', 'kiem tra dang uy'],
+  'uy ban nhan dan xa': ['ubnd xa', 'uy ban nhan dan', 'ubnd'],
+  'uy ban mttq viet nam xa': ['mttq viet nam xa', 'uy ban mttq', 'mttq', 'mat tran to quoc'],
+  'van phong dang uy': ['vp dang uy', 'van phong', 'vpdu'],
+  'ban xay dung dang': ['xay dung dang', 'bxdd'],
+};
+
+function normUnitText(s: string): string {
+  return boDau(s)
+    .replace(/[_\-.,/()[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function matchUnitToFolder(
+  unitName: string,
+  subfolders: DriveFolderInfo[],
+  customOverrides: Record<string, string> = {}
+): { folder: DriveFolderInfo | null; matchType: 'auto' | 'manual' | 'unlinked' } {
+  const manualId = customOverrides[unitName];
+  if (manualId) {
+    const manualFolder = subfolders.find((f) => f.id === manualId);
+    if (manualFolder) return { folder: manualFolder, matchType: 'manual' };
+  }
+
+  const targetNorm = normUnitText(unitName);
+  if (!targetNorm) return { folder: null, matchType: 'unlinked' };
+
+  // 1. Exact normalized match
+  const exact = subfolders.find((f) => normUnitText(f.name) === targetNorm);
+  if (exact) return { folder: exact, matchType: 'auto' };
+
+  // 2. Contains / contained match
+  const contains = subfolders.find((f) => {
+    const fn = normUnitText(f.name);
+    return fn.includes(targetNorm) || targetNorm.includes(fn);
+  });
+  if (contains) return { folder: contains, matchType: 'auto' };
+
+  // 3. Alias match
+  const aliases = UNIT_ALIASES[targetNorm] || [];
+  for (const alias of aliases) {
+    const matched = subfolders.find((f) => {
+      const fn = normUnitText(f.name);
+      return fn === alias || fn.includes(alias);
+    });
+    if (matched) return { folder: matched, matchType: 'auto' };
+  }
+
+  return { folder: null, matchType: 'unlinked' };
+}
+
+function normCode(s: string): string {
+  return s
+    .trim()
+    .toUpperCase()
+    .replace(/[\s_]+/g, '-')
+    .replace(/-+/g, '-');
+}
+
+export function extractTaskCodeFromFilename(filename: string, knownCodes: string[]): string {
+  const baseName = filename.replace(/\.[^/.]+$/, '').trim();
+  const baseNorm = normCode(baseName);
+
+  // 1. Match against existing known task codes (longest first to avoid NV-1 matching NV-10)
+  const sortedKnown = [...new Set(knownCodes.filter(Boolean))].sort(
+    (a, b) => b.length - a.length
+  );
+  for (const code of sortedKnown) {
+    const cNorm = normCode(code);
+    const escaped = cNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|[^A-Z0-9])${escaped}(?:$|[^A-Z0-9])`, 'i');
+    if (re.test(baseNorm) || re.test(baseName)) {
+      return code.trim().toUpperCase();
+    }
+  }
+
+  // 2. Match standard NV-* task code patterns (e.g., NV-BT-146, NV-UBKT-01, NV-01)
+  const nvMatch = /(?:^|[^A-Z0-9])(NV[-_][A-ZĐ0-9]{1,12}(?:[-_][A-ZĐ0-9]{1,12})*)(?=$|[^A-Z0-9])/i.exec(
+    baseName
+  );
+  if (nvMatch) {
+    return normCode(nvMatch[1]);
+  }
+
+  // 3. Match leading code token before underscore (e.g., MA01_Bao_cao.pdf or UBKT-01_...)
+  const parts = baseName.split('_').map((p) => p.trim());
+  if (parts.length >= 2 && /^[A-ZĐ]{2,8}[-_]\d{1,5}$/i.test(parts[0])) {
+    return normCode(parts[0]);
+  }
+
+  return '';
+}
+
+export function extractDocMetaFromFilename(
+  filename: string,
+  modifiedTime?: string
+): { docSymbol: string; docDate: string; filenameDate: string } {
+  const baseName = filename.replace(/\.[^/.]+$/, '').trim();
+
+  let filenameDate = '';
+  const dmyMatch = /(?:^|[^\d])(\d{1,2})[.\-/](\d{1,2})[.\-/](20\d{2})(?:$|[^\d])/.exec(
+    baseName
+  );
+  if (dmyMatch) {
+    const iso = `${dmyMatch[3]}-${p2(dmyMatch[2])}-${p2(dmyMatch[1])}`;
+    if (hopLeISO(iso)) filenameDate = iso;
+  } else {
+    const ymdMatch = /(?:^|[^\d])(20\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})(?:$|[^\d])/.exec(
+      baseName
+    );
+    if (ymdMatch) {
+      const iso = `${ymdMatch[1]}-${p2(ymdMatch[2])}-${p2(ymdMatch[3])}`;
+      if (hopLeISO(iso)) filenameDate = iso;
+    }
+  }
+
+  let docDate = filenameDate;
+  if (!docDate && modifiedTime) {
+    const fallback = modifiedTime.slice(0, 10);
+    if (hopLeISO(fallback)) docDate = fallback;
+  }
+
+  let docSymbol = '';
+  const parts = baseName
+    .split('_')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length >= 2) {
+    const candidate = parts[1];
+    if (!/^\d{1,2}[.\-/]\d{1,2}[.\-/]20\d{2}$/.test(candidate)) {
+      docSymbol = candidate;
+    }
+  }
+
+  return { docSymbol, docDate, filenameDate };
+}
+
+export interface ApplyDriveSyncInput {
+  tree: DriveFolderTreeResult;
+  tasks: Task[];
+  unitNames: string[];
+  customOverrides: Record<string, string>;
+  autoCreateMissingTasks: boolean;
+  analysisResults?: Record<string, DriveDocumentAnalysisResult>;
+  analysisErrors?: Record<string, string>;
+}
+
+export interface ApplyDriveSyncOutput {
+  updatedTasks: Task[];
+  mappings: UnitDriveMapping[];
+  scannedFiles: DriveScannedFile[];
+  summary: DriveSyncSummary;
+}
+
+export function applyDriveSync({
+  tree,
+  tasks,
+  unitNames,
+  customOverrides,
+  autoCreateMissingTasks,
+  analysisResults = {},
+  analysisErrors = {},
+}: ApplyDriveSyncInput): ApplyDriveSyncOutput {
+  const nowISO = new Date().toISOString();
+  const knownCodes = tasks.map((t) => t.ma).filter(Boolean);
+
+  // Clone tasks safely for immutable update
+  const nextTasks: Task[] = tasks.map((t) => ({
+    ...t,
+    lichSu: Array.isArray(t.lichSu) ? [...t.lichSu] : [],
+    minhChung: Array.isArray(t.minhChung) ? [...t.minhChung] : [],
+  }));
+
+  const mappings: UnitDriveMapping[] = [];
+  const scannedFiles: DriveScannedFile[] = [];
+  const mappedFolderIds = new Set<string>();
+
+  const updatedTaskIds = new Set<string>();
+  let createdTaskCount = 0;
+
+  const processFile = (
+    raw: RawDriveFile,
+    unitName: string,
+    folderId: string,
+    folderName: string
+  ): boolean => {
+    const modifiedTime = raw.modifiedTime || nowISO;
+    const cacheKey = analysisCacheKey(raw.id, modifiedTime);
+    const analysis = analysisResults[cacheKey] || analysisResults[raw.id];
+    const analysisError = analysisErrors[cacheKey] || analysisErrors[raw.id];
+
+    const codeFromName = extractTaskCodeFromFilename(raw.name, knownCodes);
+    const extractedCode =
+      codeFromName || (analysis?.taskCode ? normCode(analysis.taskCode) : '');
+
+    const { docSymbol: nameSymbol, docDate: fallbackDate, filenameDate } =
+      extractDocMetaFromFilename(raw.name, raw.modifiedTime);
+
+    const docSymbol = nameSymbol || analysis?.docSymbol || '';
+    let docDate = fallbackDate;
+    let dateSource: 'document' | 'filename' | 'modifiedTime' | undefined = filenameDate
+      ? 'filename'
+      : fallbackDate
+        ? 'modifiedTime'
+        : undefined;
+
+    if (analysis?.docDate && hopLeISO(analysis.docDate)) {
+      docDate = analysis.docDate;
+      dateSource = 'document';
+    }
+
+    const webViewLink =
+      raw.webViewLink || `https://drive.google.com/file/d/${encodeURIComponent(raw.id)}/view`;
+
+    // Find matching task(s): prefer task whose donVi/phoiHop matches unitName, else match by code
+    const normalizedCode = extractedCode ? normCode(extractedCode) : '';
+    let matchedTask: Task | undefined;
+
+    if (normalizedCode) {
+      const codeMatches = nextTasks.filter((t) => normCode(t.ma) === normalizedCode);
+      if (codeMatches.length > 0) {
+        const unitNorm = normUnitText(unitName);
+        matchedTask =
+          codeMatches.find(
+            (t) =>
+              unitNorm &&
+              (normUnitText(t.donVi || '').includes(unitNorm) ||
+                normUnitText(t.phoiHop || '').includes(unitNorm) ||
+                unitNorm.includes(normUnitText(t.donVi || '')))
+          ) || codeMatches[0];
+      } else if (autoCreateMissingTasks && unitName) {
+        const newDeadline =
+          analysis?.extractedDeadline && hopLeISO(analysis.extractedDeadline)
+            ? analysis.extractedDeadline
+            : undefined;
+        const newTask: Task = {
+          id: `drive-${normalizedCode}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          ma: extractedCode,
+          nguon: 'Thường trực Đảng ủy',
+          vanBan: docSymbol || 'Minh chứng Google Drive',
+          linhVuc: '',
+          noiDung:
+            analysis?.summary ||
+            `Nhiệm vụ ${extractedCode} (tự động ghi nhận từ minh chứng Google Drive: ${raw.name})`,
+          donVi: unitName,
+          han: newDeadline,
+          hanGoc: newDeadline ? ngayVN(newDeadline) : undefined,
+          trangThai: 'Đang thực hiện',
+          tienDo: 0,
+          ketQua: '',
+          ghiChu: '',
+          lichSu: [],
+          minhChung: [],
+          taoLuc: raw.createdTime || modifiedTime,
+          capNhat: modifiedTime,
+        };
+        nextTasks.push(newTask);
+        knownCodes.push(newTask.ma);
+        matchedTask = newTask;
+        createdTaskCount++;
+      }
+    }
+
+    if (matchedTask) {
+      const evidence: DriveEvidenceItem = {
+        fileId: raw.id,
+        name: raw.name,
+        mimeType: raw.mimeType,
+        webViewLink,
+        modifiedTime,
+        createdTime: raw.createdTime,
+        folderId,
+        folderName,
+        unitName: unitName || matchedTask.donVi || folderName,
+        extractedCode,
+        docSymbol: docSymbol || undefined,
+        docDate: docDate || undefined,
+        dateSource,
+        docDateRaw: analysis?.docDateRaw || undefined,
+        extractedDeadline: analysis?.extractedDeadline || undefined,
+        aiSummary: analysis?.summary || undefined,
+        documentRole: analysis?.documentRole || undefined,
+        analyzedAt: analysis?.analyzedAt || undefined,
+        analysisError: analysisError || undefined,
+        syncedAt: nowISO,
+      };
+
+      const existingList = matchedTask.minhChung || [];
+      const existingIdx = existingList.findIndex((m) => m.fileId === raw.id);
+      const prevEvidence = existingIdx >= 0 ? existingList[existingIdx] : undefined;
+      const isNewOrModified =
+        existingIdx === -1 || prevEvidence?.modifiedTime !== modifiedTime;
+      const analysisUpdatedDate = Boolean(
+        analysis?.docDate && prevEvidence?.docDate !== analysis.docDate
+      );
+
+      if (existingIdx === -1) {
+        existingList.push(evidence);
+      } else {
+        existingList[existingIdx] = evidence;
+      }
+      matchedTask.minhChung = existingList;
+
+      if (!matchedTask.han && analysis?.extractedDeadline && hopLeISO(analysis.extractedDeadline)) {
+        matchedTask.han = analysis.extractedDeadline;
+        matchedTask.hanGoc = ngayVN(analysis.extractedDeadline);
+        updatedTaskIds.add(matchedTask.id);
+      }
+
+      // Compute latest document issue date across evidences
+      const docIssuedDates = existingList
+        .filter((m) => m.dateSource === 'document' && hopLeISO(m.docDate))
+        .map((m) => m.docDate!)
+        .sort();
+      const anyDates = existingList
+        .map((m) => m.docDate || '')
+        .filter((d) => hopLeISO(d))
+        .sort();
+      const latestBanHanh = docIssuedDates.pop() || anyDates.pop() || '';
+      if (latestBanHanh && matchedTask.ngayBanHanh !== latestBanHanh) {
+        matchedTask.ngayBanHanh = latestBanHanh;
+        updatedTaskIds.add(matchedTask.id);
+      }
+
+      const prevStatus = matchedTask.trangThai || 'Đang thực hiện';
+      if (isNewOrModified || prevStatus !== 'Đã hoàn thành' || analysisUpdatedDate) {
+        const labelUnit = unitName || folderName;
+        const dateNote = docDate ? ngayVN(docDate) : '';
+        const deadlineEval =
+          matchedTask.han && hopLeISO(matchedTask.han) && docDate && hopLeISO(docDate)
+            ? docDate > matchedTask.han
+              ? ` · Trễ hạn ${Math.max(1, diffDaysISO(docDate, matchedTask.han))} ngày`
+              : ' · Đúng hạn'
+            : '';
+        const sourceTag = dateSource === 'document' ? 'ngày ban hành VB' : '';
+        const summaryLine = `[Minh chứng Drive · ${labelUnit}] ${raw.name}${
+          dateNote ? ` (${sourceTag ? `${sourceTag}: ` : ''}${dateNote}${deadlineEval})` : ''
+        }`;
+
+        const currentResult = String(matchedTask.ketQua || '').trim();
+        if (!currentResult.includes(raw.name)) {
+          matchedTask.ketQua = currentResult ? `${currentResult}\n${summaryLine}` : summaryLine;
+        } else if (analysisUpdatedDate && dateNote) {
+          // Replace older summary line for the same file with newly detected document issue date
+          const updatedLines = currentResult
+            .split('\n')
+            .map((line) => (line.includes(raw.name) ? summaryLine : line));
+          matchedTask.ketQua = updatedLines.join('\n');
+        }
+
+        const history = matchedTask.lichSu || [];
+        const alreadyLogged = history.some(
+          (h) => h.nd && h.nd.includes(raw.name) && h.tt === 'Đã hoàn thành'
+        );
+        if (!alreadyLogged) {
+          const item: TaskHistoryItem = {
+            luc: modifiedTime,
+            tt: 'Đã hoàn thành',
+            ttCu: prevStatus !== 'Đã hoàn thành' ? prevStatus : undefined,
+            td: 100,
+            vb: docSymbol || `Drive: ${raw.name}`,
+            nd: `Tự động cập nhật minh chứng từ Google Drive (${labelUnit}): ${raw.name}${
+              dateNote ? ` — ban hành ${dateNote}${deadlineEval}` : ''
+            }`,
+          };
+          history.push(item);
+          matchedTask.lichSu = history;
+        }
+
+        matchedTask.trangThai = 'Đã hoàn thành';
+        matchedTask.tienDo = 100;
+        if (!matchedTask.capNhat || modifiedTime > matchedTask.capNhat) {
+          matchedTask.capNhat = modifiedTime;
+        }
+        updatedTaskIds.add(matchedTask.id);
+      }
+
+      scannedFiles.push({
+        fileId: raw.id,
+        name: raw.name,
+        mimeType: raw.mimeType,
+        webViewLink,
+        modifiedTime,
+        createdTime: raw.createdTime,
+        folderId,
+        folderName,
+        unitName: unitName || matchedTask.donVi || folderName,
+        extractedCode,
+        docSymbol: docSymbol || undefined,
+        docDate: docDate || undefined,
+        dateSource,
+        docDateRaw: analysis?.docDateRaw || undefined,
+        extractedDeadline: analysis?.extractedDeadline || undefined,
+        aiSummary: analysis?.summary || undefined,
+        documentRole: analysis?.documentRole || undefined,
+        analyzedAt: analysis?.analyzedAt || undefined,
+        analysisError: analysisError || undefined,
+        matchedTaskId: matchedTask.id,
+        matchedTaskMa: matchedTask.ma,
+        status: 'matched',
+      });
+      return true;
+    }
+
+    scannedFiles.push({
+      fileId: raw.id,
+      name: raw.name,
+      mimeType: raw.mimeType,
+      webViewLink,
+      modifiedTime,
+      createdTime: raw.createdTime,
+      folderId,
+      folderName,
+      unitName: unitName || folderName,
+      extractedCode,
+      docSymbol: docSymbol || undefined,
+      docDate: docDate || undefined,
+      dateSource,
+      docDateRaw: analysis?.docDateRaw || undefined,
+      extractedDeadline: analysis?.extractedDeadline || undefined,
+      aiSummary: analysis?.summary || undefined,
+      documentRole: analysis?.documentRole || undefined,
+      analyzedAt: analysis?.analyzedAt || undefined,
+      analysisError: analysisError || undefined,
+      status: 'unmatched',
+    });
+    return false;
+  };
+
+  // 1. Process mapped units
+  for (const unitName of unitNames) {
+    const { folder, matchType } = matchUnitToFolder(
+      unitName,
+      tree.unitSubfolders,
+      customOverrides
+    );
+
+    if (folder) {
+      mappedFolderIds.add(folder.id);
+      const files = tree.filesByTopFolderId[folder.id] || [];
+      let matchedCount = 0;
+      for (const f of files) {
+        if (processFile(f, unitName, folder.id, folder.name)) {
+          matchedCount++;
+        }
+      }
+      mappings.push({
+        unitName,
+        folderId: folder.id,
+        folderName: folder.name,
+        folderUrl: folder.webViewLink,
+        fileCount: files.length,
+        matchedCount,
+        matchType,
+      });
+    } else {
+      mappings.push({
+        unitName,
+        folderId: '',
+        folderName: '',
+        folderUrl: '',
+        fileCount: 0,
+        matchedCount: 0,
+        matchType: 'unlinked',
+      });
+    }
+  }
+
+  // 2. Process any remaining unmapped subfolders in root Drive folder
+  for (const folder of tree.unitSubfolders) {
+    if (mappedFolderIds.has(folder.id)) continue;
+    const files = tree.filesByTopFolderId[folder.id] || [];
+    for (const f of files) {
+      processFile(f, folder.name, folder.id, folder.name);
+    }
+  }
+
+  // 3. Process direct files in root Drive folder (fallback if any)
+  for (const f of tree.rootDirectFiles) {
+    processFile(f, '', tree.rootFolder.id, tree.rootFolder.name);
+  }
+
+  const matchedFiles = scannedFiles.filter((f) => f.status === 'matched').length;
+
+  return {
+    updatedTasks: nextTasks,
+    mappings,
+    scannedFiles,
+    summary: {
+      rootFolderId: tree.rootFolder.id,
+      rootFolderName: tree.rootFolder.name,
+      rootFolderUrl: tree.rootFolder.webViewLink,
+      lastSyncedAt: nowISO,
+      totalSubfolders: tree.unitSubfolders.length,
+      linkedUnits: mappings.filter((m) => m.matchType !== 'unlinked').length,
+      totalFiles: scannedFiles.length,
+      matchedFiles,
+      updatedTasks: updatedTaskIds.size,
+      createdTasks: createdTaskCount,
+      unmatchedFiles: scannedFiles.length - matchedFiles,
+    },
+  };
+}
+
+function unitNamesMatch(ownerName: string, unitName: string): boolean {
+  const on = normUnitText(ownerName);
+  const un = normUnitText(unitName);
+  if (!on || !un) return false;
+  if (on === un || on.includes(un) || un.includes(on)) return true;
+  const aliases = UNIT_ALIASES[un] || [];
+  return aliases.some((alias) => on === alias || on.includes(alias));
+}
+
+/**
+ * Recompute CommuneDataset dynamically from base unit definitions + current tasks & Drive evidence.
+ * If no tasks are assigned to any unit yet, preserves the baseline zeroed rows from baseData.
+ */
+export function computeLiveCommuneDataset(
+  baseData: CommuneDataset | null,
+  tasks: Task[]
+): CommuneDataset | null {
+  if (!baseData) return null;
+  if (!tasks.length) return baseData;
+
+  const todayISO = isoHomNay();
+  const nv: Record<string, [string, string]> = { ...(baseData.nv || {}) };
+  const ds: Record<string, CommuneTaskDetail> = {};
+
+  for (const t of tasks) {
+    if (t.ma) {
+      nv[t.ma] = [t.noiDung || t.ma, t.han || ''];
+    }
+  }
+
+  const computedRows: CommuneRow[] = baseData.rows.map((baseRow) => {
+    const unitTasks = tasks.filter((t) => {
+      const owners = [...tachDV(t.donVi), ...tachDV(t.phoiHop)];
+      return owners.some((o) => unitNamesMatch(o, baseRow.xa));
+    });
+
+    if (!unitTasks.length) {
+      ds[baseRow.xa] = baseData.ds[baseRow.xa] || { ht: [], tre: [], dth: [], qh: [] };
+      return baseRow;
+    }
+
+    const detail: CommuneTaskDetail = { ht: [], tre: [], dth: [], qh: [], tn: {}, qn: {} };
+    let ht = 0;
+    let ht_tre = 0;
+    let dth = 0;
+    let qh = 0;
+    let tre_ngay = 0;
+    let qh_ngay = 0;
+    let latePenaltyTasks = 0;
+    let overduePenaltyTasks = 0;
+
+    for (const t of unitTasks) {
+      const ma = t.ma || t.id;
+      const st = tinhTrang(t);
+      const unitEvidences = (t.minhChung || []).filter(
+        (m) => !m.unitName || unitNamesMatch(m.unitName, baseRow.xa)
+      );
+      const docIssuedDate = unitEvidences
+        .filter((m) => m.dateSource === 'document' && hopLeISO(m.docDate))
+        .map((m) => m.docDate!)
+        .sort()
+        .pop();
+      const evidenceDocDate = unitEvidences
+        .map((m) => m.docDate || '')
+        .filter((d) => hopLeISO(d))
+        .sort()
+        .pop();
+      const explicitTaskDate = t.ngayBanHanh && hopLeISO(t.ngayBanHanh) ? t.ngayBanHanh : '';
+      const uploadedDate = unitEvidences
+        .map((m) => m.modifiedTime?.slice(0, 10) || '')
+        .filter((d) => hopLeISO(d))
+        .sort()
+        .pop();
+      const latestEvDate = docIssuedDate || evidenceDocDate || explicitTaskDate || uploadedDate || '';
+
+      if (st.k === 'xong') {
+        if (t.han && hopLeISO(t.han) && latestEvDate && latestEvDate > t.han) {
+          const daysLate = Math.max(1, diffDaysISO(latestEvDate, t.han));
+          ht_tre++;
+          tre_ngay += daysLate;
+          detail.tre.push(ma);
+          if (detail.tn) detail.tn[ma] = daysLate;
+          latePenaltyTasks += 2 + daysLate / 10;
+        } else {
+          ht++;
+          detail.ht.push(ma);
+        }
+      } else if (st.k === 'quahan') {
+        const daysOver = t.han && hopLeISO(t.han) ? Math.max(1, diffDaysISO(todayISO, t.han)) : 1;
+        qh++;
+        qh_ngay += daysOver;
+        detail.qh.push(ma);
+        if (detail.qn) detail.qn[ma] = daysOver;
+        overduePenaltyTasks += 3 + daysOver / 10;
+      } else {
+        dth++;
+        detail.dth.push(ma);
+      }
+    }
+
+    const giao = unitTasks.length;
+    const totalDone = ht + ht_tre;
+    const tlRaw = giao > 0 ? (totalDone / giao) * 100 : 0;
+    const truTreRaw = giao > 0 ? (latePenaltyTasks / giao) * 100 : 0;
+    const truQhRaw = giao > 0 ? (overduePenaltyTasks / giao) * 100 : 0;
+    const rawDiem = giao > 0 ? tlRaw - truTreRaw - truQhRaw : 0;
+
+    const diem = Math.round(rawDiem * 10) / 10;
+    const tru_tre = Math.round(truTreRaw * 10) / 10;
+    const tru_qh = Math.round(truQhRaw * 10) / 10;
+    const tl = Math.round(tlRaw * 10) / 10;
+    const xep_loai = tlRaw >= 70 && qh < 3 ? 'Tốt' : tlRaw >= 50 ? 'Khá' : 'Cần cố gắng';
+
+    ds[baseRow.xa] = detail;
+
+    return {
+      ...baseRow,
+      giao,
+      ht: totalDone,
+      ht_tre,
+      dth,
+      qh,
+      tl,
+      diem,
+      tru_tre,
+      tru_qh,
+      qh_ngay,
+      tre_ngay,
+      xep_loai,
+    };
+  });
+
+  // Sort by diem desc, qh asc, ht_tre asc, giao desc
+  const ranked = [...computedRows].sort((a, b) => {
+    if (a.giao === 0 && b.giao === 0) return a.hang - b.hang;
+    if (a.giao === 0) return 1;
+    if (b.giao === 0) return -1;
+    return (
+      b.diem - a.diem ||
+      a.qh - b.qh ||
+      a.ht_tre - b.ht_tre ||
+      b.giao - a.giao ||
+      a.xa.localeCompare(b.xa, 'vi')
+    );
+  });
+
+  // Assign ranks with đồng hạng when (diem, qh, ht_tre, giao) are all equal
+  ranked.forEach((row, idx) => {
+    if (idx === 0) {
+      row.hang = 1;
+      return;
+    }
+    const prev = ranked[idx - 1];
+    const tied =
+      row.giao === 0 && prev.giao === 0
+        ? true
+        : row.diem === prev.diem &&
+          row.qh === prev.qh &&
+          row.ht_tre === prev.ht_tre &&
+          row.giao === prev.giao;
+    row.hang = tied ? prev.hang : idx + 1;
+  });
+
+  return {
+    moc: `${p2(new Date().getDate())}/${p2(new Date().getMonth() + 1)}/${new Date().getFullYear()}`,
+    rows: ranked,
+    nv,
+    ds,
+  };
+}

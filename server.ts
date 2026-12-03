@@ -1,0 +1,1255 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import dotenv from 'dotenv';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import JSZip from 'jszip';
+
+dotenv.config();
+
+type AccountRole = 'admin' | 'viewer';
+
+interface StoredAccount {
+  id: string;
+  phone: string;
+  fullName: string;
+  role: AccountRole | 'editor';
+  unitName: string;
+  passwordHash: string;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface PublicAccount {
+  id: string;
+  phone: string;
+  fullName: string;
+  role: AccountRole;
+  unitName: string;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface TokenPayload {
+  sub: string;
+  phone: string;
+  fullName: string;
+  role: AccountRole;
+  iat: number;
+  exp: number;
+}
+
+interface AppStateStore {
+  tasks: unknown[];
+  vanban: unknown[];
+  luuLuc: string;
+  driveUrl: string;
+  customOverrides: Record<string, string>;
+  discoveredFolders: unknown[];
+  driveMappings: unknown[];
+  scannedFiles: unknown[];
+  driveSummary: unknown | null;
+  socioEconomic?: unknown | null;
+}
+
+interface AuthenticatedRequest extends Request {
+  authUser?: PublicAccount;
+}
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Read SESSION_SECRET from env or generate an ephemeral per-process secret in memory
+const SESSION_SECRET =
+  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
+    ? process.env.SESSION_SECRET.trim()
+    : crypto.randomBytes(32).toString('hex');
+
+const DEFAULT_DRIVE_URL =
+  'https://drive.google.com/drive/folders/1smkgJn6tyCEofjvdfMqsdm7R31PlaU6a?usp=sharing';
+
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const ACCOUNTS_FILE = resolveConfinedPath('auth-accounts.json');
+const APP_STATE_FILE = resolveConfinedPath('app-state.json');
+
+function resolveConfinedPath(filename: string): string {
+  const target = path.resolve(DATA_DIR, filename);
+  if (!target.startsWith(DATA_DIR + path.sep)) {
+    throw new Error('Invalid storage path');
+  }
+  return target;
+}
+
+function ensureDataDir(): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  ensureDataDir();
+  const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  if (!tmpPath.startsWith(DATA_DIR + path.sep)) {
+    throw new Error('Invalid temporary storage path');
+  }
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function readAccounts(): StoredAccount[] {
+  ensureDataDir();
+  if (!fs.existsSync(ACCOUNTS_FILE)) return [];
+  try {
+    const raw = fs.readFileSync(ACCOUNTS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as StoredAccount[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveAccounts(accounts: StoredAccount[]): void {
+  writeJsonAtomic(ACCOUNTS_FILE, accounts);
+}
+
+function loadDefaultSeedData(): { tasks: unknown[]; vanban: unknown[]; luuLuc: string } {
+  const seedPath = path.resolve(process.cwd(), 'public', 'data', 'du-lieu.json');
+  try {
+    if (fs.existsSync(seedPath)) {
+      const parsed = JSON.parse(fs.readFileSync(seedPath, 'utf8')) as {
+        tasks?: unknown[];
+        vanban?: unknown[];
+        luuLuc?: string;
+      };
+      return {
+        tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
+        vanban: Array.isArray(parsed.vanban) ? parsed.vanban : [],
+        luuLuc: typeof parsed.luuLuc === 'string' ? parsed.luuLuc : '',
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { tasks: [], vanban: [], luuLuc: '' };
+}
+
+function readAppState(): AppStateStore {
+  ensureDataDir();
+  if (fs.existsSync(APP_STATE_FILE)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(APP_STATE_FILE, 'utf8')) as Partial<AppStateStore>;
+      return {
+        tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
+        vanban: Array.isArray(parsed.vanban) ? parsed.vanban : [],
+        luuLuc: typeof parsed.luuLuc === 'string' ? parsed.luuLuc : '',
+        driveUrl:
+          typeof parsed.driveUrl === 'string' && isSafeHttpUrl(parsed.driveUrl)
+            ? parsed.driveUrl
+            : DEFAULT_DRIVE_URL,
+        customOverrides:
+          parsed.customOverrides && typeof parsed.customOverrides === 'object'
+            ? parsed.customOverrides
+            : {},
+        discoveredFolders: Array.isArray(parsed.discoveredFolders) ? parsed.discoveredFolders : [],
+        driveMappings: Array.isArray(parsed.driveMappings) ? parsed.driveMappings : [],
+        scannedFiles: Array.isArray(parsed.scannedFiles) ? parsed.scannedFiles : [],
+        driveSummary: parsed.driveSummary ?? null,
+        socioEconomic:
+          parsed.socioEconomic && typeof parsed.socioEconomic === 'object'
+            ? parsed.socioEconomic
+            : null,
+      };
+    } catch {
+      // fall through to seed
+    }
+  }
+  const seed = loadDefaultSeedData();
+  return {
+    tasks: seed.tasks,
+    vanban: seed.vanban,
+    luuLuc: seed.luuLuc,
+    driveUrl: DEFAULT_DRIVE_URL,
+    customOverrides: {},
+    discoveredFolders: [],
+    driveMappings: [],
+    scannedFiles: [],
+    driveSummary: null,
+    socioEconomic: null,
+  };
+}
+
+function saveAppState(state: AppStateStore): void {
+  writeJsonAtomic(APP_STATE_FILE, state);
+}
+
+function normalizeAccountRole(raw: unknown): AccountRole {
+  return raw === 'admin' ? 'admin' : 'viewer';
+}
+
+function toPublicAccount(acc: StoredAccount): PublicAccount {
+  return {
+    id: acc.id,
+    phone: acc.phone,
+    fullName: acc.fullName,
+    role: normalizeAccountRole(acc.role),
+    unitName: acc.unitName,
+    active: acc.active,
+    createdAt: acc.createdAt,
+    updatedAt: acc.updatedAt,
+  };
+}
+
+function normalizePhone(raw: unknown): string {
+  const digits = String(raw || '')
+    .trim()
+    .replace(/[\s.\-()]/g, '');
+  if (digits.startsWith('+84')) {
+    return `0${digits.slice(3)}`;
+  }
+  if (digits.startsWith('84') && digits.length >= 11) {
+    return `0${digits.slice(2)}`;
+  }
+  return digits;
+}
+
+function isValidVietnamesePhone(phone: string): boolean {
+  return /^0\d{9,10}$/.test(phone);
+}
+
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+const ALLOWED_ANALYZE_MIMES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'text/plain',
+  'text/csv',
+  'text/html',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+]);
+
+const MAX_ANALYZE_BYTES = 15 * 1024 * 1024; // 15 MB decoded binary cap
+
+function isValidISODate(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return '';
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (y < 2000 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return '';
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() !== mo - 1 ||
+    dt.getUTCDate() !== d
+  ) {
+    return '';
+  }
+  return s;
+}
+
+function stripDocxXml(xml: string): string {
+  return xml
+    .replace(/<\/w:p>/g, '\n')
+    .replace(/<\/w:tr>/g, '\n')
+    .replace(/<w:tab\b[^>]*\/>/g, '\t')
+    .replace(/<w:br\b[^>]*\/>/g, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+async function extractDocxText(buffer: Buffer): Promise<string> {
+  const zip = await JSZip.loadAsync(buffer);
+  const xmlNames = Object.keys(zip.files)
+    .filter((name) => /^word\/(header\d*|document|footer\d*)\.xml$/i.test(name))
+    .sort((a, b) => {
+      const rank = (n: string) =>
+        n.toLowerCase().includes('header') ? 0 : n.toLowerCase().includes('document') ? 1 : 2;
+      return rank(a) - rank(b) || a.localeCompare(b);
+    });
+
+  const sections: string[] = [];
+  for (const name of xmlNames) {
+    const file = zip.file(name);
+    if (!file) continue;
+    const xml = await file.async('string');
+    const clean = stripDocxXml(xml);
+    if (clean) sections.push(clean);
+  }
+  return sections.join('\n\n').slice(0, 80000);
+}
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPasswordHash(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  const expected = Buffer.from(keyHex, 'hex');
+  const actual = crypto.scryptSync(password, salt, 64);
+  if (expected.length !== actual.length) return false;
+  return crypto.timingSafeEqual(expected, actual);
+}
+
+function verifyEnvPasscode(candidate: string): boolean {
+  const configured = (process.env.ADMIN_PASSCODE || '').trim();
+  if (!configured) return false;
+  const a = crypto.createHash('sha256').update(candidate).digest();
+  const b = crypto.createHash('sha256').update(configured).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function signToken(account: PublicAccount): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload: TokenPayload = {
+    sub: account.id,
+    phone: account.phone,
+    fullName: account.fullName,
+    role: account.role,
+    iat: nowSec,
+    exp: nowSec + 12 * 60 * 60, // 12 hours
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(encodedPayload)
+    .digest('base64url');
+  return `${encodedPayload}.${signature}`;
+}
+
+function verifyToken(token: string): TokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encodedPayload, signature] = parts;
+  if (!encodedPayload || !signature) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(encodedPayload)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(signature, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+
+  try {
+    const payload = JSON.parse(
+      Buffer.from(encodedPayload, 'base64url').toString('utf8')
+    ) as TokenPayload;
+    if (!payload.sub || !payload.exp || payload.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+// Simple in-memory rate limiting for auth endpoints
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function checkAuthRateLimit(key: string): boolean {
+  const now = Date.now();
+  const entry = authAttempts.get(key);
+  if (!entry || entry.resetAt <= now) {
+    authAttempts.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    return true;
+  }
+  if (entry.count >= 20) return false;
+  entry.count++;
+  return true;
+}
+
+function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Vui lòng đăng nhập để thực hiện thao tác này.' });
+    return;
+  }
+  const token = authHeader.slice(7).trim();
+  const payload = verifyToken(token);
+  if (!payload) {
+    res.status(401).json({ error: 'Phiên đăng nhập đã hết hạn hoặc không hợp lệ.' });
+    return;
+  }
+
+  const accounts = readAccounts();
+  const account = accounts.find((a) => a.id === payload.sub);
+  if (!account || !account.active) {
+    res.status(401).json({ error: 'Tài khoản không tồn tại hoặc đã bị khóa.' });
+    return;
+  }
+
+  req.authUser = toPublicAccount(account);
+  next();
+}
+
+function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  requireAuth(req, res, () => {
+    if (!req.authUser || req.authUser.role !== 'admin') {
+      res.status(403).json({ error: 'Chỉ quản trị viên mới có quyền thực hiện thao tác này.' });
+      return;
+    }
+    next();
+  });
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '2mb' }));
+
+  // Auth status
+  app.get('/api/auth/status', (_req: Request, res: Response) => {
+    const accounts = readAccounts();
+    const envPasscodeConfigured = Boolean((process.env.ADMIN_PASSCODE || '').trim());
+    const bootstrapRequired = accounts.length === 0;
+    res.json({
+      bootstrapRequired,
+      envPasscodeConfigured,
+      totalAccounts: accounts.length,
+      suggestedAdmin: bootstrapRequired
+        ? { phone: '0969490777', fullName: 'Hoàng Anh Tuấn' }
+        : null,
+    });
+  });
+
+  // One-time atomic first-run admin bootstrap
+  app.post('/api/auth/bootstrap', (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkAuthRateLimit(`bootstrap:${clientIp}`)) {
+      res.status(429).json({ error: 'Quá nhiều yêu cầu. Vui lòng thử lại sau ít phút.' });
+      return;
+    }
+
+    const existing = readAccounts();
+    if (existing.length > 0) {
+      res.status(409).json({
+        error: 'Hệ thống đã có tài khoản quản trị. Vui lòng đăng nhập bằng số điện thoại.',
+      });
+      return;
+    }
+
+    const body = req.body as {
+      phone?: unknown;
+      fullName?: unknown;
+      password?: unknown;
+      adminPasscode?: unknown;
+    };
+
+    const envPasscodeConfigured = Boolean((process.env.ADMIN_PASSCODE || '').trim());
+    if (envPasscodeConfigured) {
+      const providedCode = typeof body.adminPasscode === 'string' ? body.adminPasscode : '';
+      if (!verifyEnvPasscode(providedCode)) {
+        res.status(403).json({ error: 'Mã bảo mật ADMIN_PASSCODE không chính xác.' });
+        return;
+      }
+    }
+
+    const phone = normalizePhone(body.phone);
+    const fullName = String(body.fullName || '').trim();
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!isValidVietnamesePhone(phone)) {
+      res.status(400).json({ error: 'Số điện thoại không hợp lệ (ví dụ: 0969490777).' });
+      return;
+    }
+    if (fullName.length < 2 || fullName.length > 120) {
+      res.status(400).json({ error: 'Họ và tên phải từ 2 đến 120 ký tự.' });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Mật khẩu phải từ 6 đến 128 ký tự.' });
+      return;
+    }
+
+    const nowISO = new Date().toISOString();
+    const adminAccount: StoredAccount = {
+      id: `acc-${crypto.randomUUID()}`,
+      phone,
+      fullName,
+      role: 'admin',
+      unitName: 'Đảng ủy xã Hướng Lập',
+      passwordHash: hashPassword(password),
+      active: true,
+      createdAt: nowISO,
+      updatedAt: nowISO,
+    };
+
+    saveAccounts([adminAccount]);
+    const publicAcc = toPublicAccount(adminAccount);
+    const token = signToken(publicAcc);
+    res.status(201).json({ token, account: publicAcc });
+  });
+
+  // Login with phone + password
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const body = req.body as { phone?: unknown; password?: unknown };
+    const phone = normalizePhone(body.phone);
+    const password = typeof body.password === 'string' ? body.password : '';
+    const clientIp = req.ip || 'unknown';
+
+    if (!checkAuthRateLimit(`login:${clientIp}:${phone}`)) {
+      res.status(429).json({ error: 'Thử đăng nhập quá nhiều lần. Vui lòng thử lại sau 15 phút.' });
+      return;
+    }
+
+    if (!isValidVietnamesePhone(phone) || !password) {
+      res.status(400).json({ error: 'Vui lòng nhập đúng số điện thoại và mật khẩu.' });
+      return;
+    }
+
+    const accounts = readAccounts();
+    const account = accounts.find((a) => a.phone === phone);
+    if (!account) {
+      res.status(401).json({ error: 'Số điện thoại hoặc mật khẩu không đúng.' });
+      return;
+    }
+    if (!account.active) {
+      res.status(403).json({ error: 'Tài khoản này đang bị tạm khóa.' });
+      return;
+    }
+
+    const validHash = verifyPasswordHash(password, account.passwordHash);
+    const validEnv = account.role === 'admin' && verifyEnvPasscode(password);
+    if (!validHash && !validEnv) {
+      res.status(401).json({ error: 'Số điện thoại hoặc mật khẩu không đúng.' });
+      return;
+    }
+
+    const publicAcc = toPublicAccount(account);
+    const token = signToken(publicAcc);
+    res.json({ token, account: publicAcc });
+  });
+
+  // Current user profile
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.json({ account: req.authUser });
+  });
+
+  // Change own password
+  app.post(
+    '/api/auth/change-password',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const body = req.body as { currentPassword?: unknown; newPassword?: unknown };
+      const currentPassword =
+        typeof body.currentPassword === 'string' ? body.currentPassword : '';
+      const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+      if (newPassword.length < 6 || newPassword.length > 128) {
+        res.status(400).json({ error: 'Mật khẩu mới phải từ 6 đến 128 ký tự.' });
+        return;
+      }
+
+      const accounts = readAccounts();
+      const idx = accounts.findIndex((a) => a.id === req.authUser!.id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Không tìm thấy tài khoản.' });
+        return;
+      }
+
+      const validCurrent =
+        verifyPasswordHash(currentPassword, accounts[idx].passwordHash) ||
+        (accounts[idx].role === 'admin' && verifyEnvPasscode(currentPassword));
+      if (!validCurrent) {
+        res.status(401).json({ error: 'Mật khẩu hiện tại không đúng.' });
+        return;
+      }
+
+      accounts[idx] = {
+        ...accounts[idx],
+        passwordHash: hashPassword(newPassword),
+        updatedAt: new Date().toISOString(),
+      };
+      saveAccounts(accounts);
+      res.json({ ok: true });
+    }
+  );
+
+  // Admin: list accounts
+  app.get('/api/auth/accounts', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+    const accounts = readAccounts().map(toPublicAccount);
+    res.json({ accounts });
+  });
+
+  // Admin: create new account by phone
+  app.post('/api/auth/accounts', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as {
+      phone?: unknown;
+      fullName?: unknown;
+      role?: unknown;
+      unitName?: unknown;
+      password?: unknown;
+    };
+
+    const phone = normalizePhone(body.phone);
+    const fullName = String(body.fullName || '').trim();
+    const role: AccountRole = body.role === 'admin' ? 'admin' : 'viewer';
+    const unitName = String(body.unitName || '').trim().slice(0, 120);
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!isValidVietnamesePhone(phone)) {
+      res.status(400).json({ error: 'Số điện thoại không hợp lệ (ví dụ: 0969490777).' });
+      return;
+    }
+    if (fullName.length < 2 || fullName.length > 120) {
+      res.status(400).json({ error: 'Họ và tên phải từ 2 đến 120 ký tự.' });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Mật khẩu phải từ 6 đến 128 ký tự.' });
+      return;
+    }
+
+    const accounts = readAccounts();
+    if (accounts.some((a) => a.phone === phone)) {
+      res.status(409).json({ error: `Số điện thoại ${phone} đã được đăng ký.` });
+      return;
+    }
+
+    const nowISO = new Date().toISOString();
+    const newAcc: StoredAccount = {
+      id: `acc-${crypto.randomUUID()}`,
+      phone,
+      fullName,
+      role,
+      unitName,
+      passwordHash: hashPassword(password),
+      active: true,
+      createdAt: nowISO,
+      updatedAt: nowISO,
+    };
+
+    accounts.push(newAcc);
+    saveAccounts(accounts);
+    res.status(201).json({ account: toPublicAccount(newAcc) });
+  });
+
+  // Admin: update account (active, role, unitName, fullName, password reset)
+  app.patch(
+    '/api/auth/accounts/:id',
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const targetId = String(req.params.id || '');
+      const accounts = readAccounts();
+      const idx = accounts.findIndex((a) => a.id === targetId);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Không tìm thấy tài khoản.' });
+        return;
+      }
+
+      const body = req.body as {
+        fullName?: unknown;
+        role?: unknown;
+        unitName?: unknown;
+        active?: unknown;
+        password?: unknown;
+      };
+
+      const target = accounts[idx];
+      const currentTargetRole = normalizeAccountRole(target.role);
+      const nextRole: AccountRole =
+        body.role === 'admin' || body.role === 'viewer' ? body.role : currentTargetRole;
+      const nextActive = typeof body.active === 'boolean' ? body.active : target.active;
+
+      if (target.id === req.authUser!.id && (!nextActive || nextRole !== 'admin')) {
+        res
+          .status(400)
+          .json({ error: 'Không thể tự khóa hoặc hạ quyền quản trị của chính mình.' });
+        return;
+      }
+
+      const nextFullName =
+        typeof body.fullName === 'string' && body.fullName.trim().length >= 2
+          ? body.fullName.trim().slice(0, 120)
+          : target.fullName;
+      const nextUnitName =
+        typeof body.unitName === 'string' ? body.unitName.trim().slice(0, 120) : target.unitName;
+
+      let nextPasswordHash = target.passwordHash;
+      if (typeof body.password === 'string' && body.password.length > 0) {
+        if (body.password.length < 6 || body.password.length > 128) {
+          res.status(400).json({ error: 'Mật khẩu đặt lại phải từ 6 đến 128 ký tự.' });
+          return;
+        }
+        nextPasswordHash = hashPassword(body.password);
+      }
+
+      accounts[idx] = {
+        ...target,
+        fullName: nextFullName,
+        role: nextRole,
+        unitName: nextUnitName,
+        active: nextActive,
+        passwordHash: nextPasswordHash,
+        updatedAt: new Date().toISOString(),
+      };
+      saveAccounts(accounts);
+      res.json({ account: toPublicAccount(accounts[idx]) });
+    }
+  );
+
+  // Admin: delete account
+  app.delete(
+    '/api/auth/accounts/:id',
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const targetId = String(req.params.id || '');
+      if (targetId === req.authUser!.id) {
+        res.status(400).json({ error: 'Không thể tự xóa tài khoản đang đăng nhập.' });
+        return;
+      }
+      const accounts = readAccounts();
+      const filtered = accounts.filter((a) => a.id !== targetId);
+      if (filtered.length === accounts.length) {
+        res.status(404).json({ error: 'Không tìm thấy tài khoản.' });
+        return;
+      }
+      saveAccounts(filtered);
+      res.json({ ok: true });
+    }
+  );
+
+  // Authenticated read of shared application state (requires login)
+  app.get('/api/state', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+    const state = readAppState();
+    res.json(state);
+  });
+
+  // Authenticated read of commune ranking dataset (requires login)
+  app.get('/api/commune-data', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+    const communePath = path.resolve(process.cwd(), 'public', 'data', 'xh-du-lieu.json');
+    try {
+      if (!fs.existsSync(communePath)) {
+        res.json(null);
+        return;
+      }
+      const parsed = JSON.parse(fs.readFileSync(communePath, 'utf8'));
+      res.json(parsed);
+    } catch {
+      res.status(500).json({ error: 'Không thể đọc dữ liệu xếp hạng cấp xã.' });
+    }
+  });
+
+  // Block unauthenticated direct access to static data JSON files
+  app.use('/data', requireAuth);
+
+  // Admin-only write for tasks
+  app.put('/api/state/tasks', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as { tasks?: unknown };
+    if (!Array.isArray(body.tasks) || body.tasks.length > 5000) {
+      res.status(400).json({ error: 'Danh sách nhiệm vụ không hợp lệ.' });
+      return;
+    }
+    const current = readAppState();
+    const luuLuc = new Date().toISOString();
+    const next: AppStateStore = {
+      ...current,
+      tasks: body.tasks,
+      luuLuc,
+    };
+    saveAppState(next);
+    res.json({ ok: true, luuLuc });
+  });
+
+  // Admin-only write for Drive sync state & URL mappings
+  app.put('/api/state/drive', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as Partial<AppStateStore>;
+    const current = readAppState();
+
+    const driveUrl =
+      typeof body.driveUrl === 'string' && isSafeHttpUrl(body.driveUrl)
+        ? body.driveUrl
+        : current.driveUrl;
+
+    const customOverrides =
+      body.customOverrides && typeof body.customOverrides === 'object' && !Array.isArray(body.customOverrides)
+        ? Object.fromEntries(
+            Object.entries(body.customOverrides)
+              .filter(([k, v]) => typeof k === 'string' && typeof v === 'string')
+              .slice(0, 100)
+          )
+        : current.customOverrides;
+
+    const luuLuc = new Date().toISOString();
+    const next: AppStateStore = {
+      ...current,
+      driveUrl,
+      customOverrides,
+      discoveredFolders: Array.isArray(body.discoveredFolders)
+        ? body.discoveredFolders
+        : current.discoveredFolders,
+      driveMappings: Array.isArray(body.driveMappings)
+        ? body.driveMappings
+        : current.driveMappings,
+      scannedFiles: Array.isArray(body.scannedFiles)
+        ? body.scannedFiles
+        : current.scannedFiles,
+      driveSummary: body.driveSummary !== undefined ? body.driveSummary : current.driveSummary,
+      tasks: Array.isArray(body.tasks) ? body.tasks.slice(0, 5000) : current.tasks,
+      luuLuc,
+    };
+    saveAppState(next);
+    res.json({ ok: true, luuLuc });
+  });
+
+  // Admin-only write for Socio-Economic Indicators
+  app.put('/api/state/socio-economic', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as { socioEconomic?: unknown };
+    const raw = body?.socioEconomic;
+    if (!raw || typeof raw !== 'object') {
+      res.status(400).json({ error: 'Dữ liệu chỉ tiêu kinh tế - xã hội không hợp lệ.' });
+      return;
+    }
+    const obj = raw as {
+      nam?: unknown;
+      tieuDe?: unknown;
+      tepNguon?: unknown;
+      rows?: unknown;
+    };
+    if (!Array.isArray(obj.rows) || obj.rows.length > 500) {
+      res.status(400).json({ error: 'Danh sách chỉ tiêu kinh tế - xã hội không hợp lệ.' });
+      return;
+    }
+    const nam =
+      typeof obj.nam === 'number' && obj.nam >= 2020 && obj.nam <= 2050
+        ? Math.round(obj.nam)
+        : 2027;
+    const tieuDe =
+      typeof obj.tieuDe === 'string' && obj.tieuDe.trim()
+        ? obj.tieuDe.trim().slice(0, 260)
+        : `TỔNG HỢP CÁC CHỈ TIÊU PHÁT TRIỂN KINH TẾ - XÃ HỘI NĂM ${nam}`;
+    const tepNguon =
+      typeof obj.tepNguon === 'string' && obj.tepNguon.trim()
+        ? obj.tepNguon.trim().slice(0, 200)
+        : undefined;
+
+    const rows = obj.rows
+      .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+      .map((r, idx) => ({
+        id: String(r.id || `ktxh-${idx + 1}`).trim().slice(0, 80),
+        stt: String(r.stt ?? idx + 1).trim().slice(0, 30),
+        chiTieu: String(r.chiTieu ?? '').trim().slice(0, 500),
+        chiTieuKeHoach: String(r.chiTieuKeHoach ?? '').trim().slice(0, 200),
+        chiTieuHoanThanh: String(r.chiTieuHoanThanh ?? '').trim().slice(0, 200),
+        tyLeDat: String(r.tyLeDat ?? '').trim().slice(0, 120),
+        ghiChu: String(r.ghiChu ?? '').trim().slice(0, 500),
+      }));
+
+    const luuLuc = new Date().toISOString();
+    const socioEconomic = {
+      nam,
+      tieuDe,
+      capNhatLuc: luuLuc,
+      ...(tepNguon ? { tepNguon } : {}),
+      rows,
+    };
+
+    const current = readAppState();
+    saveAppState({
+      ...current,
+      socioEconomic,
+      luuLuc,
+    });
+    res.json({ ok: true, luuLuc, socioEconomic });
+  });
+
+  // Admin-only legacy .doc text/table extraction fallback
+  app.post(
+    '/api/socio-economic/parse-word',
+    express.json({ limit: '20mb' }),
+    requireAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const body = req.body as {
+        fileName?: unknown;
+        base64Data?: unknown;
+        defaultYear?: unknown;
+      };
+      const fileName = String(body.fileName || '').trim().slice(0, 200);
+      const b64 = typeof body.base64Data === 'string' ? body.base64Data.trim() : '';
+      const defaultYear =
+        typeof body.defaultYear === 'number' && body.defaultYear >= 2020 && body.defaultYear <= 2050
+          ? Math.round(body.defaultYear)
+          : 2027;
+
+      if (!b64) {
+        res.status(400).json({ error: 'Thiếu dữ liệu tệp Word.' });
+        return;
+      }
+
+      const buf = Buffer.from(b64, 'base64');
+      if (buf.byteLength === 0 || buf.byteLength > MAX_ANALYZE_BYTES) {
+        res.status(400).json({ error: 'Kích thước tệp Word không hợp lệ (tối đa 15MB).' });
+        return;
+      }
+
+      const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+      if (!apiKey) {
+        res.status(400).json({
+          error:
+            'Tệp định dạng .doc cũ (Word 97-2003) cần chuyển sang .docx để đọc trực tiếp. Vui lòng mở tệp trong Word và chọn Save As (.docx).',
+        });
+        return;
+      }
+
+      // Extract readable UTF-16LE / UTF-8 fragments from legacy .doc binary
+      const utf16Text = buf
+        .toString('utf16le')
+        .replace(/[^\p{L}\p{N}\s.,:%/\-–()]/gu, ' ')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      const asciiText = buf
+        .toString('latin1')
+        .replace(/[^\x20-\x7E\r\n]/g, ' ')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      const extractedText = (utf16Text.length > 150 ? utf16Text : asciiText).slice(0, 50000);
+
+      if (extractedText.length < 40) {
+        res.status(400).json({
+          error:
+            'Không trích xuất được bảng từ tệp .doc cũ. Vui lòng mở bằng Word và lưu lại thành tệp .docx.',
+        });
+        return;
+      }
+
+      try {
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: [
+            {
+              text: [
+                `Trích xuất bảng Tổng hợp các chỉ tiêu phát triển Kinh tế - Xã hội từ nội dung tệp "${fileName}" dưới đây.`,
+                'Trả về JSON với các trường: nam (số năm, mặc định ' + defaultYear + '), tieuDe, và mảng rows gồm { stt, chiTieu, chiTieuKeHoach, chiTieuHoanThanh, tyLeDat, ghiChu }.',
+                'Giữ nguyên số liệu gốc, ô trống trả về "".',
+                extractedText,
+              ].join('\n\n'),
+            },
+          ],
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                nam: { type: Type.INTEGER },
+                tieuDe: { type: Type.STRING },
+                rows: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      stt: { type: Type.STRING },
+                      chiTieu: { type: Type.STRING },
+                      chiTieuKeHoach: { type: Type.STRING },
+                      chiTieuHoanThanh: { type: Type.STRING },
+                      tyLeDat: { type: Type.STRING },
+                      ghiChu: { type: Type.STRING },
+                    },
+                    required: [
+                      'stt',
+                      'chiTieu',
+                      'chiTieuKeHoach',
+                      'chiTieuHoanThanh',
+                      'tyLeDat',
+                      'ghiChu',
+                    ],
+                  },
+                },
+              },
+              required: ['nam', 'tieuDe', 'rows'],
+            },
+          },
+        });
+
+        const parsed = JSON.parse(response.text || '{}') as {
+          nam?: number;
+          tieuDe?: string;
+          rows?: unknown[];
+        };
+        if (!Array.isArray(parsed.rows) || parsed.rows.length === 0) {
+          res.status(400).json({
+            error:
+              'Không đọc được bảng chỉ tiêu từ tệp .doc này. Vui lòng chuyển tệp sang định dạng .docx.',
+          });
+          return;
+        }
+        res.json(parsed);
+      } catch {
+        res.status(400).json({
+          error:
+            'Không đọc được tệp .doc cũ. Vui lòng mở bằng Word và lưu sang định dạng .docx rồi tải lên.',
+        });
+      }
+    }
+  );
+
+  // Admin-only AI document analysis for Drive evidence/official documents
+  app.post(
+    '/api/drive/analyze-document',
+    express.json({ limit: '20mb' }),
+    requireAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+      if (!apiKey) {
+        res.status(503).json({
+          error:
+            'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng thiết lập GEMINI_API_KEY trong Settings > Secrets để phân tích tài liệu.',
+        });
+        return;
+      }
+
+      const body = req.body as {
+        fileName?: unknown;
+        mimeType?: unknown;
+        base64Data?: unknown;
+        textContent?: unknown;
+        knownCodes?: unknown;
+      };
+
+      const fileName = String(body.fileName || '').trim().slice(0, 300);
+      const mimeType = String(body.mimeType || '').trim().toLowerCase();
+
+      if (!fileName) {
+        res.status(400).json({ error: 'Thiếu tên tệp cần phân tích.' });
+        return;
+      }
+      if (!ALLOWED_ANALYZE_MIMES.has(mimeType)) {
+        res.status(400).json({
+          error: `Định dạng tài liệu (${mimeType || 'không rõ'}) chưa được hỗ trợ phân tích nội dung.`,
+        });
+        return;
+      }
+
+      const knownCodes = Array.isArray(body.knownCodes)
+        ? body.knownCodes
+            .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+            .slice(0, 200)
+        : [];
+
+      const promptText = [
+        'Bạn là trợ lý phân tích văn bản hành chính Đảng và Nhà nước Việt Nam.',
+        `Hãy đọc kỹ nội dung tài liệu "${fileName}" để trích xuất chính xác thông tin phục vụ theo dõi tiến độ nhiệm vụ:`,
+        '1. docDate: Ngày ban hành chính thức của văn bản (định dạng YYYY-MM-DD). Chú ý tìm ở phần góc phải đầu văn bản (ví dụ: "Hướng Lập, ngày 15 tháng 11 năm 2026" hoặc "Quảng Trị, ngày ... tháng ... năm ...") hoặc phần chữ ký/dấu ban hành cuối văn bản. Không nhầm lẫn với ngày họp, ngày văn bản căn cứ được nhắc trong nội dung hoặc ngày tải tệp lên. Nếu hoàn toàn không có ngày ban hành, trả về chuỗi rỗng "".',
+        '2. docDateRaw: Cụm ngày ban hành nguyên văn đọc được trong tài liệu (ví dụ: "ngày 15 tháng 11 năm 2026").',
+        '3. docSymbol: Số và ký hiệu văn bản (ví dụ: "12-BC/ĐU", "45/KH-UBND"). Nếu không thấy, trả về "".',
+        `4. taskCode: Mã nhiệm vụ được đề cập trong tài liệu nếu có (ví dụ dạng NV-BT-01, NV-UBKT-02${knownCodes.length ? `; danh sách mã gợi ý: ${knownCodes.slice(0, 50).join(', ')}` : ''}). Nếu không có, trả về "".`,
+        '5. extractedDeadline: Nếu văn bản nêu rõ hạn hoàn thành / thời hạn báo cáo cụ thể cho nhiệm vụ (định dạng YYYY-MM-DD), trích xuất ngày đó; nếu chỉ là văn bản báo cáo kết quả đã thực hiện và không ấn định hạn mới thì trả về "".',
+        '6. extractedDeadlineRaw: Cụm thời hạn nguyên văn trong văn bản nếu có (ví dụ: "trước ngày 30/11/2026").',
+        '7. documentRole: Phân loại "evidence" nếu đây là báo cáo/kế hoạch/văn bản minh chứng kết quả thực hiện nhiệm vụ, "assignment" nếu đây là văn bản giao nhiệm vụ mới, hoặc "unknown".',
+        '8. summary: Tóm tắt ngắn gọn 1 câu tiếng Việt (tối đa 220 ký tự) về loại văn bản, nội dung chính và ngày ban hành nhận diện được.',
+        '9. confidence: "high" nếu thấy rõ dòng ngày ban hành/ký tên trong văn bản, "medium" nếu suy luận từ nội dung, "low" nếu mờ/không rõ.',
+      ].join('\n');
+
+      try {
+        const contentParts: Array<
+          { text: string } | { inlineData: { mimeType: string; data: string } }
+        > = [{ text: promptText }];
+
+        if (
+          mimeType === 'text/plain' ||
+          mimeType === 'text/csv' ||
+          mimeType === 'text/html'
+        ) {
+          let textData = typeof body.textContent === 'string' ? body.textContent : '';
+          if (!textData && typeof body.base64Data === 'string') {
+            const buf = Buffer.from(body.base64Data, 'base64');
+            if (buf.byteLength > MAX_ANALYZE_BYTES) {
+              res.status(413).json({ error: 'Tài liệu vượt quá giới hạn 15MB.' });
+              return;
+            }
+            textData = buf.toString('utf8');
+          }
+          if (!textData.trim()) {
+            res.status(400).json({ error: 'Tài liệu văn bản trống, không có nội dung để phân tích.' });
+            return;
+          }
+          contentParts.push({
+            text: `\n--- NỘI DUNG TÀI LIỆU ---\n${textData.slice(0, 80000)}`,
+          });
+        } else {
+          const b64 = typeof body.base64Data === 'string' ? body.base64Data.trim() : '';
+          if (!b64) {
+            res.status(400).json({ error: 'Thiếu dữ liệu nội dung tài liệu.' });
+            return;
+          }
+          const buf = Buffer.from(b64, 'base64');
+          if (buf.byteLength === 0) {
+            res.status(400).json({ error: 'Dữ liệu tài liệu không hợp lệ.' });
+            return;
+          }
+          if (buf.byteLength > MAX_ANALYZE_BYTES) {
+            res.status(413).json({ error: 'Tài liệu vượt quá giới hạn 15MB để phân tích.' });
+            return;
+          }
+
+          if (
+            mimeType ===
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          ) {
+            const docxText = await extractDocxText(buf);
+            if (!docxText.trim()) {
+              res.status(400).json({
+                error: 'Không trích xuất được nội dung chữ từ tệp Word (.docx).',
+              });
+              return;
+            }
+            contentParts.push({
+              text: `\n--- NỘI DUNG VĂN BẢN DOCX ---\n${docxText}`,
+            });
+          } else {
+            contentParts.push({
+              inlineData: {
+                mimeType,
+                data: buf.toString('base64'),
+              },
+            });
+          }
+        }
+
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: contentParts,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                docDate: { type: Type.STRING },
+                docDateRaw: { type: Type.STRING },
+                docSymbol: { type: Type.STRING },
+                taskCode: { type: Type.STRING },
+                extractedDeadline: { type: Type.STRING },
+                extractedDeadlineRaw: { type: Type.STRING },
+                documentRole: {
+                  type: Type.STRING,
+                  enum: ['evidence', 'assignment', 'unknown'],
+                },
+                summary: { type: Type.STRING },
+                confidence: {
+                  type: Type.STRING,
+                  enum: ['high', 'medium', 'low'],
+                },
+              },
+              required: [
+                'docDate',
+                'docDateRaw',
+                'docSymbol',
+                'taskCode',
+                'extractedDeadline',
+                'extractedDeadlineRaw',
+                'documentRole',
+                'summary',
+                'confidence',
+              ],
+            },
+          },
+        });
+
+        const rawText = response.text || '';
+        const parsed = JSON.parse(rawText) as {
+          docDate?: string;
+          docDateRaw?: string;
+          docSymbol?: string;
+          taskCode?: string;
+          extractedDeadline?: string;
+          extractedDeadlineRaw?: string;
+          documentRole?: string;
+          summary?: string;
+          confidence?: string;
+        };
+
+        const role =
+          parsed.documentRole === 'evidence' || parsed.documentRole === 'assignment'
+            ? parsed.documentRole
+            : 'unknown';
+        const confidence =
+          parsed.confidence === 'high' || parsed.confidence === 'medium'
+            ? parsed.confidence
+            : 'low';
+
+        res.json({
+          docDate: isValidISODate(parsed.docDate),
+          docDateRaw: String(parsed.docDateRaw || '').trim().slice(0, 160),
+          docSymbol: String(parsed.docSymbol || '').trim().slice(0, 120),
+          taskCode: String(parsed.taskCode || '').trim().toUpperCase().slice(0, 60),
+          extractedDeadline: isValidISODate(parsed.extractedDeadline),
+          extractedDeadlineRaw: String(parsed.extractedDeadlineRaw || '').trim().slice(0, 160),
+          documentRole: role,
+          summary: String(parsed.summary || '').trim().slice(0, 300),
+          confidence,
+          analyzedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Lỗi không xác định khi phân tích tài liệu.';
+        const status =
+          msg.includes('429') || msg.toLowerCase().includes('quota')
+            ? 429
+            : msg.includes('403') || msg.toLowerCase().includes('api key')
+              ? 403
+              : 500;
+        res.status(status).json({
+          error: `Không thể phân tích tài liệu qua AI: ${msg}`,
+        });
+      }
+    }
+  );
+
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*all', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+void startServer();
