@@ -224,6 +224,8 @@ export interface AdminAccount {
   role: AccountRole;
   unitName: string;
   active: boolean;
+  authMethod?: 'google' | 'phone';
+  viewerKey?: string;
   createdAt: string;
   updatedAt: string;
 }

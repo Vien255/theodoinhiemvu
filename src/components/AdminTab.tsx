@@ -16,6 +16,7 @@ interface AdminTabProps {
   currentUser: AdminAccount | null;
   unitNames: string[];
   onGoogleLogin: () => Promise<void>;
+  onPhoneAccess: (phone: string) => Promise<void>;
   onLogout: () => Promise<void> | void;
   onNotify: (msg: string) => void;
 }
@@ -27,10 +28,13 @@ export function AdminTab({
   currentUser,
   unitNames,
   onGoogleLogin,
+  onPhoneAccess,
   onLogout,
   onNotify,
 }: AdminTabProps) {
   const [loginBusy, setLoginBusy] = useState(false);
+  const [phoneInput, setPhoneInput] = useState('');
+  const [phoneBusy, setPhoneBusy] = useState(false);
 
   // Accounts list & creation (admin only, live synced via Firestore)
   const [accounts, setAccounts] = useState<AdminAccount[]>([]);
@@ -113,6 +117,17 @@ export function AdminTab({
     }
   };
 
+  const handlePhoneAccessSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (phoneBusy) return;
+    setPhoneBusy(true);
+    try {
+      await onPhoneAccess(phoneInput);
+    } finally {
+      setPhoneBusy(false);
+    }
+  };
+
   const handleCreateAccount = async (e: FormEvent) => {
     e.preventDefault();
     if (!currentUser) return;
@@ -124,15 +139,16 @@ export function AdminTab({
         email: newEmail,
         fullName: newName,
         phone: newPhone,
-        role: newRole,
+        role: newEmail.trim() ? newRole : 'viewer',
         unitName: newUnit,
       });
       setNewEmail('');
       setNewName('');
       setNewPhone('');
       setNewRole('viewer');
+      const targetLabel = created.email || created.phone;
       onNotify(
-        `Đã cấp quyền tài khoản ${created.fullName} (${created.email}) với vai trò ${
+        `Đã cấp quyền tài khoản ${created.fullName} (${targetLabel}) với vai trò ${
           created.role === 'admin' ? 'Quản trị viên' : 'Chỉ xem'
         }.`
       );
@@ -214,15 +230,14 @@ export function AdminTab({
       <section id="tab-quan-tri" className="tq">
         <div className="panel auth-gate">
           <header>
-            <h2>Đăng nhập để xem nội dung theo dõi</h2>
-            <span className="chuthich">Xác thực bằng tài khoản Google</span>
+            <h2>Truy cập hệ thống theo dõi</h2>
+            <span className="chuthich">Nhập số điện thoại hoặc đăng nhập Google</span>
           </header>
           <div className="than">
             <p className="auth-gate-lead">
-              Dữ liệu nhiệm vụ được lưu trữ tập trung và đồng bộ trực tiếp trên Firebase. Mọi tài
-              khoản Google đã được quản trị viên cấp quyền đều xem được toàn bộ nhiệm vụ, xếp hạng
-              cấp xã và chỉ tiêu KT-XH; chỉ tài khoản quản trị mới có quyền chỉnh sửa và quản lý
-              hệ thống.
+              Cán bộ đã được quản trị viên cấp quyền có thể <b>nhập số điện thoại</b> để truy cập
+              xem toàn bộ nhiệm vụ, văn bản giao, xếp hạng cấp xã và chỉ tiêu KT-XH mà không cần
+              đăng nhập Gmail. Tài khoản quản trị viên đăng nhập bằng Google để chỉnh sửa dữ liệu.
             </p>
 
             {authGateError && (
@@ -234,18 +249,55 @@ export function AdminTab({
                   <p style={{ margin: 0 }}>{authGateError}</p>
                   {pendingEmail && (
                     <p style={{ margin: '6px 0 0', fontSize: '12.5px', color: 'var(--ink-2)' }}>
-                      Đang chọn tài khoản: <b>{pendingEmail}</b>
+                      Đang chọn tài khoản Google: <b>{pendingEmail}</b>
                     </p>
                   )}
                 </div>
               </div>
             )}
 
+            <form
+              onSubmit={(e) => void handlePhoneAccessSubmit(e)}
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: '10px',
+                alignItems: 'flex-end',
+                marginBottom: '16px',
+                paddingBottom: '16px',
+                borderBottom: '1px solid var(--line)',
+              }}
+            >
+              <label className="o" style={{ flex: '1 1 230px', marginBottom: 0 }}>
+                <span>Số điện thoại truy cập (không cần Gmail)</span>
+                <input
+                  type="tel"
+                  inputMode="numeric"
+                  value={phoneInput}
+                  onChange={(e) => setPhoneInput(e.target.value)}
+                  placeholder="Ví dụ: 0912345678"
+                  autoComplete="tel"
+                  required
+                />
+              </label>
+              <button
+                type="submit"
+                className="btn chinh"
+                disabled={phoneBusy || loginBusy}
+              >
+                {phoneBusy ? 'Đang kiểm tra…' : 'Truy cập trang'}
+              </button>
+            </form>
+
+            <p className="chuthich" style={{ margin: '0 0 10px' }}>
+              Hoặc đăng nhập bằng tài khoản Google (dành cho Quản trị viên & đồng bộ Drive):
+            </p>
+
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', alignItems: 'center' }}>
               <button
                 type="button"
                 className="gsi-material-button"
-                disabled={loginBusy}
+                disabled={loginBusy || phoneBusy}
                 onClick={() => void triggerGoogleLogin()}
               >
                 <div className="gsi-material-button-state" />
@@ -274,7 +326,7 @@ export function AdminTab({
                   <span className="gsi-material-button-contents">
                     {loginBusy
                       ? 'Đang mở cửa sổ đăng nhập Google…'
-                      : authGateError
+                      : authGateError && pendingEmail
                         ? 'Chọn tài khoản Google khác'
                         : 'Đăng nhập bằng tài khoản Google'}
                   </span>
@@ -286,9 +338,9 @@ export function AdminTab({
                   type="button"
                   className="btn nho"
                   onClick={() => void onLogout()}
-                  disabled={loginBusy}
+                  disabled={loginBusy || phoneBusy}
                 >
-                  Đăng xuất tài khoản hiện tại
+                  Đăng xuất tài khoản Google hiện tại
                 </button>
               )}
             </div>
@@ -386,10 +438,10 @@ export function AdminTab({
         <>
           <div className="panel">
             <header>
-              <h2>Cấp quyền tài khoản mới</h2>
+              <h2>Cấp quyền truy cập mới</h2>
               <span className="chuthich">
-                Thêm địa chỉ Email Google của cán bộ để đăng nhập đồng bộ trên mọi thiết bị; mặc
-                định ở chế độ chỉ xem
+                Chỉ cần nhập Số điện thoại để cán bộ vào xem trang không cần Gmail; nhập thêm Email
+                Google nếu muốn cấp quyền Quản trị viên
               </span>
             </header>
             <div className="than">
@@ -405,13 +457,13 @@ export function AdminTab({
 
                 <div className="admin-grid-create">
                   <label className="o">
-                    <span>Email Google *</span>
+                    <span>Số điện thoại (truy cập không cần Gmail)</span>
                     <input
-                      type="email"
-                      value={newEmail}
-                      onChange={(e) => setNewEmail(e.target.value)}
-                      placeholder="Ví dụ: canbo.huonglap@gmail.com"
-                      required
+                      type="tel"
+                      inputMode="numeric"
+                      value={newPhone}
+                      onChange={(e) => setNewPhone(e.target.value)}
+                      placeholder="Ví dụ: 0912345678"
                     />
                   </label>
 
@@ -427,13 +479,31 @@ export function AdminTab({
                   </label>
 
                   <label className="o">
+                    <span>Email Google (tùy chọn)</span>
+                    <input
+                      type="email"
+                      value={newEmail}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setNewEmail(val);
+                        if (!val.trim() && newRole === 'admin') {
+                          setNewRole('viewer');
+                        }
+                      }}
+                      placeholder="Không bắt buộc nếu chỉ dùng SĐT"
+                    />
+                  </label>
+
+                  <label className="o">
                     <span>Phân quyền</span>
                     <select
-                      value={newRole}
+                      value={newEmail.trim() ? newRole : 'viewer'}
                       onChange={(e) => setNewRole(e.target.value as AccountRole)}
                     >
                       <option value="viewer">Xem toàn hệ thống (không được chỉnh sửa)</option>
-                      <option value="admin">Quản trị viên (toàn quyền)</option>
+                      {newEmail.trim() ? (
+                        <option value="admin">Quản trị viên (toàn quyền)</option>
+                      ) : null}
                     </select>
                   </label>
 
@@ -449,20 +519,9 @@ export function AdminTab({
                     </select>
                   </label>
 
-                  <label className="o">
-                    <span>Số điện thoại (tùy chọn)</span>
-                    <input
-                      type="tel"
-                      inputMode="numeric"
-                      value={newPhone}
-                      onChange={(e) => setNewPhone(e.target.value)}
-                      placeholder="Ví dụ: 0912345678"
-                    />
-                  </label>
-
                   <div className="o" style={{ justifyContent: 'flex-end' }}>
                     <button type="submit" className="btn chinh" disabled={createBusy}>
-                      {createBusy ? 'Đang lưu tài khoản…' : '+ Cấp quyền tài khoản'}
+                      {createBusy ? 'Đang lưu tài khoản…' : '+ Cấp quyền truy cập'}
                     </button>
                   </div>
                 </div>
@@ -594,7 +653,7 @@ export function AdminTab({
                         return (
                           <tr key={acc.id}>
                             <td style={{ textAlign: 'left', fontWeight: 600 }}>
-                              {acc.email || '—'}
+                              {acc.email || <span className="chuthich">Chỉ dùng SĐT</span>}
                             </td>
                             <td style={{ textAlign: 'left' }}>
                               {acc.fullName}
@@ -642,19 +701,21 @@ export function AdminTab({
                                     flexWrap: 'wrap',
                                   }}
                                 >
-                                  <button
-                                    type="button"
-                                    className={`btn nho${accIsAdmin ? '' : ' chinh'}`}
-                                    onClick={() => {
-                                      setDeleteTarget(null);
-                                      setRoleChangeTarget({
-                                        account: acc,
-                                        nextRole: accIsAdmin ? 'viewer' : 'admin',
-                                      });
-                                    }}
-                                  >
-                                    {accIsAdmin ? 'Hủy quyền QT' : 'Cấp quyền quản trị'}
-                                  </button>
+                                  {acc.email ? (
+                                    <button
+                                      type="button"
+                                      className={`btn nho${accIsAdmin ? '' : ' chinh'}`}
+                                      onClick={() => {
+                                        setDeleteTarget(null);
+                                        setRoleChangeTarget({
+                                          account: acc,
+                                          nextRole: accIsAdmin ? 'viewer' : 'admin',
+                                        });
+                                      }}
+                                    >
+                                      {accIsAdmin ? 'Hủy quyền QT' : 'Cấp quyền quản trị'}
+                                    </button>
+                                  ) : null}
                                   <button
                                     type="button"
                                     className="btn nho"

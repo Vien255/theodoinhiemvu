@@ -73,6 +73,82 @@ export async function computeInviteId(email: string): Promise<string> {
   return normalized.replace(/[^a-z0-9]/g, '_').slice(0, 120) || 'invite';
 }
 
+export function normalizePhoneNumber(raw: unknown): string {
+  const digits = String(raw || '')
+    .trim()
+    .replace(/[\s.\-()]/g, '');
+  if (digits.startsWith('+84')) {
+    return `0${digits.slice(3)}`;
+  }
+  if (digits.startsWith('84') && digits.length >= 11) {
+    return `0${digits.slice(2)}`;
+  }
+  return digits;
+}
+
+export function isValidVietnamesePhone(phone: string): boolean {
+  return /^0\d{9,10}$/.test(phone);
+}
+
+export function maskPhoneNumber(phone: string): string {
+  const norm = normalizePhoneNumber(phone);
+  if (norm.length < 7) return norm;
+  return `${norm.slice(0, 3)}***${norm.slice(-4)}`;
+}
+
+export async function computePhoneHash(phoneRaw: string): Promise<string> {
+  const normalized = normalizePhoneNumber(phoneRaw);
+  const salted = `hl-phone-v1:${normalized}`;
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(salted)
+    );
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  return normalized.replace(/[^a-z0-9]/g, '_').slice(0, 120) || 'phone';
+}
+
+function generateViewerKey(): string {
+  const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  let out = 'vk_';
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    const arr = new Uint8Array(28);
+    crypto.getRandomValues(arr);
+    for (let i = 0; i < arr.length; i++) {
+      out += chars[arr[i] % chars.length];
+    }
+    return out;
+  }
+  return `vk_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+}
+
+let cachedViewerKey: string | null = null;
+
+async function getOrEnsureViewerKey(adminUid: string): Promise<string> {
+  if (cachedViewerKey) return cachedViewerKey;
+  const cfgRef = doc(db, 'workspace', 'viewerConfig');
+  const snap = await getDoc(cfgRef);
+  if (snap.exists()) {
+    const d = snap.data();
+    if (typeof d.viewerKey === 'string' && /^[a-zA-Z0-9_\-]+$/.test(d.viewerKey) && d.enabled === true) {
+      cachedViewerKey = d.viewerKey;
+      return cachedViewerKey;
+    }
+  }
+  const nextKey = generateViewerKey();
+  await setDoc(cfgRef, {
+    viewerKey: nextKey,
+    enabled: true,
+    updatedByUid: adminUid,
+    updatedAt: serverTimestamp(),
+  });
+  cachedViewerKey = nextKey;
+  return nextKey;
+}
+
 function tsToIso(val: unknown): string {
   if (!val) return new Date().toISOString();
   if (typeof val === 'string') return val;
@@ -280,10 +356,91 @@ export async function resolveAuthorizedUser(user: User): Promise<ResolveAuthResu
       role: assignedRole,
       unitName: assignedUnit,
       active: true,
+      authMethod: 'google',
       createdAt: tsToIso(invite.createdAt),
       updatedAt: tsToIso(invite.updatedAt),
     },
   };
+}
+
+export async function resolvePhoneAccess(phoneRaw: string): Promise<ResolveAuthResult> {
+  const phone = normalizePhoneNumber(phoneRaw);
+  if (!isValidVietnamesePhone(phone)) {
+    return {
+      authorized: false,
+      reason: 'Số điện thoại không hợp lệ (vui lòng nhập đúng 10–11 chữ số, ví dụ: 0912345678).',
+    };
+  }
+
+  const phoneHash = await computePhoneHash(phone);
+  const path = `phoneAccess/${phoneHash}`;
+  let snap;
+  try {
+    snap = await getDoc(doc(db, 'phoneAccess', phoneHash));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+
+  if (!snap.exists()) {
+    return {
+      authorized: false,
+      reason: `Số điện thoại ${phone} chưa được quản trị viên cấp quyền truy cập trang.`,
+    };
+  }
+
+  const d = snap.data();
+  if (d.active !== true) {
+    return {
+      authorized: false,
+      reason: `Số điện thoại ${phone} hiện đang bị quản trị viên tạm khóa.`,
+    };
+  }
+
+  const viewerKey = typeof d.viewerKey === 'string' ? d.viewerKey : '';
+  if (!viewerKey) {
+    return {
+      authorized: false,
+      reason: 'Cấu hình truy cập theo số điện thoại chưa sẵn sàng. Vui lòng liên hệ quản trị viên.',
+    };
+  }
+
+  return {
+    authorized: true,
+    account: {
+      id: phoneHash,
+      phone,
+      fullName: `Truy cập SĐT (${maskPhoneNumber(phone)})`,
+      role: 'viewer',
+      unitName: String(d.unitName || 'Đảng ủy xã Hướng Lập'),
+      active: true,
+      authMethod: 'phone',
+      viewerKey,
+      createdAt: tsToIso(d.createdAt),
+      updatedAt: tsToIso(d.updatedAt),
+    },
+  };
+}
+
+export function subscribePhoneAccessStatus(
+  phoneHash: string,
+  onRevoked: (reason: string) => void
+): () => void {
+  if (!phoneHash) return () => {};
+  return onSnapshot(
+    doc(db, 'phoneAccess', phoneHash),
+    (snap) => {
+      if (!snap.exists()) {
+        onRevoked('Số điện thoại này đã bị quản trị viên thu hồi quyền truy cập.');
+        return;
+      }
+      if (snap.data().active !== true) {
+        onRevoked('Số điện thoại này đã bị quản trị viên tạm khóa.');
+      }
+    },
+    () => {
+      // ignore transient listener error
+    }
+  );
 }
 
 async function ensureOwnerInRoster(owner: AdminAccount): Promise<void> {
@@ -384,19 +541,277 @@ export async function ensureInitialWorkspaceSeed(adminUid: string): Promise<void
     if (!socioSnap.exists()) {
       await saveFirestoreSocioEconomic(adminUid, createDefaultSocioEconomicDataset());
     }
+
+    await ensureViewerMirrorSync(adminUid);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'workspace');
   }
 }
 
-export function subscribeWorkspace(handlers: {
-  onTasks: (state: WorkspaceTasksState) => void;
-  onSocioEconomic: (dataset: SocioEconomicDataset) => void;
-  onDrive: (drive: WorkspaceDriveState) => void;
-  onError: (err: unknown) => void;
-}): () => void {
+function timestampSeconds(val: unknown): number {
+  if (!val || typeof val !== 'object') return 0;
+  if ('seconds' in val && typeof (val as { seconds?: unknown }).seconds === 'number') {
+    return (val as { seconds: number }).seconds;
+  }
+  return 0;
+}
+
+export function formatFirestoreSyncError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  let detail = raw;
+  try {
+    const parsed = JSON.parse(raw) as { error?: unknown };
+    if (parsed && typeof parsed.error === 'string' && parsed.error) {
+      detail = parsed.error;
+    }
+  } catch {
+    // not JSON
+  }
+
+  const lower = detail.toLowerCase();
+  if (lower.includes('quota exceeded') || lower.includes('resource-exhausted')) {
+    return 'Hết hạn mức đọc/ghi miễn phí trong ngày của Firebase (Spark). Hệ thống sẽ tự mở lại vào ngày hôm sau.';
+  }
+  if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+    return 'Bị từ chối quyền đồng bộ Firebase (tài khoản chưa được cấp quyền, phiên đã hết hạn hoặc bản web đang chạy mã cũ).';
+  }
+  if (lower.includes('the client is offline') || lower.includes('unavailable') || lower.includes('network')) {
+    return 'Mất kết nối mạng tới máy chủ Firebase. Vui lòng kiểm tra Internet rồi tải lại trang.';
+  }
+  if (lower.includes('exceeds the maximum allowed size') || lower.includes('1048576') || lower.includes('too large')) {
+    return 'Dung lượng dữ liệu vượt quá giới hạn 1 MB/tài liệu của Firestore. Vui lòng tách bớt nhiệm vụ hoặc tệp lớn.';
+  }
+  return detail || 'Lỗi đồng bộ dữ liệu Firebase.';
+}
+
+export async function ensureViewerMirrorSync(adminUid: string): Promise<void> {
+  try {
+    const viewerKey = await getOrEnsureViewerKey(adminUid);
+
+    const [
+      wsTasksSnap,
+      wsSocioSnap,
+      wsDriveSnap,
+      wsRosterSnap,
+      vTasksSnap,
+      vSocioSnap,
+      vDriveSnap,
+    ] = await Promise.all([
+      getDoc(doc(db, 'workspace', 'tasks')),
+      getDoc(doc(db, 'workspace', 'socioEconomic')),
+      getDoc(doc(db, 'workspace', 'drive')),
+      getDoc(doc(db, 'workspace', 'roster')),
+      getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks')),
+      getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'socioEconomic')),
+      getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'drive')),
+    ]);
+
+    const batch = writeBatch(db);
+    let hasWrites = false;
+
+    if (wsTasksSnap.exists()) {
+      const d = wsTasksSnap.data();
+      const wsTasksList = Array.isArray(d.tasks) ? d.tasks : [];
+      const wsVanbanList = Array.isArray(d.vanban) ? d.vanban : [];
+      const wsLuuLuc = String(d.luuLuc || '').slice(0, 64);
+
+      const vd = vTasksSnap.exists() ? vTasksSnap.data() : null;
+      const vTasksList = vd && Array.isArray(vd.tasks) ? vd.tasks : [];
+      const vLuuLuc = vd ? String(vd.luuLuc || '') : '';
+      const tasksNeedSync =
+        !vTasksSnap.exists() ||
+        vLuuLuc !== wsLuuLuc ||
+        vTasksList.length !== wsTasksList.length ||
+        timestampSeconds(d.updatedAt) > timestampSeconds(vd?.updatedAt);
+
+      if (tasksNeedSync) {
+        batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks'), {
+          tasks: sanitizeForFirestore(wsTasksList.slice(0, 1500)),
+          vanban: sanitizeForFirestore(wsVanbanList.slice(0, 500)),
+          luuLuc: (wsLuuLuc || new Date().toISOString()).slice(0, 64),
+          updatedByUid: adminUid,
+          updatedAt: serverTimestamp(),
+        });
+        hasWrites = true;
+      }
+    }
+
+    if (wsSocioSnap.exists()) {
+      const d = wsSocioSnap.data();
+      const wsRows = Array.isArray(d.rows) ? d.rows : [];
+      const wsCapNhat = String(d.capNhatLuc || '').slice(0, 64);
+      const vd = vSocioSnap.exists() ? vSocioSnap.data() : null;
+      const vRows = vd && Array.isArray(vd.rows) ? vd.rows : [];
+      const socioNeedSync =
+        !vSocioSnap.exists() ||
+        String(vd?.capNhatLuc || '') !== wsCapNhat ||
+        vRows.length !== wsRows.length ||
+        timestampSeconds(d.updatedAt) > timestampSeconds(vd?.updatedAt);
+
+      if (socioNeedSync) {
+        const socioPayload: Record<string, unknown> = {
+          nam: typeof d.nam === 'number' ? Math.round(d.nam) : 2027,
+          tieuDe: String(d.tieuDe || 'TỔNG HỢP CÁC CHỈ TIÊU PHÁT TRIỂN KINH TẾ - XÃ HỘI').slice(0, 260),
+          capNhatLuc: (wsCapNhat || new Date().toISOString()).slice(0, 64),
+          rows: sanitizeForFirestore(wsRows.slice(0, 500)),
+          updatedByUid: adminUid,
+          updatedAt: serverTimestamp(),
+        };
+        if (typeof d.tepNguon === 'string' && d.tepNguon) {
+          socioPayload.tepNguon = d.tepNguon.slice(0, 200);
+        }
+        batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'socioEconomic'), socioPayload);
+        hasWrites = true;
+      }
+    }
+
+    if (wsDriveSnap.exists()) {
+      const d = wsDriveSnap.data();
+      const vd = vDriveSnap.exists() ? vDriveSnap.data() : null;
+      const wsFilesCount = Array.isArray(d.scannedFiles) ? d.scannedFiles.length : 0;
+      const vFilesCount = vd && Array.isArray(vd.scannedFiles) ? vd.scannedFiles.length : 0;
+      const driveNeedSync =
+        !vDriveSnap.exists() ||
+        String(d.driveUrl || '') !== String(vd?.driveUrl || '') ||
+        wsFilesCount !== vFilesCount ||
+        timestampSeconds(d.updatedAt) > timestampSeconds(vd?.updatedAt);
+
+      if (driveNeedSync) {
+        const rawOverrides =
+          d.customOverrides && typeof d.customOverrides === 'object'
+            ? Object.fromEntries(
+                Object.entries(d.customOverrides as Record<string, unknown>).slice(0, 100)
+              )
+            : {};
+        batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'drive'), {
+          driveUrl: String(d.driveUrl || DEFAULT_DRIVE_FOLDER).slice(0, 500),
+          customOverrides: sanitizeForFirestore(rawOverrides),
+          discoveredFolders: sanitizeForFirestore(
+            (Array.isArray(d.discoveredFolders) ? d.discoveredFolders : []).slice(0, 300)
+          ),
+          driveMappings: sanitizeForFirestore(
+            (Array.isArray(d.driveMappings) ? d.driveMappings : []).slice(0, 300)
+          ),
+          scannedFiles: sanitizeForFirestore(
+            (Array.isArray(d.scannedFiles) ? d.scannedFiles : []).slice(0, 1500)
+          ),
+          driveSummary: sanitizeForFirestore(d.driveSummary ?? null),
+          updatedByUid: adminUid,
+          updatedAt: serverTimestamp(),
+        });
+        hasWrites = true;
+      }
+    }
+
+    if (wsRosterSnap.exists()) {
+      const accounts = Array.isArray(wsRosterSnap.data().accounts)
+        ? (wsRosterSnap.data().accounts as AdminAccount[])
+        : [];
+      for (const acc of accounts) {
+        const phone = normalizePhoneNumber(acc.phone);
+        if (!isValidVietnamesePhone(phone)) continue;
+        const phoneHash = await computePhoneHash(phone);
+        const phoneRef = doc(db, 'phoneAccess', phoneHash);
+        const phoneSnap = await getDoc(phoneRef);
+        const unitName = String(acc.unitName || '').trim().slice(0, 120);
+        const active = acc.active === true;
+        if (!phoneSnap.exists()) {
+          batch.set(phoneRef, {
+            phoneHash,
+            active,
+            viewerKey,
+            unitName,
+            createdByUid: adminUid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          hasWrites = true;
+        } else {
+          const pd = phoneSnap.data();
+          if (pd.active !== active || pd.viewerKey !== viewerKey || (pd.unitName || '') !== unitName) {
+            batch.update(phoneRef, {
+              active,
+              viewerKey,
+              unitName,
+              updatedAt: serverTimestamp(),
+            });
+            hasWrites = true;
+          }
+        }
+      }
+    }
+
+    if (hasWrites) {
+      await batch.commit();
+    }
+
+    // Backfill missing taskFiles individually so >10 MiB cumulative files never fail the core batch
+    if (wsTasksSnap.exists()) {
+      const taskList = Array.isArray(wsTasksSnap.data().tasks)
+        ? (wsTasksSnap.data().tasks as Task[])
+        : [];
+      const fileIds = [
+        ...new Set(taskList.map((t) => t.vbGiaoFile?.id).filter((id): id is string => Boolean(id))),
+      ];
+      for (const fileId of fileIds) {
+        try {
+          const mirrorFileRef = doc(db, 'viewerSpaces', viewerKey, 'taskFiles', fileId);
+          const mirrorSnap = await getDoc(mirrorFileRef);
+          if (!mirrorSnap.exists()) {
+            const origSnap = await getDoc(doc(db, 'taskFiles', fileId));
+            if (origSnap.exists()) {
+              const fd = origSnap.data();
+              const mirrorPayload: Record<string, unknown> = {
+                fileId,
+                name: String(fd.name || 'van-ban-giao').slice(0, 240),
+                mimeType: String(fd.mimeType || 'application/octet-stream').slice(0, 160),
+                size: Number(fd.size || 1),
+                dataBase64: String(fd.dataBase64 || ''),
+                createdByUid: adminUid,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              };
+              if (typeof fd.taskId === 'string' && fd.taskId) {
+                mirrorPayload.taskId = fd.taskId.slice(0, 128);
+              }
+              await setDoc(mirrorFileRef, mirrorPayload);
+            }
+          }
+        } catch (fileErr) {
+          console.warn('Viewer mirror taskFile sync skipped:', fileId, fileErr);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Viewer mirror sync warning:', err);
+  }
+}
+
+export function subscribeWorkspace(
+  handlers: {
+    onTasks: (state: WorkspaceTasksState) => void;
+    onSocioEconomic: (dataset: SocioEconomicDataset) => void;
+    onDrive: (drive: WorkspaceDriveState) => void;
+    onError: (err: unknown) => void;
+  },
+  viewerKey?: string
+): () => void {
+  const tasksDocRef = viewerKey
+    ? doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks')
+    : doc(db, 'workspace', 'tasks');
+  const socioDocRef = viewerKey
+    ? doc(db, 'viewerSpaces', viewerKey, 'docs', 'socioEconomic')
+    : doc(db, 'workspace', 'socioEconomic');
+  const driveDocRef = viewerKey
+    ? doc(db, 'viewerSpaces', viewerKey, 'docs', 'drive')
+    : doc(db, 'workspace', 'drive');
+
+  const tasksPath = viewerKey ? `viewerSpaces/${viewerKey}/docs/tasks` : 'workspace/tasks';
+  const socioPath = viewerKey ? `viewerSpaces/${viewerKey}/docs/socioEconomic` : 'workspace/socioEconomic';
+  const drivePath = viewerKey ? `viewerSpaces/${viewerKey}/docs/drive` : 'workspace/drive';
+
   const unsubTasks = onSnapshot(
-    doc(db, 'workspace', 'tasks'),
+    tasksDocRef,
     (snap) => {
       if (!snap.exists()) {
         handlers.onTasks({ tasks: [], vanban: [], luuLuc: '' });
@@ -411,7 +826,7 @@ export function subscribeWorkspace(handlers: {
     },
     (error) => {
       try {
-        handleFirestoreError(error, OperationType.GET, 'workspace/tasks');
+        handleFirestoreError(error, OperationType.GET, tasksPath);
       } catch (wrapped) {
         handlers.onError(wrapped);
       }
@@ -419,7 +834,7 @@ export function subscribeWorkspace(handlers: {
   );
 
   const unsubSocio = onSnapshot(
-    doc(db, 'workspace', 'socioEconomic'),
+    socioDocRef,
     (snap) => {
       if (!snap.exists()) {
         handlers.onSocioEconomic(createDefaultSocioEconomicDataset());
@@ -429,7 +844,7 @@ export function subscribeWorkspace(handlers: {
     },
     (error) => {
       try {
-        handleFirestoreError(error, OperationType.GET, 'workspace/socioEconomic');
+        handleFirestoreError(error, OperationType.GET, socioPath);
       } catch (wrapped) {
         handlers.onError(wrapped);
       }
@@ -437,7 +852,7 @@ export function subscribeWorkspace(handlers: {
   );
 
   const unsubDrive = onSnapshot(
-    doc(db, 'workspace', 'drive'),
+    driveDocRef,
     (snap) => {
       if (!snap.exists()) {
         handlers.onDrive({
@@ -471,7 +886,7 @@ export function subscribeWorkspace(handlers: {
     },
     (error) => {
       try {
-        handleFirestoreError(error, OperationType.GET, 'workspace/drive');
+        handleFirestoreError(error, OperationType.GET, drivePath);
       } catch (wrapped) {
         handlers.onError(wrapped);
       }
@@ -494,13 +909,18 @@ export async function saveFirestoreTasks(
   const luuLuc = (luuLucValue || new Date().toISOString()).slice(0, 64);
   const path = 'workspace/tasks';
   try {
-    await setDoc(doc(db, 'workspace', 'tasks'), {
+    const viewerKey = await getOrEnsureViewerKey(adminUid);
+    const payload = {
       tasks: sanitizeForFirestore(tasks.slice(0, 1500)),
       vanban: sanitizeForFirestore(vanban.slice(0, 500)),
       luuLuc,
       updatedByUid: adminUid,
       updatedAt: serverTimestamp(),
-    });
+    };
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'workspace', 'tasks'), payload);
+    batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks'), payload);
+    await batch.commit();
     return luuLuc;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
@@ -535,7 +955,11 @@ export async function saveFirestoreSocioEconomic(
     payload.tepNguon = dataset.tepNguon.trim().slice(0, 200);
   }
   try {
-    await setDoc(doc(db, 'workspace', 'socioEconomic'), payload);
+    const viewerKey = await getOrEnsureViewerKey(adminUid);
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'workspace', 'socioEconomic'), payload);
+    batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'socioEconomic'), payload);
+    await batch.commit();
     return {
       luuLuc,
       socioEconomic: {
@@ -561,14 +985,21 @@ export async function saveFirestoreDriveState(
   const luuLuc = new Date().toISOString().slice(0, 64);
   const path = 'workspace/drive';
   try {
-    const existingDrive = await getDoc(doc(db, 'workspace', 'drive'));
+    const [existingDrive, viewerKey] = await Promise.all([
+      getDoc(doc(db, 'workspace', 'drive')),
+      getOrEnsureViewerKey(adminUid),
+    ]);
     const prev = existingDrive.exists() ? existingDrive.data() : {};
+
+    const rawOverrides =
+      state.customOverrides ?? (prev.customOverrides as Record<string, string>) ?? {};
+    const clampedOverrides = Object.fromEntries(
+      Object.entries(rawOverrides).slice(0, 100)
+    );
 
     const drivePayload = {
       driveUrl: String(state.driveUrl ?? prev.driveUrl ?? DEFAULT_DRIVE_FOLDER).slice(0, 500),
-      customOverrides: sanitizeForFirestore(
-        state.customOverrides ?? (prev.customOverrides as Record<string, string>) ?? {}
-      ),
+      customOverrides: sanitizeForFirestore(clampedOverrides),
       discoveredFolders: sanitizeForFirestore(
         (state.discoveredFolders ?? (prev.discoveredFolders as unknown[]) ?? []).slice(0, 300)
       ),
@@ -587,15 +1018,18 @@ export async function saveFirestoreDriveState(
 
     const batch = writeBatch(db);
     batch.set(doc(db, 'workspace', 'drive'), drivePayload);
+    batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'drive'), drivePayload);
 
     if (Array.isArray(state.tasks)) {
-      batch.set(doc(db, 'workspace', 'tasks'), {
+      const tasksPayload = {
         tasks: sanitizeForFirestore(state.tasks.slice(0, 1500)),
         vanban: sanitizeForFirestore((state.vanban || []).slice(0, 500)),
         luuLuc,
         updatedByUid: adminUid,
         updatedAt: serverTimestamp(),
-      });
+      };
+      batch.set(doc(db, 'workspace', 'tasks'), tasksPayload);
+      batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks'), tasksPayload);
     }
 
     await batch.commit();
@@ -646,45 +1080,75 @@ export function subscribeRoster(
 export async function createFirestoreAccountInvite(
   adminUid: string,
   input: {
-    email: string;
+    email?: string;
     fullName: string;
-    phone: string;
+    phone?: string;
     role: AccountRole;
     unitName: string;
   }
 ): Promise<AdminAccount> {
-  const email = input.email.trim().toLowerCase().slice(0, 200);
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+  const email = (input.email || '').trim().toLowerCase().slice(0, 200);
+  const phone = normalizePhoneNumber(input.phone || '').slice(0, 30);
+
+  if (!email && !phone) {
+    throw new Error('Vui lòng nhập ít nhất Số điện thoại hoặc Email Google để cấp quyền truy cập.');
+  }
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw new Error('Email Google không hợp lệ (ví dụ: canbo@gmail.com).');
   }
+  if (phone && !isValidVietnamesePhone(phone)) {
+    throw new Error('Số điện thoại không hợp lệ (ví dụ: 0912345678).');
+  }
+
   const fullName = input.fullName.trim().slice(0, 120);
   if (fullName.length < 2) {
     throw new Error('Họ và tên phải có ít nhất 2 ký tự.');
   }
-  const phone = input.phone.trim().slice(0, 30);
+
+  if (!email && input.role === 'admin') {
+    throw new Error(
+      'Tài khoản Quản trị viên cần có Email Google để xác thực khi chỉnh sửa dữ liệu. Nếu chỉ cấp theo Số điện thoại, vui lòng chọn quyền Xem toàn hệ thống.'
+    );
+  }
+
   const unitName = input.unitName.trim().slice(0, 120);
-  const role: AccountRole = input.role === 'admin' ? 'admin' : 'viewer';
-  const inviteId = await computeInviteId(email);
+  const role: AccountRole = email && input.role === 'admin' ? 'admin' : 'viewer';
+  const inviteId = email
+    ? await computeInviteId(email)
+    : `ph_${(await computePhoneHash(phone)).slice(0, 60)}`;
 
   const inviteRef = doc(db, 'accountInvites', inviteId);
   const rosterRef = doc(db, 'workspace', 'roster');
 
   try {
-    const existingInvite = await getDoc(inviteRef);
+    const [existingInvite, rosterSnap] = await Promise.all([
+      getDoc(inviteRef),
+      getDoc(rosterRef),
+    ]);
     if (existingInvite.exists()) {
-      throw new Error(`Email ${email} đã có trong danh sách tài khoản.`);
+      throw new Error(
+        email
+          ? `Email ${email} đã có trong danh sách tài khoản.`
+          : `Số điện thoại ${phone} đã có trong danh sách tài khoản.`
+      );
     }
 
-    const rosterSnap = await getDoc(rosterRef);
     const currentRoster = rosterSnap.exists() && Array.isArray(rosterSnap.data().accounts)
       ? (rosterSnap.data().accounts as AdminAccount[])
       : [];
+
+    if (phone && currentRoster.some((a) => normalizePhoneNumber(a.phone) === phone)) {
+      throw new Error(`Số điện thoại ${phone} đã được cấp quyền cho một tài khoản khác.`);
+    }
+    if (email && currentRoster.some((a) => (a.email || '').toLowerCase() === email)) {
+      throw new Error(`Email ${email} đã có trong danh sách tài khoản.`);
+    }
 
     const nowISO = new Date().toISOString();
     const newAccount: AdminAccount = {
       id: inviteId,
       inviteId,
-      email,
+      ...(email ? { email } : {}),
       phone,
       fullName,
       role,
@@ -713,10 +1177,42 @@ export async function createFirestoreAccountInvite(
       updatedByUid: adminUid,
       updatedAt: serverTimestamp(),
     });
+
+    if (phone) {
+      const [phoneHash, viewerKey] = await Promise.all([
+        computePhoneHash(phone),
+        getOrEnsureViewerKey(adminUid),
+      ]);
+      const phoneRef = doc(db, 'phoneAccess', phoneHash);
+      const phoneSnap = await getDoc(phoneRef);
+      if (phoneSnap.exists()) {
+        batch.update(phoneRef, {
+          active: true,
+          viewerKey,
+          unitName,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(phoneRef, {
+          phoneHash,
+          active: true,
+          viewerKey,
+          unitName,
+          createdByUid: adminUid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
     await batch.commit();
     return newAccount;
   } catch (err) {
-    if (err instanceof Error && err.message.includes('đã có trong danh sách')) {
+    if (
+      err instanceof Error &&
+      (err.message.includes('đã có trong danh sách') ||
+        err.message.includes('đã được cấp quyền'))
+    ) {
       throw err;
     }
     handleFirestoreError(err, OperationType.WRITE, `accountInvites/${inviteId}`);
@@ -738,6 +1234,11 @@ export async function updateFirestoreAccount(
   if (email === OWNER_ADMIN_EMAIL.toLowerCase() && (patch.role === 'viewer' || patch.active === false)) {
     throw new Error('Không thể hạ quyền hoặc khóa tài khoản quản trị gốc của hệ thống.');
   }
+  if (!email && patch.role === 'admin') {
+    throw new Error(
+      'Tài khoản chỉ dùng Số điện thoại không thể nâng lên Quản trị viên (cần có Email Google).'
+    );
+  }
 
   const inviteId = target.inviteId || target.id;
   const inviteRef = doc(db, 'accountInvites', inviteId);
@@ -755,10 +1256,14 @@ export async function updateFirestoreAccount(
       (inviteSnap.exists() ? String(inviteSnap.data().linkedUid || '') : '');
 
     const nextRole: AccountRole =
-      patch.role === 'admin' || patch.role === 'viewer' ? patch.role : target.role;
+      email && (patch.role === 'admin' || patch.role === 'viewer')
+        ? patch.role
+        : email
+          ? target.role
+          : 'viewer';
     const nextActive = typeof patch.active === 'boolean' ? patch.active : target.active;
     const nextFullName = (patch.fullName ?? target.fullName).trim().slice(0, 120);
-    const nextPhone = (patch.phone ?? target.phone).trim().slice(0, 30);
+    const nextPhone = normalizePhoneNumber(patch.phone ?? target.phone).slice(0, 30);
     const nextUnit = (patch.unitName ?? target.unitName).trim().slice(0, 120);
     const nowISO = new Date().toISOString();
 
@@ -797,6 +1302,38 @@ export async function updateFirestoreAccount(
           unitName: nextUnit,
           role: nextRole,
           active: nextActive,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    const oldPhone = normalizePhoneNumber(target.phone);
+    if (isValidVietnamesePhone(oldPhone) && oldPhone !== nextPhone) {
+      const oldHash = await computePhoneHash(oldPhone);
+      batch.delete(doc(db, 'phoneAccess', oldHash));
+    }
+    if (isValidVietnamesePhone(nextPhone)) {
+      const [phoneHash, viewerKey] = await Promise.all([
+        computePhoneHash(nextPhone),
+        getOrEnsureViewerKey(adminUid),
+      ]);
+      const phoneRef = doc(db, 'phoneAccess', phoneHash);
+      const phoneSnap = await getDoc(phoneRef);
+      if (phoneSnap.exists()) {
+        batch.update(phoneRef, {
+          active: nextActive,
+          viewerKey,
+          unitName: nextUnit,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(phoneRef, {
+          phoneHash,
+          active: nextActive,
+          viewerKey,
+          unitName: nextUnit,
+          createdByUid: adminUid,
+          createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       }
@@ -861,6 +1398,12 @@ export async function deleteFirestoreAccount(
       if (userSnap.exists()) {
         batch.delete(userRef);
       }
+    }
+
+    const phone = normalizePhoneNumber(target.phone);
+    if (isValidVietnamesePhone(phone)) {
+      const phoneHash = await computePhoneHash(phone);
+      batch.delete(doc(db, 'phoneAccess', phoneHash));
     }
 
     const currentRoster =
@@ -972,7 +1515,11 @@ export async function uploadTaskAssignmentFile(
       payload.taskId = taskId.slice(0, 128);
     }
 
-    await setDoc(doc(db, 'taskFiles', fileId), payload);
+    const viewerKey = await getOrEnsureViewerKey(adminUid);
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'taskFiles', fileId), payload);
+    batch.set(doc(db, 'viewerSpaces', viewerKey, 'taskFiles', fileId), payload);
+    await batch.commit();
 
     const record: TaskAssignmentFileData = {
       id: fileId,
@@ -998,14 +1545,20 @@ export async function uploadTaskAssignmentFile(
 }
 
 export async function getTaskAssignmentFile(
-  meta: TaskAssignmentFileMeta
+  meta: TaskAssignmentFileMeta,
+  viewerKey?: string
 ): Promise<TaskAssignmentFileData> {
   const cached = taskFileCache.get(meta.id);
   if (cached) return cached;
 
-  const path = `taskFiles/${meta.id}`;
+  const docRef = viewerKey
+    ? doc(db, 'viewerSpaces', viewerKey, 'taskFiles', meta.id)
+    : doc(db, 'taskFiles', meta.id);
+  const path = viewerKey
+    ? `viewerSpaces/${viewerKey}/taskFiles/${meta.id}`
+    : `taskFiles/${meta.id}`;
   try {
-    const snap = await getDoc(doc(db, 'taskFiles', meta.id));
+    const snap = await getDoc(docRef);
     if (!snap.exists()) {
       throw new Error(`Không tìm thấy tệp "${meta.name}" trên kho lưu trữ Firebase.`);
     }
@@ -1034,6 +1587,9 @@ export async function deleteTaskAssignmentFile(fileId: string): Promise<void> {
   taskFileCache.delete(fileId);
   try {
     await deleteDoc(doc(db, 'taskFiles', fileId));
+    if (cachedViewerKey) {
+      await deleteDoc(doc(db, 'viewerSpaces', cachedViewerKey, 'taskFiles', fileId));
+    }
   } catch {
     // non-fatal cleanup error
   }

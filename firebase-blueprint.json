@@ -74,8 +74,7 @@
         },
         "email": {
           "type": "string",
-          "format": "email",
-          "description": "Authorized Google account email",
+          "description": "Authorized Google account email (empty string for phone-only access)",
           "maxLength": 200
         },
         "fullName": {
@@ -324,6 +323,80 @@
       },
       "required": ["fileId", "name", "mimeType", "size", "dataBase64", "createdByUid", "createdAt", "updatedAt"]
     },
+    "WorkspaceViewerConfigDoc": {
+      "title": "WorkspaceViewerConfigDoc",
+      "description": "Admin-managed capability key enabling read-only phone-access viewer mirrors.",
+      "type": "object",
+      "properties": {
+        "viewerKey": {
+          "type": "string",
+          "description": "Opaque capability key for /viewerSpaces/{viewerKey}",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether phone-number viewer access is enabled"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Admin UID who updated viewer config",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated"
+        }
+      },
+      "required": ["viewerKey", "enabled", "updatedByUid", "updatedAt"]
+    },
+    "PhoneAccessDoc": {
+      "title": "PhoneAccessDoc",
+      "description": "Zero-PII hashed phone authorization record mapping an active phone hash to the read-only viewer capability key.",
+      "type": "object",
+      "properties": {
+        "phoneHash": {
+          "type": "string",
+          "description": "Domain-separated SHA-256 hash of normalized phone number",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether phone access is active"
+        },
+        "viewerKey": {
+          "type": "string",
+          "description": "Read-only workspace capability key",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "unitName": {
+          "type": "string",
+          "description": "Assigned unit label",
+          "maxLength": 120
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "Admin UID who granted access",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated"
+        }
+      },
+      "required": ["phoneHash", "active", "viewerKey", "createdByUid", "createdAt", "updatedAt"]
+    },
     "ConnectionCheck": {
       "title": "ConnectionCheck",
       "description": "Public startup connectivity check document.",
@@ -343,7 +416,7 @@
     },
     "/accountInvites/{inviteId}": {
       "schema": { "$ref": "#/entities/AccountInvite" },
-      "description": "Admin-created Google account authorizations keyed by SHA-256 hash of lowercase email"
+      "description": "Admin-created Google or phone account authorizations"
     },
     "/workspace/tasks": {
       "schema": { "$ref": "#/entities/WorkspaceTasksDoc" },
@@ -360,6 +433,30 @@
     "/workspace/roster": {
       "schema": { "$ref": "#/entities/WorkspaceRosterDoc" },
       "description": "Admin-only roster of managed accounts"
+    },
+    "/workspace/viewerConfig": {
+      "schema": { "$ref": "#/entities/WorkspaceViewerConfigDoc" },
+      "description": "Admin-only viewer capability key configuration"
+    },
+    "/phoneAccess/{phoneHash}": {
+      "schema": { "$ref": "#/entities/PhoneAccessDoc" },
+      "description": "Hashed phone-number access lookup for passwordless read-only viewing"
+    },
+    "/viewerSpaces/{viewerKey}/docs/tasks": {
+      "schema": { "$ref": "#/entities/WorkspaceTasksDoc" },
+      "description": "Read-only tasks mirror for authorized phone viewers"
+    },
+    "/viewerSpaces/{viewerKey}/docs/socioEconomic": {
+      "schema": { "$ref": "#/entities/WorkspaceSocioEconomicDoc" },
+      "description": "Read-only socio-economic indicators mirror for authorized phone viewers"
+    },
+    "/viewerSpaces/{viewerKey}/docs/drive": {
+      "schema": { "$ref": "#/entities/WorkspaceDriveDoc" },
+      "description": "Read-only Drive summary mirror for authorized phone viewers"
+    },
+    "/viewerSpaces/{viewerKey}/taskFiles/{fileId}": {
+      "schema": { "$ref": "#/entities/TaskAssignmentFileDoc" },
+      "description": "Read-only task assignment file mirror for authorized phone viewers"
     },
     "/taskFiles/{fileId}": {
       "schema": { "$ref": "#/entities/TaskAssignmentFileDoc" },

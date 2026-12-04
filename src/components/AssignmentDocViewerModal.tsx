@@ -14,6 +14,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 interface AssignmentDocViewerModalProps {
   task: Task | null;
+  viewerKey?: string;
   onClose: () => void;
 }
 
@@ -263,7 +264,11 @@ function PdfCanvasViewer({ bytes, fileName, blobUrl }: PdfCanvasViewerProps) {
   );
 }
 
-export function AssignmentDocViewerModal({ task, onClose }: AssignmentDocViewerModalProps) {
+export function AssignmentDocViewerModal({
+  task,
+  viewerKey,
+  onClose,
+}: AssignmentDocViewerModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -306,7 +311,7 @@ export function AssignmentDocViewerModal({ task, onClose }: AssignmentDocViewerM
     setDocxBlocks(null);
     setPlainText(null);
 
-    void getTaskAssignmentFile(fileMeta)
+    void getTaskAssignmentFile(fileMeta, viewerKey)
       .then(async (data) => {
         if (cancelled) return;
         setFileData(data);
@@ -357,7 +362,7 @@ export function AssignmentDocViewerModal({ task, onClose }: AssignmentDocViewerM
       cancelled = true;
       if (currentUrl) URL.revokeObjectURL(currentUrl);
     };
-  }, [task?.id, fileMeta?.id]);
+  }, [task?.id, fileMeta?.id, viewerKey]);
 
   if (!task || !fileMeta) {
     return <dialog ref={dialogRef} id="dlg-xem-vb" aria-labelledby="dlg-xem-vb-tieude" />;

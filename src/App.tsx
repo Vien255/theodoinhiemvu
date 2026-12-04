@@ -24,11 +24,14 @@ import {
 import {
   deleteTaskAssignmentFile,
   ensureInitialWorkspaceSeed,
+  formatFirestoreSyncError,
   loadCommuneSeedData,
   resolveAuthorizedUser,
+  resolvePhoneAccess,
   saveFirestoreDriveState,
   saveFirestoreSocioEconomic,
   saveFirestoreTasks,
+  subscribePhoneAccessStatus,
   subscribeWorkspace,
 } from './services/firestoreSync';
 import {
@@ -166,6 +169,8 @@ export default function App() {
   const [savedAt, setSavedAt] = useState<string>('');
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState(false);
+  const [loadErrorReason, setLoadErrorReason] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   const [baseCommuneData, setBaseCommuneData] = useState<CommuneDataset | null>(null);
   const [socioEconomic, setSocioEconomic] = useState<SocioEconomicDataset>(() =>
@@ -275,8 +280,7 @@ export default function App() {
       if (!user) {
         clearDriveTokenOnly();
         setHasDriveToken(false);
-        setCurrentAdmin(null);
-        setAuthGateError(null);
+        setCurrentAdmin((prev) => (prev?.authMethod === 'phone' ? prev : null));
         seededRef.current = false;
         setAuthReady(true);
         return;
@@ -297,7 +301,7 @@ export default function App() {
           } else {
             clearDriveTokenOnly();
             setHasDriveToken(false);
-            setCurrentAdmin(null);
+            setCurrentAdmin((prev) => (prev?.authMethod === 'phone' ? prev : null));
             setAuthGateError(res.reason);
           }
         })
@@ -305,7 +309,7 @@ export default function App() {
           if (!active) return;
           clearDriveTokenOnly();
           setHasDriveToken(false);
-          setCurrentAdmin(null);
+          setCurrentAdmin((prev) => (prev?.authMethod === 'phone' ? prev : null));
           setAuthGateError(
             err instanceof Error
               ? err.message
@@ -322,6 +326,22 @@ export default function App() {
     };
   }, [notify]);
 
+  // Monitor active phone-access sessions for live lock/deletion revocation
+  useEffect(() => {
+    if (!currentAdmin || currentAdmin.authMethod !== 'phone') return;
+    const unsubscribe = subscribePhoneAccessStatus(currentAdmin.id, (reason) => {
+      setCurrentAdmin(null);
+      setTasks([]);
+      setVanbanMap({});
+      vanbanListRef.current = [];
+      setLoaded(false);
+      setLoadError(false);
+      setAuthGateError(reason);
+      notify(reason);
+    });
+    return () => unsubscribe();
+  }, [currentAdmin?.id, currentAdmin?.authMethod, notify]);
+
   // Subscribe to protected Firestore workspace only after authorized user signs in
   useEffect(() => {
     if (!currentAdmin) {
@@ -333,12 +353,18 @@ export default function App() {
     let active = true;
     setLoaded(false);
     setLoadError(false);
+    setLoadErrorReason(null);
+    setSyncError(null);
 
     void loadCommuneSeedData().then((xh) => {
       if (active) setBaseCommuneData(xh);
     });
 
-    const unsubscribe = subscribeWorkspace({
+    const viewerKey =
+      currentAdmin.authMethod === 'phone' ? currentAdmin.viewerKey : undefined;
+
+    const unsubscribe = subscribeWorkspace(
+      {
       onTasks: (state) => {
         if (!active) return;
         const normalizedTasks = (state.tasks || []).map((t) => chuanNgayNV(t));
@@ -361,6 +387,7 @@ export default function App() {
         setSavedAt(state.luuLuc || '');
         setLoaded(true);
         setLoadError(false);
+        setLoadErrorReason(null);
       },
       onSocioEconomic: (dataset) => {
         if (!active) return;
@@ -399,16 +426,20 @@ export default function App() {
       },
       onError: (err) => {
         if (!active) return;
+        const msg = formatFirestoreSyncError(err);
         setLoadError(true);
-        notify(err instanceof Error ? err.message : 'Lỗi kết nối kho dữ liệu Firebase.');
+        setLoadErrorReason(msg);
+        notify(msg);
       },
-    });
+      },
+      viewerKey
+    );
 
     return () => {
       active = false;
       unsubscribe();
     };
-  }, [currentAdmin?.uid, currentAdmin?.id, notify]);
+  }, [currentAdmin?.uid, currentAdmin?.id, currentAdmin?.viewerKey, notify]);
 
   // Redirect non-admin viewers away from admin-only Drive tab
   useEffect(() => {
@@ -446,15 +477,15 @@ export default function App() {
       const adminUid = currentAdmin.uid || currentAdmin.id;
       setTasks(nextTasks);
       const nowISO = new Date().toISOString();
-      setSavedAt(nowISO);
       void saveFirestoreTasks(adminUid, nextTasks, vanbanListRef.current, nowISO)
         .then((savedIso) => {
           if (savedIso) setSavedAt(savedIso);
+          setSyncError(null);
         })
         .catch((err) => {
-          notify(
-            err instanceof Error ? err.message : 'Không lưu được dữ liệu lên Firebase.'
-          );
+          const msg = formatFirestoreSyncError(err);
+          setSyncError(msg);
+          notify(msg);
         });
     },
     [isAdmin, currentAdmin, notify]
@@ -483,8 +514,6 @@ export default function App() {
       setDriveMappings(result.mappings);
       setScannedFiles(result.scannedFiles);
       setDriveSummary(result.summary);
-      const nowISO = new Date().toISOString();
-      setSavedAt(nowISO);
 
       if (currentAdmin && isAdmin) {
         const adminUid = currentAdmin.uid || currentAdmin.id;
@@ -500,13 +529,12 @@ export default function App() {
         })
           .then((savedIso) => {
             if (savedIso) setSavedAt(savedIso);
+            setSyncError(null);
           })
           .catch((err) => {
-            notify(
-              err instanceof Error
-                ? err.message
-                : 'Không lưu được dữ liệu đồng bộ Drive lên Firebase.'
-            );
+            const msg = formatFirestoreSyncError(err);
+            setSyncError(msg);
+            notify(msg);
           });
       }
 
@@ -730,14 +758,42 @@ export default function App() {
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         return;
       }
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Đăng nhập Google không thành công. Vui lòng thử lại.';
+      const rawMsg = err instanceof Error ? err.message : '';
+      let msg = rawMsg || 'Đăng nhập Google không thành công. Vui lòng thử lại.';
+      if (code === 'auth/unauthorized-domain' || rawMsg.includes('auth/unauthorized-domain')) {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'tên miền hiện tại';
+        msg = `Tên miền "${host}" chưa được cấp phép trong Firebase Authentication (Authorized domains). Vào Firebase Console → Authentication → Settings → Authorized domains → Add domain để thêm "${host}".`;
+      } else if (code === 'auth/popup-blocked' || rawMsg.includes('auth/popup-blocked')) {
+        msg = 'Trình duyệt đang chặn cửa sổ bật lên (pop-up) đăng nhập Google. Vui lòng cho phép pop-up rồi thử lại.';
+      }
       setAuthGateError(msg);
       notify(msg);
     }
   }, [activeTab, switchTab, notify]);
+
+  const handlePhoneAccess = useCallback(
+    async (phone: string) => {
+      try {
+        setAuthGateError(null);
+        const res = await resolvePhoneAccess(phone);
+        if (!res.authorized) {
+          setAuthGateError(res.reason);
+          notify(res.reason);
+          return;
+        }
+        setCurrentAdmin(res.account);
+        if (activeTab === 'quan-tri') {
+          switchTab('tong-quan');
+        }
+        notify(`Đã mở quyền truy cập theo số điện thoại ${res.account.phone}.`);
+      } catch (err) {
+        const msg = formatFirestoreSyncError(err);
+        setAuthGateError(msg);
+        notify(msg);
+      }
+    },
+    [activeTab, switchTab, notify]
+  );
 
   const handleGoogleSignIn = useCallback(async () => {
     setIsLoggingIn(true);
@@ -775,11 +831,18 @@ export default function App() {
         // ignore
       }
       const adminUid = currentAdmin.uid || currentAdmin.id;
-      void saveFirestoreDriveState(adminUid, { driveUrl: url }).catch(() => {
-        // ignore
-      });
+      void saveFirestoreDriveState(adminUid, { driveUrl: url })
+        .then((savedIso) => {
+          if (savedIso) setSavedAt(savedIso);
+          setSyncError(null);
+        })
+        .catch((err) => {
+          const msg = formatFirestoreSyncError(err);
+          setSyncError(msg);
+          notify(msg);
+        });
     },
-    [isAdmin, currentAdmin]
+    [isAdmin, currentAdmin, notify]
   );
 
   const handleResetDriveUrl = useCallback(() => {
@@ -858,12 +921,19 @@ export default function App() {
         );
       } else {
         const adminUid = currentAdmin.uid || currentAdmin.id;
-        void saveFirestoreDriveState(adminUid, { customOverrides: next }).catch(() => {
-          // ignore
-        });
+        void saveFirestoreDriveState(adminUid, { customOverrides: next })
+          .then((savedIso) => {
+            if (savedIso) setSavedAt(savedIso);
+            setSyncError(null);
+          })
+          .catch((err) => {
+            const msg = formatFirestoreSyncError(err);
+            setSyncError(msg);
+            notify(msg);
+          });
       }
     },
-    [isAdmin, currentAdmin, customOverrides, applyTreeAndUpdate, autoCreateMissingTasks]
+    [isAdmin, currentAdmin, customOverrides, applyTreeAndUpdate, autoCreateMissingTasks, notify]
   );
 
   const handleAddTask = useCallback(
@@ -992,8 +1062,6 @@ export default function App() {
         setDriveMappings(nextMappings);
         setDriveSummary(nextSummary);
         setTasks(nextTasks);
-        const nowISO = new Date().toISOString();
-        setSavedAt(nowISO);
 
         const adminUid = currentAdmin.uid || currentAdmin.id;
         void saveFirestoreDriveState(adminUid, {
@@ -1008,11 +1076,12 @@ export default function App() {
         })
           .then((savedIso) => {
             if (savedIso) setSavedAt(savedIso);
+            setSyncError(null);
           })
           .catch((err) => {
-            notify(
-              err instanceof Error ? err.message : 'Không lưu được thay đổi lên Firebase.'
-            );
+            const msg = formatFirestoreSyncError(err);
+            setSyncError(msg);
+            notify(msg);
           });
       } else {
         persistTasks(nextTasks);
@@ -1070,6 +1139,8 @@ export default function App() {
     setSelectedNguon('');
     setLoaded(false);
     setLoadError(false);
+    setLoadErrorReason(null);
+    setSyncError(null);
     seededRef.current = false;
     lastTreeRef.current = null;
     analysisCacheRef.current = {};
@@ -1090,9 +1161,16 @@ export default function App() {
     async (next: SocioEconomicDataset) => {
       if (!isAdmin || !currentAdmin) return;
       const adminUid = currentAdmin.uid || currentAdmin.id;
-      const res = await saveFirestoreSocioEconomic(adminUid, next);
-      setSocioEconomic(normalizeSocioEconomicDataset(res.socioEconomic));
-      if (res.luuLuc) setSavedAt(res.luuLuc);
+      try {
+        const res = await saveFirestoreSocioEconomic(adminUid, next);
+        setSocioEconomic(normalizeSocioEconomicDataset(res.socioEconomic));
+        if (res.luuLuc) setSavedAt(res.luuLuc);
+        setSyncError(null);
+      } catch (err) {
+        const msg = formatFirestoreSyncError(err);
+        setSyncError(msg);
+        throw new Error(msg);
+      }
     },
     [isAdmin, currentAdmin]
   );
@@ -1148,23 +1226,26 @@ export default function App() {
               {todayTick.getFullYear()}
             </span>
             <span
-              className={`dongbo ${loadError ? 'loi' : currentAdmin && loaded ? 'ok' : ''}`}
+              className={`dongbo ${
+                loadError || syncError ? 'loi' : currentAdmin && loaded ? 'ok' : ''
+              }`}
               id="dongbo"
+              title={loadErrorReason || syncError || undefined}
             >
               <i />
               <span>
                 {!authReady
                   ? 'Đang kiểm tra đăng nhập…'
                   : !currentAdmin
-                    ? 'Yêu cầu đăng nhập Google'
-                    : loadError
-                      ? 'Không tải được kho dữ liệu'
+                    ? 'Yêu cầu xác thực truy cập'
+                    : loadError || syncError
+                      ? 'Mất đồng bộ Firebase'
                       : loaded
                         ? driveSummary
-                          ? `Đã đồng bộ Drive${formattedSavedTime}`
+                          ? `Đã đồng bộ Firebase & Drive${formattedSavedTime}`
                           : tasks.length
                             ? `Đã đồng bộ Firebase${formattedSavedTime}`
-                            : 'Chưa có dữ liệu'
+                            : 'Đã kết nối Firebase (chưa có nhiệm vụ)'
                         : 'Đang kết nối kho dữ liệu Firebase…'}
               </span>
             </span>
@@ -1190,7 +1271,7 @@ export default function App() {
               </div>
             ) : (
               <span style={{ fontSize: '12px', color: '#FCE9B8' }}>
-                Đăng nhập Google để xem nội dung
+                Nhập SĐT hoặc đăng nhập Google để xem nội dung
               </span>
             )}
           </div>
@@ -1292,6 +1373,7 @@ export default function App() {
             currentUser={null}
             unitNames={unitNames}
             onGoogleLogin={handleAppGoogleLogin}
+            onPhoneAccess={handlePhoneAccess}
             onLogout={handleAdminLogout}
             onNotify={notify}
           />
@@ -1391,6 +1473,7 @@ export default function App() {
                 currentUser={currentAdmin}
                 unitNames={unitNames}
                 onGoogleLogin={handleAppGoogleLogin}
+                onPhoneAccess={handlePhoneAccess}
                 onLogout={handleAdminLogout}
                 onNotify={notify}
               />
@@ -1421,6 +1504,7 @@ export default function App() {
           />
           <AssignmentDocViewerModal
             task={viewingDocTask}
+            viewerKey={currentAdmin.authMethod === 'phone' ? currentAdmin.viewerKey : undefined}
             onClose={() => setViewingDocTaskId(null)}
           />
           {isAdmin && (
