@@ -8,19 +8,43 @@ import {
   getTaskAssignmentFile,
   type TaskAssignmentFileData,
 } from '../services/firestoreSync';
-import { gioVN } from '../utils/missionHelpers';
+import {
+  analyzeAssignmentDocWithAI,
+  buildEvidenceResultText,
+  extractAssignmentDocDetails,
+  parseXlsxSheetsFromBytes,
+  type AssignmentDocAiAnalysis,
+  type ExtractedAssignmentDocInfo,
+  type ParsedSpreadsheetSheet,
+} from '../utils/assignmentDocParser';
+import { gioVN, hopLeISO, ngayVN } from '../utils/missionHelpers';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
+export type DocViewerKind = 'assignment' | 'evidence';
+
+export interface LocalAssignmentDocPreview {
+  file: File;
+  kind?: DocViewerKind;
+  ma?: string;
+  vanBan?: string;
+}
+
 interface AssignmentDocViewerModalProps {
   task: Task | null;
+  docKind?: DocViewerKind;
+  localDoc?: LocalAssignmentDocPreview | null;
   viewerKey?: string;
+  canAnalyzeAI?: boolean;
+  onApplyExtractedResult?: (resultText: string, docDate?: string) => void;
   onClose: () => void;
 }
 
 type DocxBlock =
   | { kind: 'p'; text: string }
   | { kind: 'table'; rows: string[][] };
+
+type ViewerTab = 'original' | 'detail';
 
 function base64ToBytes(b64: string): Uint8Array {
   const binary = atob(b64);
@@ -266,7 +290,11 @@ function PdfCanvasViewer({ bytes, fileName, blobUrl }: PdfCanvasViewerProps) {
 
 export function AssignmentDocViewerModal({
   task,
+  docKind = 'assignment',
+  localDoc = null,
   viewerKey,
+  canAnalyzeAI = false,
+  onApplyExtractedResult,
   onClose,
 }: AssignmentDocViewerModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -276,28 +304,48 @@ export function AssignmentDocViewerModal({
   const [rawBytes, setRawBytes] = useState<Uint8Array | null>(null);
   const [blobUrl, setBlobUrl] = useState('');
   const [docxBlocks, setDocxBlocks] = useState<DocxBlock[] | null>(null);
+  const [xlsxSheets, setXlsxSheets] = useState<ParsedSpreadsheetSheet[] | null>(null);
   const [plainText, setPlainText] = useState<string | null>(null);
+  const [docInfo, setDocInfo] = useState<ExtractedAssignmentDocInfo | null>(null);
+  const [activeTab, setActiveTab] = useState<ViewerTab>('original');
+  const [aiReading, setAiReading] = useState(false);
+  const [aiError, setAiError] = useState('');
+  const [aiAnalysis, setAiAnalysis] = useState<AssignmentDocAiAnalysis | null>(null);
 
-  const fileMeta = task?.vbGiaoFile || null;
+  const effectiveKind: DocViewerKind = localDoc?.kind || docKind;
+  const fileMeta =
+    effectiveKind === 'evidence' ? task?.minhChungFile || null : task?.vbGiaoFile || null;
+  const isLocalMode = Boolean(localDoc?.file);
+  const isOpen = isLocalMode || Boolean(task && fileMeta);
+  const activeFileName = localDoc?.file.name || fileMeta?.name || '';
+  const activeFileSize = localDoc?.file.size ?? fileMeta?.size ?? 0;
+  const activeMimeRaw = localDoc?.file.type || fileData?.mimeType || fileMeta?.mimeType || '';
+  const activeMa = localDoc?.ma || task?.ma || '';
+  const activeVanBan = localDoc?.vanBan || task?.vanBan || '';
 
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
-    if (task && fileMeta) {
+    if (isOpen) {
       if (!dlg.open) dlg.showModal();
     } else if (dlg.open) {
       dlg.close();
     }
-  }, [task, fileMeta]);
+  }, [isOpen]);
 
   useEffect(() => {
-    if (!task || !fileMeta) {
+    if (!isOpen) {
       setFileData(null);
       setRawBytes(null);
       setBlobUrl('');
       setDocxBlocks(null);
+      setXlsxSheets(null);
       setPlainText(null);
+      setDocInfo(null);
+      setAiAnalysis(null);
+      setAiError('');
       setError('');
+      setActiveTab('original');
       return;
     }
 
@@ -309,16 +357,47 @@ export function AssignmentDocViewerModal({
     setFileData(null);
     setRawBytes(null);
     setDocxBlocks(null);
+    setXlsxSheets(null);
     setPlainText(null);
+    setDocInfo(null);
+    setAiAnalysis(null);
+    setAiError('');
+    setActiveTab('original');
 
-    void getTaskAssignmentFile(fileMeta, viewerKey)
-      .then(async (data) => {
+    const loadBytes = async (): Promise<{
+      name: string;
+      mimeType: string;
+      bytes: Uint8Array;
+      dataMeta: TaskAssignmentFileData | null;
+    }> => {
+      if (localDoc?.file) {
+        const buf = await localDoc.file.arrayBuffer();
+        return {
+          name: localDoc.file.name,
+          mimeType: localDoc.file.type || 'application/octet-stream',
+          bytes: new Uint8Array(buf),
+          dataMeta: null,
+        };
+      }
+      if (!fileMeta) {
+        throw new Error('Không tìm thấy tệp văn bản.');
+      }
+      const data = await getTaskAssignmentFile(fileMeta, viewerKey);
+      return {
+        name: data.name,
+        mimeType: data.mimeType || 'application/octet-stream',
+        bytes: base64ToBytes(data.dataBase64),
+        dataMeta: data,
+      };
+    };
+
+    void loadBytes()
+      .then(async ({ name, mimeType, bytes, dataMeta }) => {
         if (cancelled) return;
-        setFileData(data);
-        const bytes = base64ToBytes(data.dataBase64);
+        setFileData(dataMeta);
         setRawBytes(bytes);
-        const mime = (data.mimeType || 'application/octet-stream').toLowerCase();
-        const ext = data.name.split('.').pop()?.toLowerCase() || '';
+        const mime = mimeType.toLowerCase();
+        const ext = name.split('.').pop()?.toLowerCase() || '';
 
         const blob = new Blob([bytes.buffer as ArrayBuffer], {
           type: mime || 'application/octet-stream',
@@ -326,8 +405,8 @@ export function AssignmentDocViewerModal({
         currentUrl = URL.createObjectURL(blob);
         setBlobUrl(currentUrl);
 
-        const isZipDocx = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
-        if (isZipDocx && (ext === 'docx' || mime.includes('wordprocessingml'))) {
+        const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+        if (isZip && (ext === 'docx' || mime.includes('wordprocessingml'))) {
           try {
             const blocks = await parseDocxBlocks(bytes);
             if (!cancelled) setDocxBlocks(blocks);
@@ -340,9 +419,31 @@ export function AssignmentDocViewerModal({
               );
             }
           }
+        } else if (isZip && (ext === 'xlsx' || mime.includes('spreadsheetml'))) {
+          try {
+            const sheets = await parseXlsxSheetsFromBytes(bytes);
+            if (!cancelled) setXlsxSheets(sheets);
+          } catch (e) {
+            if (!cancelled) {
+              setError(
+                e instanceof Error
+                  ? e.message
+                  : 'Không đọc được bảng tính .xlsx, vui lòng tải xuống để xem.'
+              );
+            }
+          }
         } else if (mime.startsWith('text/plain') || ext === 'txt' || ext === 'csv') {
           const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
           if (!cancelled) setPlainText(text);
+        }
+
+        const extracted = await extractAssignmentDocDetails({
+          name,
+          mimeType,
+          bytes,
+        });
+        if (!cancelled) {
+          setDocInfo(extracted);
         }
       })
       .catch((err) => {
@@ -350,7 +451,7 @@ export function AssignmentDocViewerModal({
           setError(
             err instanceof Error
               ? err.message
-              : 'Không tải được tệp văn bản giao nhiệm vụ.'
+              : 'Không tải được nội dung tệp văn bản.'
           );
         }
       })
@@ -362,16 +463,58 @@ export function AssignmentDocViewerModal({
       cancelled = true;
       if (currentUrl) URL.revokeObjectURL(currentUrl);
     };
-  }, [task?.id, fileMeta?.id, viewerKey]);
+  }, [isOpen, localDoc?.file, task?.id, fileMeta?.id, viewerKey]);
 
-  if (!task || !fileMeta) {
+  const handleAnalyzeWithAI = async () => {
+    if (!rawBytes || aiReading) return;
+    setAiReading(true);
+    setAiError('');
+    try {
+      const result = await analyzeAssignmentDocWithAI({
+        fileName: activeFileName,
+        mimeType: activeMimeRaw,
+        bytes: rawBytes,
+        knownCodes: activeMa ? [activeMa] : [],
+        throwOnError: true,
+      });
+      if (result) {
+        setAiAnalysis(result);
+        setActiveTab('detail');
+      }
+    } catch (err) {
+      setAiError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể phân tích chi tiết văn bản bằng AI lúc này.'
+      );
+    } finally {
+      setAiReading(false);
+    }
+  };
+
+  if (!isOpen) {
     return <dialog ref={dialogRef} id="dlg-xem-vb" aria-labelledby="dlg-xem-vb-tieude" />;
   }
 
-  const mime = (fileData?.mimeType || fileMeta.mimeType || '').toLowerCase();
-  const ext = fileMeta.name.split('.').pop()?.toLowerCase() || '';
+  const mime = activeMimeRaw.toLowerCase();
+  const ext = activeFileName.split('.').pop()?.toLowerCase() || '';
   const isPdf = mime === 'application/pdf' || ext === 'pdf';
   const isImage = mime.startsWith('image/');
+  const detectedSymbol = aiAnalysis?.docSymbol || docInfo?.docSymbol || '';
+  const detectedDate = aiAnalysis?.docDate || docInfo?.docDate || '';
+  const detectedTitle = aiAnalysis?.docTitle || docInfo?.docTitle || '';
+  const detectedDeadline = aiAnalysis?.extractedDeadline || docInfo?.extractedDeadline || '';
+  const detectedKeyResults = aiAnalysis?.keyResults || docInfo?.keyResults || '';
+  const detailedText = aiAnalysis?.extractedContent || docInfo?.extractedText || '';
+
+  const formattedResultForTask = buildEvidenceResultText({
+    fileName: activeFileName,
+    docSymbol: detectedSymbol,
+    docDate: detectedDate,
+    docTitle: detectedTitle,
+    keyResults: detectedKeyResults,
+    summary: aiAnalysis?.summary || docInfo?.summary,
+  });
 
   return (
     <dialog
@@ -389,15 +532,20 @@ export function AssignmentDocViewerModal({
     >
       <div className="dlg-dau">
         <div style={{ flex: 1, minWidth: 0 }}>
-          <h2 id="dlg-xem-vb-tieude">Văn bản giao nhiệm vụ · {task.ma}</h2>
+          <h2 id="dlg-xem-vb-tieude">
+            {effectiveKind === 'evidence'
+              ? 'Đọc file minh chứng nhiệm vụ'
+              : 'Đọc văn bản giao nhiệm vụ'}
+            {activeMa ? ` · ${activeMa}` : ''}
+          </h2>
           <p className="chuthich" style={{ margin: '2px 0 0' }}>
-            {fileMeta.name} · {formatFileSize(fileMeta.size)}
-            {fileMeta.uploadedAt ? ` · tải lên ${gioVN(fileMeta.uploadedAt)}` : ''}
-            {task.vanBan ? ` · Số/ký hiệu: ${task.vanBan}` : ''}
+            {activeFileName} · {formatFileSize(activeFileSize)}
+            {fileMeta?.uploadedAt ? ` · tải lên ${gioVN(fileMeta.uploadedAt)}` : ''}
+            {activeVanBan ? ` · Văn bản giao: ${activeVanBan}` : ''}
           </p>
         </div>
         {blobUrl ? (
-          <a href={blobUrl} download={fileMeta.name} className="btn nho chinh">
+          <a href={blobUrl} download={activeFileName} className="btn nho chinh">
             Tải xuống tệp
           </a>
         ) : null}
@@ -407,7 +555,7 @@ export function AssignmentDocViewerModal({
       </div>
 
       <div className="vb-viewer-body">
-        {loading && <p className="trong">Đang tải nội dung văn bản giao nhiệm vụ…</p>}
+        {loading && <p className="trong">Đang tải và đọc chi tiết nội dung tệp…</p>}
 
         {error && (
           <div className="canhbao" role="alert" style={{ marginBottom: '12px' }}>
@@ -418,68 +566,288 @@ export function AssignmentDocViewerModal({
           </div>
         )}
 
-        {!loading && rawBytes && isPdf && (
-          <PdfCanvasViewer bytes={rawBytes} fileName={fileMeta.name} blobUrl={blobUrl} />
-        )}
-
-        {!loading && blobUrl && isImage && (
-          <div className="vb-img-wrap">
-            <img src={blobUrl} alt={fileMeta.name} className="vb-img-preview" />
-          </div>
-        )}
-
-        {!loading && docxBlocks && (
-          <div className="vb-doc-preview">
-            {docxBlocks.length === 0 ? (
-              <p className="trong">Tệp Word chưa có nội dung chữ.</p>
-            ) : (
-              docxBlocks.map((block, idx) =>
-                block.kind === 'p' ? (
-                  <p key={idx}>{block.text}</p>
-                ) : (
-                  <div key={idx} className="cuon" style={{ margin: '10px 0' }}>
-                    <table className="ktxh-table">
-                      <tbody>
-                        {block.rows.map((row, rIdx) => (
-                          <tr key={rIdx}>
-                            {row.map((cell, cIdx) => (
-                              <td key={cIdx} style={{ whiteSpace: 'pre-wrap' }}>
-                                {cell}
-                              </td>
-                            ))}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )
-              )
-            )}
-          </div>
-        )}
-
-        {!loading && plainText !== null && (
-          <pre className="vb-text-preview">{plainText}</pre>
-        )}
-
-        {!loading &&
-          blobUrl &&
-          !isPdf &&
-          !isImage &&
-          !docxBlocks &&
-          plainText === null &&
-          !error && (
-            <div className="admin-inline-confirm" style={{ marginBottom: 0 }}>
-              <h3>Định dạng tệp chưa hỗ trợ xem trực tiếp trên trình duyệt</h3>
-              <p>
-                Vui lòng bấm <b>Tải xuống tệp</b> để mở kiểm tra trực tiếp bằng Word hoặc phần mềm
-                văn bản trên máy của bạn.
-              </p>
-              <a href={blobUrl} download={fileMeta.name} className="btn nho chinh">
-                Tải xuống {fileMeta.name}
-              </a>
+        {!loading && rawBytes && (
+          <>
+            <div className="vb-meta-card">
+              <div className="vb-meta-grid">
+                <div>
+                  <span className="vb-meta-label">Số, ký hiệu nhận diện</span>
+                  <strong className="vb-meta-value">
+                    {detectedSymbol || activeVanBan || 'Chưa nhận diện được trong tệp'}
+                  </strong>
+                </div>
+                <div>
+                  <span className="vb-meta-label">Ngày ban hành</span>
+                  <strong className="vb-meta-value">
+                    {hopLeISO(detectedDate)
+                      ? ngayVN(detectedDate)
+                      : docInfo?.docDateRaw || 'Chưa rõ'}
+                  </strong>
+                </div>
+                <div>
+                  <span className="vb-meta-label">Hạn nêu trong văn bản</span>
+                  <strong className="vb-meta-value">
+                    {hopLeISO(detectedDeadline)
+                      ? ngayVN(detectedDeadline)
+                      : task?.han && hopLeISO(task.han)
+                        ? `${ngayVN(task.han)} (theo nhiệm vụ)`
+                        : 'Không nêu rõ'}
+                  </strong>
+                </div>
+              </div>
+              {detectedTitle && (
+                <div className="vb-meta-title">
+                  <span className="vb-meta-label">Trích yếu / Tiêu đề văn bản: </span>
+                  <span>{detectedTitle}</span>
+                </div>
+              )}
+              {aiAnalysis?.summary && (
+                <div className="vb-meta-title">
+                  <span className="vb-meta-label">Tóm tắt AI: </span>
+                  <span>{aiAnalysis.summary}</span>
+                </div>
+              )}
+              {detectedKeyResults && (
+                <div className="vb-meta-title">
+                  <span className="vb-meta-label">Nội dung &amp; số liệu chính trích xuất:</span>
+                  <pre className="vb-metrics-preview">{detectedKeyResults}</pre>
+                </div>
+              )}
             </div>
-          )}
+
+            <div className="vb-view-toolbar">
+              <div className="vb-view-tabs" role="tablist" aria-label="Chế độ xem văn bản">
+                <button
+                  type="button"
+                  role="tab"
+                  className={`btn nho${activeTab === 'original' ? ' chinh' : ''}`}
+                  aria-selected={activeTab === 'original'}
+                  onClick={() => setActiveTab('original')}
+                >
+                  Xem bản gốc tệp
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  className={`btn nho${activeTab === 'detail' ? ' chinh' : ''}`}
+                  aria-selected={activeTab === 'detail'}
+                  onClick={() => setActiveTab('detail')}
+                >
+                  Đọc chi tiết nội dung &amp; số liệu
+                </button>
+              </div>
+              <div className="vb-upload-actions">
+                {effectiveKind === 'evidence' && onApplyExtractedResult && (
+                  <button
+                    type="button"
+                    className="btn nho chinh"
+                    onClick={() => {
+                      onApplyExtractedResult(formattedResultForTask, detectedDate || undefined);
+                      onClose();
+                    }}
+                  >
+                    Trích số liệu vào Kết quả
+                  </button>
+                )}
+                {canAnalyzeAI && (
+                  <button
+                    type="button"
+                    className="btn nho"
+                    disabled={aiReading}
+                    onClick={() => void handleAnalyzeWithAI()}
+                  >
+                    {aiReading ? 'Đang đọc văn bản bằng AI…' : 'Đọc & trích số liệu bằng AI'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {aiError && (
+              <div className="canhbao" role="alert" style={{ marginBottom: '12px' }}>
+                <span className="bieu" aria-hidden="true">
+                  !
+                </span>
+                <p>{aiError}</p>
+              </div>
+            )}
+
+            {activeTab === 'original' ? (
+              <>
+                {isPdf && (
+                  <PdfCanvasViewer bytes={rawBytes} fileName={activeFileName} blobUrl={blobUrl} />
+                )}
+
+                {blobUrl && isImage && (
+                  <div className="vb-img-wrap">
+                    <img src={blobUrl} alt={activeFileName} className="vb-img-preview" />
+                  </div>
+                )}
+
+                {docxBlocks && (
+                  <div className="vb-doc-preview">
+                    {docxBlocks.length === 0 ? (
+                      <p className="trong">Tệp Word chưa có nội dung chữ.</p>
+                    ) : (
+                      docxBlocks.map((block, idx) =>
+                        block.kind === 'p' ? (
+                          <p key={idx}>{block.text}</p>
+                        ) : (
+                          <div key={idx} className="cuon" style={{ margin: '10px 0' }}>
+                            <table className="ktxh-table">
+                              <tbody>
+                                {block.rows.map((row, rIdx) => (
+                                  <tr key={rIdx}>
+                                    {row.map((cell, cIdx) => (
+                                      <td key={cIdx} style={{ whiteSpace: 'pre-wrap' }}>
+                                        {cell}
+                                      </td>
+                                    ))}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )
+                      )
+                    )}
+                  </div>
+                )}
+
+                {xlsxSheets && (
+                  <div className="vb-doc-preview">
+                    {xlsxSheets.length === 0 ? (
+                      <p className="trong">Tệp Excel chưa có dữ liệu bảng tính.</p>
+                    ) : (
+                      xlsxSheets.map((sheet, sIdx) => (
+                        <div key={sIdx} style={{ marginBottom: sIdx < xlsxSheets.length - 1 ? '18px' : 0 }}>
+                          <div className="vb-detail-heading" style={{ marginBottom: '8px' }}>
+                            <span>Bảng tính: {sheet.name}</span>
+                            <span className="chuthich" style={{ margin: 0 }}>
+                              {sheet.rows.length} dòng
+                            </span>
+                          </div>
+                          <div className="cuon">
+                            <table className="ktxh-table">
+                              <tbody>
+                                {sheet.rows.map((row, rIdx) => (
+                                  <tr key={rIdx}>
+                                    {row.map((cell, cIdx) => (
+                                      <td
+                                        key={cIdx}
+                                        style={{
+                                          whiteSpace: 'pre-wrap',
+                                          fontWeight: rIdx === 0 ? 600 : 400,
+                                        }}
+                                      >
+                                        {cell}
+                                      </td>
+                                    ))}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                {plainText !== null && <pre className="vb-text-preview">{plainText}</pre>}
+
+                {!isPdf && !isImage && !docxBlocks && !xlsxSheets && plainText === null && !error && (
+                  <div className="vb-detail-pane">
+                    {docInfo?.extractedText ? (
+                      <>
+                        <p className="chuthich" style={{ marginTop: 0 }}>
+                          Nội dung trích xuất trực tiếp từ tệp Word (.doc) để đọc nhanh. Để xem đúng
+                          bố cục bảng biểu gốc, bấm <b>Tải xuống tệp</b>.
+                        </p>
+                        <pre className="vb-text-preview">{docInfo.extractedText}</pre>
+                      </>
+                    ) : (
+                      <div className="admin-inline-confirm" style={{ marginBottom: 0 }}>
+                        <h3>Định dạng tệp chưa hỗ trợ xem trực tiếp trên trình duyệt</h3>
+                        <p>
+                          Vui lòng bấm <b>Tải xuống tệp</b> để mở kiểm tra trực tiếp bằng Word hoặc
+                          phần mềm văn bản trên máy của bạn.
+                        </p>
+                        {blobUrl ? (
+                          <a href={blobUrl} download={activeFileName} className="btn nho chinh">
+                            Tải xuống {activeFileName}
+                          </a>
+                        ) : null}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="vb-detail-pane">
+                {task && (
+                  <div className="vb-task-context">
+                    <div>
+                      <strong>Nhiệm vụ liên quan ({task.ma}):</strong> {task.noiDung}
+                    </div>
+                    <div className="chuthich" style={{ marginTop: '4px' }}>
+                      {[
+                        task.donVi ? `Đơn vị chủ trì: ${task.donVi}` : '',
+                        task.nguon ? `Nguồn: ${task.nguon}` : '',
+                        task.han && hopLeISO(task.han) ? `Hạn hoàn thành: ${ngayVN(task.han)}` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </div>
+                  </div>
+                )}
+
+                {detailedText ? (
+                  <div>
+                    <div className="vb-detail-heading">
+                      <span>
+                        {aiAnalysis?.extractedContent
+                          ? 'Nội dung chi tiết đọc được từ văn bản (AI)'
+                          : 'Nội dung văn bản trích xuất'}
+                      </span>
+                      <span className="chuthich" style={{ margin: 0 }}>
+                        {detailedText.length.toLocaleString('vi-VN')} ký tự
+                      </span>
+                    </div>
+                    <pre className="vb-text-preview">{detailedText}</pre>
+                  </div>
+                ) : (
+                  <div className="admin-inline-confirm" style={{ marginBottom: 0 }}>
+                    <h3>Tệp dạng ảnh chụp hoặc PDF scan không có lớp chữ</h3>
+                    <p>
+                      {canAnalyzeAI
+                        ? 'Bạn có thể chuyển sang tab "Xem bản gốc tệp" để đọc trực tiếp hình ảnh/trang scan hoặc bấm "Đọc & trích số liệu bằng AI" để trích xuất nội dung và số liệu chính.'
+                        : 'Vui lòng xem trực tiếp tại tab "Xem bản gốc tệp" hoặc tải xuống tệp.'}
+                    </p>
+                    <div className="vb-upload-actions">
+                      <button
+                        type="button"
+                        className="btn nho chinh"
+                        onClick={() => setActiveTab('original')}
+                      >
+                        Mở bản gốc để xem
+                      </button>
+                      {canAnalyzeAI && (
+                        <button
+                          type="button"
+                          className="btn nho"
+                          disabled={aiReading}
+                          onClick={() => void handleAnalyzeWithAI()}
+                        >
+                          {aiReading ? 'Đang đọc bằng AI…' : 'Đọc & trích số liệu bằng AI'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        )}
       </div>
     </dialog>
   );

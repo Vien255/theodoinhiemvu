@@ -124,6 +124,7 @@ export function DriveSyncTab({
             f.matchedTaskMa || '',
             f.docSymbol || '',
             f.aiSummary || '',
+            f.keyResults || '',
           ].join(' ')
         );
         if (!hay.includes(q)) return false;
@@ -578,6 +579,11 @@ export function DriveSyncTab({
                           {f.docSymbol ? <small>Số/KH: {f.docSymbol}</small> : null}
                           {f.aiSummary ? (
                             <small style={{ color: 'var(--ink-2)' }}>{f.aiSummary}</small>
+                          ) : null}
+                          {f.keyResults ? (
+                            <small style={{ color: 'var(--st-good)', whiteSpace: 'pre-line' }}>
+                              Số liệu chính: {f.keyResults}
+                            </small>
                           ) : null}
                           {f.analysisError ? (
                             <small style={{ color: 'var(--st-crit)' }}>{f.analysisError}</small>

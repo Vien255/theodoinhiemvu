@@ -1039,16 +1039,60 @@ export async function saveFirestoreDriveState(
   }
 }
 
-export async function loadCommuneSeedData(): Promise<CommuneDataset | null> {
+const DEFAULT_COMMUNE_UNIT_DEFS: Array<{ xa: string; loai: string }> = [
+  { xa: 'Ủy ban nhân dân xã', loai: 'Khối chính quyền' },
+  { xa: 'Ủy ban MTTQ Việt Nam xã', loai: 'Mặt trận - Đoàn thể' },
+  { xa: 'Văn phòng Đảng ủy', loai: 'Cơ quan tham mưu, giúp việc Đảng ủy' },
+  { xa: 'Ban Xây dựng Đảng', loai: 'Cơ quan tham mưu, giúp việc Đảng ủy' },
+  { xa: 'Ủy ban kiểm tra Đảng ủy', loai: 'Cơ quan tham mưu, giúp việc Đảng ủy' },
+];
+
+export function createDefaultCommuneDataset(): CommuneDataset {
+  const ds: CommuneDataset['ds'] = {};
+  const rows = DEFAULT_COMMUNE_UNIT_DEFS.map((u, idx) => {
+    ds[u.xa] = { ht: [], tre: [], dth: [], qh: [] };
+    return {
+      hang: idx + 1,
+      xa: u.xa,
+      loai: u.loai,
+      giao: 0,
+      ht: 0,
+      ht_tre: 0,
+      dth: 0,
+      qh: 0,
+      tl: 0,
+      diem: 0,
+      qh_ngay: 0,
+      tre_ngay: 0,
+      xep_loai: '',
+    };
+  });
+  return {
+    moc: '',
+    rows,
+    nv: {},
+    ds,
+  };
+}
+
+export async function loadCommuneSeedData(): Promise<CommuneDataset> {
   try {
     const res = await fetch(dataAssetUrl('xh-du-lieu.json'));
     if (res.ok) {
-      return (await res.json()) as CommuneDataset;
+      const parsed = (await res.json()) as Partial<CommuneDataset> | null;
+      if (parsed && Array.isArray(parsed.rows) && parsed.rows.length > 0) {
+        return {
+          moc: typeof parsed.moc === 'string' ? parsed.moc : '',
+          rows: parsed.rows,
+          nv: parsed.nv && typeof parsed.nv === 'object' ? parsed.nv : {},
+          ds: parsed.ds && typeof parsed.ds === 'object' ? parsed.ds : {},
+        };
+      }
     }
   } catch {
-    // ignore
+    // ignore and return synchronous default
   }
-  return null;
+  return createDefaultCommuneDataset();
 }
 
 export function subscribeRoster(

@@ -2,13 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { AddTaskModal } from './components/AddTaskModal';
 import { AdminTab } from './components/AdminTab';
-import { AssignmentDocViewerModal } from './components/AssignmentDocViewerModal';
+import {
+  AssignmentDocViewerModal,
+  type DocViewerKind,
+  type LocalAssignmentDocPreview,
+} from './components/AssignmentDocViewerModal';
 import { CommuneRankingTab } from './components/CommuneRankingTab';
 import { DriveSyncTab } from './components/DriveSyncTab';
 import { FloatingTooltip } from './components/FloatingTooltip';
 import { OverviewTab } from './components/OverviewTab';
 import { SocioEconomicTab } from './components/SocioEconomicTab';
-import { TaskDetailModal } from './components/TaskDetailModal';
+import {
+  TaskDetailModal,
+  type ExternalKetQuaDraft,
+} from './components/TaskDetailModal';
 import { TaskListTab } from './components/TaskListTab';
 import { UpdateLogTab } from './components/UpdateLogTab';
 import {
@@ -22,6 +29,7 @@ import {
   onAppAuthStateChanged,
 } from './services/firebaseAuth';
 import {
+  createDefaultCommuneDataset,
   deleteTaskAssignmentFile,
   ensureInitialWorkspaceSeed,
   formatFirestoreSyncError,
@@ -49,6 +57,7 @@ import {
 import type {
   AdminAccount,
   CommuneDataset,
+  DriveEvidenceItem,
   DriveFolderInfo,
   DriveScannedFile,
   DriveSyncSummary,
@@ -172,7 +181,9 @@ export default function App() {
   const [loadErrorReason, setLoadErrorReason] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
 
-  const [baseCommuneData, setBaseCommuneData] = useState<CommuneDataset | null>(null);
+  const [baseCommuneData, setBaseCommuneData] = useState<CommuneDataset>(() =>
+    createDefaultCommuneDataset()
+  );
   const [socioEconomic, setSocioEconomic] = useState<SocioEconomicDataset>(() =>
     createDefaultSocioEconomicDataset()
   );
@@ -190,6 +201,9 @@ export default function App() {
 
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [viewingDocTaskId, setViewingDocTaskId] = useState<string | null>(null);
+  const [viewingDocKind, setViewingDocKind] = useState<DocViewerKind>('assignment');
+  const [previewLocalDoc, setPreviewLocalDoc] = useState<LocalAssignmentDocPreview | null>(null);
+  const [externalKetQuaDraft, setExternalKetQuaDraft] = useState<ExternalKetQuaDraft | null>(null);
   const [addTaskOpen, setAddTaskOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [todayTick, setTodayTick] = useState(() => new Date());
@@ -897,6 +911,63 @@ export default function App() {
     [analyzeFilesBatch]
   );
 
+  const handleAnalyzeSingleDriveEvidence = useCallback(
+    async (task: Task, mc: DriveEvidenceItem) => {
+      if (!isAdmin) return null;
+      const adminToken = await getFirebaseIdToken();
+      if (!adminToken) {
+        notify('Phiên đăng nhập chưa sẵn sàng để đọc tệp minh chứng.');
+        return null;
+      }
+      const driveToken = await getAccessToken();
+      if (!driveToken) {
+        setHasDriveToken(false);
+        notify('Vui lòng kết nối Google Drive trong tab Liên kết Drive để đọc tệp.');
+        return null;
+      }
+      try {
+        const knownCodes = tasksRef.current.map((t) => t.ma).filter(Boolean);
+        const analysis = await analyzeDriveFileWithAI({
+          accessToken: driveToken,
+          adminToken,
+          fileId: mc.fileId,
+          fileName: mc.name,
+          mimeType: mc.mimeType,
+          knownCodes: knownCodes.length ? knownCodes : task.ma ? [task.ma] : [],
+        });
+        const key = analysisCacheKey(mc.fileId, mc.modifiedTime);
+        analysisCacheRef.current[key] = analysis;
+        delete analysisErrorsRef.current[key];
+        if (lastTreeRef.current) {
+          applyTreeAndUpdate(
+            lastTreeRef.current,
+            tasksRef.current,
+            customOverrides,
+            autoCreateMissingTasks
+          );
+        }
+        return {
+          keyResults: analysis.keyResults || '',
+          aiSummary: analysis.summary || '',
+          docDate: analysis.docDate || '',
+          docSymbol: analysis.docSymbol || '',
+        };
+      } catch (err) {
+        if (err instanceof DriveAuthExpiredError) {
+          clearAccessToken();
+          setHasDriveToken(false);
+        }
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Không thể đọc tệp minh chứng trên Google Drive.';
+        notify(message);
+        return null;
+      }
+    },
+    [isAdmin, customOverrides, autoCreateMissingTasks, applyTreeAndUpdate, notify]
+  );
+
   const handleChangeUnitOverride = useCallback(
     (unitName: string, folderId: string) => {
       if (!isAdmin || !currentAdmin) return;
@@ -1019,6 +1090,9 @@ export default function App() {
         if (rem.vbGiaoFile?.id) {
           void deleteTaskAssignmentFile(rem.vbGiaoFile.id);
         }
+        if (rem.minhChungFile?.id) {
+          void deleteTaskAssignmentFile(rem.minhChungFile.id);
+        }
       }
 
       const hasAffectedDriveFiles = scannedFiles.some(
@@ -1126,7 +1200,7 @@ export default function App() {
     setVanbanMap({});
     vanbanListRef.current = [];
     setSavedAt('');
-    setBaseCommuneData(null);
+    setBaseCommuneData(createDefaultCommuneDataset());
     setDiscoveredFolders([]);
     setDriveMappings([]);
     setScannedFiles([]);
@@ -1259,7 +1333,7 @@ export default function App() {
           </div>
           <div className="ben">
             <span className="diadanh" id="diadanh">
-              xã Hướng Lập, ngày {p2(todayTick.getDate())} tháng {p2(todayTick.getMonth() + 1)} năm{' '}
+              Hướng Lập, ngày {p2(todayTick.getDate())} tháng {p2(todayTick.getMonth() + 1)} năm{' '}
               {todayTick.getFullYear()}
             </span>
             <span
@@ -1436,7 +1510,16 @@ export default function App() {
                 onChangeFilters={setFilters}
                 onClearFilters={() => setFilters(EMPTY_FILTERS)}
                 onSelectTask={setSelectedTaskId}
-                onViewAssignmentFile={(t) => setViewingDocTaskId(t.id)}
+                onViewAssignmentFile={(t) => {
+                  setPreviewLocalDoc(null);
+                  setViewingDocKind('assignment');
+                  setViewingDocTaskId(t.id);
+                }}
+                onViewEvidenceFile={(t) => {
+                  setPreviewLocalDoc(null);
+                  setViewingDocKind('evidence');
+                  setViewingDocTaskId(t.id);
+                }}
                 onNotify={notify}
                 onOpenAddTask={() => isAdmin && setAddTaskOpen(true)}
                 onDeleteTask={handleDeleteTask}
@@ -1531,16 +1614,28 @@ export default function App() {
             task={selectedTask}
             adminUid={currentAdmin.uid || currentAdmin.id}
             canEdit={isAdmin}
+            hasDriveToken={hasDriveToken}
             unitNames={unitNames}
+            externalKetQuaDraft={externalKetQuaDraft}
             onClose={() => setSelectedTaskId(null)}
             onUpdateTask={handleUpdateTask}
             onDeleteTask={handleDeleteTask}
-            onViewAssignmentFile={(t) => setViewingDocTaskId(t.id)}
-          />
-          <AssignmentDocViewerModal
-            task={viewingDocTask}
-            viewerKey={currentAdmin.authMethod === 'phone' ? currentAdmin.viewerKey : undefined}
-            onClose={() => setViewingDocTaskId(null)}
+            onViewAssignmentFile={(t) => {
+              setPreviewLocalDoc(null);
+              setViewingDocKind('assignment');
+              setViewingDocTaskId(t.id);
+            }}
+            onViewEvidenceFile={(t) => {
+              setPreviewLocalDoc(null);
+              setViewingDocKind('evidence');
+              setViewingDocTaskId(t.id);
+            }}
+            onPreviewLocalFile={(file, ctx) => {
+              setViewingDocTaskId(null);
+              setViewingDocKind(ctx.kind || 'assignment');
+              setPreviewLocalDoc({ file, ...ctx });
+            }}
+            onAnalyzeDriveEvidence={handleAnalyzeSingleDriveEvidence}
           />
           {isAdmin && (
             <AddTaskModal
@@ -1549,8 +1644,40 @@ export default function App() {
               unitNames={unitNames}
               onClose={() => setAddTaskOpen(false)}
               onSave={handleAddTask}
+              onPreviewFile={(file, ctx) => {
+                setViewingDocTaskId(null);
+                setViewingDocKind('assignment');
+                setPreviewLocalDoc({ file, ...ctx });
+              }}
             />
           )}
+          <AssignmentDocViewerModal
+            task={viewingDocTask}
+            docKind={viewingDocKind}
+            localDoc={previewLocalDoc}
+            viewerKey={currentAdmin.authMethod === 'phone' ? currentAdmin.viewerKey : undefined}
+            canAnalyzeAI={isAdmin && currentAdmin.authMethod !== 'phone'}
+            onApplyExtractedResult={
+              isAdmin
+                ? (resultText, docDate) => {
+                    const targetTaskId = viewingDocTask?.id || selectedTask?.id || '';
+                    if (!targetTaskId) return;
+                    setSelectedTaskId(targetTaskId);
+                    setExternalKetQuaDraft({
+                      taskId: targetTaskId,
+                      text: resultText,
+                      docDate,
+                      nonce: Date.now(),
+                    });
+                    notify('Đã trích nội dung số liệu chính vào mục Kết quả.');
+                  }
+                : undefined
+            }
+            onClose={() => {
+              setViewingDocTaskId(null);
+              setPreviewLocalDoc(null);
+            }}
+          />
         </>
       )}
       <FloatingTooltip />

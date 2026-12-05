@@ -5,7 +5,12 @@ import {
   MAX_TASK_FILE_BYTES,
   uploadTaskAssignmentFile,
 } from '../services/firestoreSync';
-import { CO_QUAN_DAU_MOI, LINH_VUC, NGUON } from '../utils/missionHelpers';
+import {
+  analyzeAssignmentDocWithAI,
+  extractAssignmentDocDetails,
+  formatVanBanSymbolAndDate,
+} from '../utils/assignmentDocParser';
+import { CO_QUAN_DAU_MOI, hopLeISO, LINH_VUC, NGUON } from '../utils/missionHelpers';
 
 interface AddTaskModalProps {
   open: boolean;
@@ -13,6 +18,7 @@ interface AddTaskModalProps {
   unitNames: string[];
   onClose: () => void;
   onSave: (task: Task) => void;
+  onPreviewFile?: (file: File, context: { ma?: string; vanBan?: string }) => void;
 }
 
 export function AddTaskModal({
@@ -21,9 +27,13 @@ export function AddTaskModal({
   unitNames,
   onClose,
   onSave,
+  onPreviewFile,
 }: AddTaskModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const parseRunIdRef = useRef(0);
+  const lastAutoVanBanRef = useRef('');
+  const lastAutoHanRef = useRef('');
 
   const [ma, setMa] = useState('');
   const [noiDung, setNoiDung] = useState('');
@@ -36,6 +46,10 @@ export function AddTaskModal({
   const [han, setHan] = useState('');
   const [ghiChu, setGhiChu] = useState('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [readingDoc, setReadingDoc] = useState(false);
+  const [docReadNote, setDocReadNote] = useState('');
+  const [detectedSymbolValue, setDetectedSymbolValue] = useState('');
+  const [detectedSubject, setDetectedSubject] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -53,6 +67,38 @@ export function AddTaskModal({
 
   const nguonChoices = [...new Set(['Ban Thường vụ Đảng ủy', ...NGUON])];
 
+  const resetDetectedDocState = () => {
+    parseRunIdRef.current += 1;
+    setReadingDoc(false);
+    setDocReadNote('');
+    setDetectedSymbolValue('');
+    setDetectedSubject('');
+  };
+
+  const applyDetectedVanBan = (formatted: string) => {
+    if (!formatted) return;
+    setDetectedSymbolValue(formatted);
+    setVanBan((prev) => {
+      const trimmed = prev.trim();
+      if (!trimmed || trimmed === lastAutoVanBanRef.current) {
+        lastAutoVanBanRef.current = formatted;
+        return formatted;
+      }
+      return prev;
+    });
+  };
+
+  const applyDetectedDeadline = (isoDate: string) => {
+    if (!isoDate || !hopLeISO(isoDate)) return;
+    setHan((prev) => {
+      if (!prev || prev === lastAutoHanRef.current) {
+        lastAutoHanRef.current = isoDate;
+        return isoDate;
+      }
+      return prev;
+    });
+  };
+
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] || null;
     e.target.value = '';
@@ -68,11 +114,93 @@ export function AddTaskModal({
       );
       return;
     }
+
+    const runId = ++parseRunIdRef.current;
     setSelectedFile(file);
-    if (!vanBan.trim()) {
-      const baseName = file.name.replace(/\.[^/.]+$/, '').replace(/[_]+/g, ' ').trim();
-      if (baseName) setVanBan(baseName);
-    }
+    setReadingDoc(true);
+    setDocReadNote('Đang đọc số, ký hiệu văn bản từ tệp…');
+    setDetectedSymbolValue('');
+    setDetectedSubject('');
+
+    void (async () => {
+      try {
+        const buf = await file.arrayBuffer();
+        if (parseRunIdRef.current !== runId) return;
+        const bytes = new Uint8Array(buf);
+        const localInfo = await extractAssignmentDocDetails({
+          name: file.name,
+          mimeType: file.type,
+          bytes,
+        });
+        if (parseRunIdRef.current !== runId) return;
+
+        if (localInfo.docTitle) {
+          setDetectedSubject(localInfo.docTitle);
+        }
+        if (localInfo.extractedDeadline) {
+          applyDetectedDeadline(localInfo.extractedDeadline);
+        }
+
+        if (localInfo.formattedVanBan) {
+          applyDetectedVanBan(localInfo.formattedVanBan);
+          setDocReadNote(`Đã tự động đọc số, ký hiệu văn bản: ${localInfo.formattedVanBan}`);
+          setReadingDoc(false);
+          return;
+        }
+
+        // Try server-side AI extraction when local text has no symbol (e.g. scanned PDF / image)
+        setDocReadNote('Đang đọc sâu số, ký hiệu văn bản…');
+        const aiResult = await analyzeAssignmentDocWithAI({
+          fileName: file.name,
+          mimeType: file.type,
+          bytes,
+          knownCodes: ma.trim() ? [ma.trim().toUpperCase()] : [],
+          throwOnError: false,
+        });
+        if (parseRunIdRef.current !== runId) return;
+
+        if (aiResult) {
+          if (aiResult.docTitle || aiResult.summary) {
+            setDetectedSubject(aiResult.docTitle || aiResult.summary);
+          }
+          if (aiResult.extractedDeadline) {
+            applyDetectedDeadline(aiResult.extractedDeadline);
+          }
+          const aiFormatted = formatVanBanSymbolAndDate(aiResult.docSymbol, aiResult.docDate);
+          if (aiFormatted) {
+            applyDetectedVanBan(aiFormatted);
+            setDocReadNote(`Đã tự động đọc số, ký hiệu văn bản: ${aiFormatted}`);
+            setReadingDoc(false);
+            return;
+          }
+        }
+
+        // Fallback to cleaned filename only when no symbol was detected and field is blank/auto
+        const baseName = file.name.replace(/\.[^/.]+$/, '').replace(/[_]+/g, ' ').trim();
+        if (baseName) {
+          setVanBan((prev) => {
+            const trimmed = prev.trim();
+            if (!trimmed || trimmed === lastAutoVanBanRef.current) {
+              lastAutoVanBanRef.current = baseName;
+              return baseName;
+            }
+            return prev;
+          });
+        }
+        setDocReadNote(
+          localInfo.hasTextLayer
+            ? 'Không tìm thấy dòng "Số:" rõ ràng trong tệp — bấm "Đọc văn bản" để xem chi tiết.'
+            : 'Tệp dạng ảnh/scan chưa nhận diện được số ký hiệu tự động — bấm "Đọc văn bản" để xem trực tiếp.'
+        );
+      } catch {
+        if (parseRunIdRef.current !== runId) return;
+        setDocReadNote('Không tự động đọc được số ký hiệu, vui lòng bấm "Đọc văn bản" để kiểm tra.');
+      } finally {
+        if (parseRunIdRef.current === runId) {
+          setReadingDoc(false);
+        }
+      }
+    })();
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -139,6 +267,9 @@ export function AddTaskModal({
       setHan('');
       setGhiChu('');
       setSelectedFile(null);
+      lastAutoVanBanRef.current = '';
+      lastAutoHanRef.current = '';
+      resetDetectedDocState();
       onClose();
     } catch (err) {
       setError(
@@ -230,6 +361,20 @@ export function AddTaskModal({
               placeholder="Nhập nội dung nhiệm vụ được giao..."
               required
             />
+            {detectedSubject && !noiDung.trim() && (
+              <div className="vb-read-status">
+                <span>
+                  Trích yếu đọc được: <b>{detectedSubject}</b>
+                </span>
+                <button
+                  type="button"
+                  className="btn nho"
+                  onClick={() => setNoiDung(detectedSubject)}
+                >
+                  Điền vào nội dung
+                </button>
+              </div>
+            )}
           </label>
 
           <label className="o">
@@ -249,8 +394,23 @@ export function AddTaskModal({
               type="text"
               value={vanBan}
               onChange={(e) => setVanBan(e.target.value)}
-              placeholder="Ví dụ: CV 12-CV/ĐU ngày 01/12/2026"
+              placeholder="Ví dụ: 12-CV/ĐU ngày 01/12/2026"
             />
+            {detectedSymbolValue && vanBan.trim() !== detectedSymbolValue && (
+              <div className="vb-read-status">
+                <span>Số, ký hiệu trong tệp: {detectedSymbolValue}</span>
+                <button
+                  type="button"
+                  className="btn nho"
+                  onClick={() => {
+                    lastAutoVanBanRef.current = detectedSymbolValue;
+                    setVanBan(detectedSymbolValue);
+                  }}
+                >
+                  Dùng số này
+                </button>
+              </div>
+            )}
           </label>
 
           <label className="o">
@@ -266,7 +426,7 @@ export function AddTaskModal({
           </label>
 
           <div className="o day">
-            <span>Tệp văn bản giao nhiệm vụ (để kiểm tra, đối chiếu)</span>
+            <span>Tệp văn bản giao nhiệm vụ (tự động đọc số, ký hiệu &amp; xem chi tiết)</span>
             <div className="vb-upload-box">
               <input
                 ref={fileInputRef}
@@ -289,6 +449,21 @@ export function AddTaskModal({
                 )}
               </div>
               <div className="vb-upload-actions">
+                {selectedFile && onPreviewFile ? (
+                  <button
+                    type="button"
+                    className="btn nho chinh"
+                    disabled={saving}
+                    onClick={() =>
+                      onPreviewFile(selectedFile, {
+                        ma: ma.trim().toUpperCase(),
+                        vanBan: vanBan.trim(),
+                      })
+                    }
+                  >
+                    Đọc văn bản
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="btn nho"
@@ -302,13 +477,25 @@ export function AddTaskModal({
                     type="button"
                     className="btn nho"
                     disabled={saving}
-                    onClick={() => setSelectedFile(null)}
+                    onClick={() => {
+                      setSelectedFile(null);
+                      if (vanBan.trim() === lastAutoVanBanRef.current) {
+                        setVanBan('');
+                      }
+                      lastAutoVanBanRef.current = '';
+                      resetDetectedDocState();
+                    }}
                   >
                     Bỏ tệp
                   </button>
                 ) : null}
               </div>
             </div>
+            {(readingDoc || docReadNote) && (
+              <div className="vb-read-status" role="status">
+                <span>{docReadNote || 'Đang đọc văn bản…'}</span>
+              </div>
+            )}
           </div>
 
           <label className="o">

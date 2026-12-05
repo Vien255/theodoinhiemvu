@@ -32,6 +32,7 @@ export interface DriveEvidenceItem {
   docDateRaw?: string;
   extractedDeadline?: string;
   aiSummary?: string;
+  keyResults?: string;
   documentRole?: 'evidence' | 'assignment' | 'unknown';
   analyzedAt?: string;
   analysisError?: string;
@@ -72,6 +73,7 @@ export interface DriveScannedFile {
   docDateRaw?: string;
   extractedDeadline?: string;
   aiSummary?: string;
+  keyResults?: string;
   documentRole?: 'evidence' | 'assignment' | 'unknown';
   analyzedAt?: string;
   analysisError?: string;
@@ -113,6 +115,7 @@ export interface Task {
   dauMoi?: string;
   vbPhanCong?: string;
   vbGiaoFile?: TaskAssignmentFileMeta;
+  minhChungFile?: TaskAssignmentFileMeta;
   trangThai: string;
   tienDo?: number;
   ketQua?: string;

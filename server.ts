@@ -238,6 +238,7 @@ const ALLOWED_ANALYZE_MIMES = new Set([
   'text/csv',
   'text/html',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 ]);
 
 const MAX_ANALYZE_BYTES = 15 * 1024 * 1024; // 15 MB decoded binary cap
@@ -297,6 +298,91 @@ async function extractDocxText(buffer: Buffer): Promise<string> {
     if (clean) sections.push(clean);
   }
   return sections.join('\n\n').slice(0, 80000);
+}
+
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
+}
+
+function excelColToIndex(cellRef: string): number {
+  const letters = /^([A-Z]+)/i.exec(cellRef)?.[1]?.toUpperCase() || '';
+  let col = 0;
+  for (let i = 0; i < letters.length; i++) {
+    col = col * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return Math.max(0, col - 1);
+}
+
+async function extractXlsxText(buffer: Buffer): Promise<string> {
+  const zip = await JSZip.loadAsync(buffer);
+  const sharedStrings: string[] = [];
+  const ssFile = zip.file('xl/sharedStrings.xml');
+  if (ssFile) {
+    const ssXml = await ssFile.async('string');
+    const siMatches = ssXml.match(/<si\b[^>]*>[\s\S]*?<\/si>/g) || [];
+    for (const si of siMatches) {
+      const tMatches = si.match(/<t\b[^>]*>([\s\S]*?)<\/t>/g) || [];
+      const text = tMatches
+        .map((t) => decodeXmlEntities(t.replace(/<[^>]+>/g, '')))
+        .join('')
+        .trim();
+      sharedStrings.push(text);
+    }
+  }
+
+  const sheetNames = Object.keys(zip.files)
+    .filter((name) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(name))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+  const out: string[] = [];
+  for (const sheetPath of sheetNames.slice(0, 6)) {
+    const entry = zip.file(sheetPath);
+    if (!entry) continue;
+    const xml = await entry.async('string');
+    const rowMatches = xml.match(/<row\b[^>]*>[\s\S]*?<\/row>/g) || [];
+    const lines: string[] = [];
+    for (const rowXml of rowMatches.slice(0, 300)) {
+      const cells: string[] = [];
+      const cellMatches = rowXml.match(/<c\b[^>]*>[\s\S]*?<\/c>/g) || [];
+      for (const cellXml of cellMatches) {
+        const refMatch = /\br="([A-Z]+\d+)"/i.exec(cellXml);
+        const typeMatch = /\bt="([^"]+)"/i.exec(cellXml);
+        const colIdx = refMatch ? excelColToIndex(refMatch[1]) : cells.length;
+        const cellType = typeMatch ? typeMatch[1] : '';
+        let val = '';
+        if (cellType === 'inlineStr') {
+          const tMatches = cellXml.match(/<t\b[^>]*>([\s\S]*?)<\/t>/g) || [];
+          val = tMatches.map((t) => decodeXmlEntities(t.replace(/<[^>]+>/g, ''))).join('');
+        } else {
+          const vMatch = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(cellXml);
+          const rawVal = vMatch ? decodeXmlEntities(vMatch[1]) : '';
+          if (cellType === 's') {
+            const idx = Number(rawVal);
+            val = Number.isInteger(idx) && sharedStrings[idx] !== undefined ? sharedStrings[idx] : rawVal;
+          } else {
+            val = rawVal;
+          }
+        }
+        cells[colIdx] = val.replace(/\s+/g, ' ').trim();
+      }
+      const rowText = cells
+        .map((c) => c || '')
+        .join(' | ')
+        .replace(/^(\s*\|\s*)+|(\s*\|\s*)+$/g, '')
+        .trim();
+      if (rowText) lines.push(rowText);
+    }
+    if (lines.length > 0) {
+      out.push(`[${sheetPath.replace('xl/worksheets/', '')}]\n${lines.join('\n')}`);
+    }
+  }
+
+  return out.join('\n\n').slice(0, 80000);
 }
 
 function hashPassword(password: string): string {
@@ -931,7 +1017,17 @@ async function startServer() {
     }
   });
 
-  // Block unauthenticated direct access to static data JSON files
+  // Allow public read of static baseline unit list (contains no tasks or sensitive data)
+  app.get('/data/xh-du-lieu.json', (_req: Request, res: Response) => {
+    const communePath = path.resolve(process.cwd(), 'public', 'data', 'xh-du-lieu.json');
+    if (!fs.existsSync(communePath)) {
+      res.status(404).json({ error: 'Không tìm thấy dữ liệu đơn vị cấp xã.' });
+      return;
+    }
+    res.sendFile(communePath);
+  });
+
+  // Block unauthenticated direct access to other static data JSON files
   app.use('/data', requireAuth);
 
   // Admin-only write for tasks
@@ -1209,6 +1305,7 @@ async function startServer() {
         base64Data?: unknown;
         textContent?: unknown;
         knownCodes?: unknown;
+        includeContent?: unknown;
       };
 
       const fileName = String(body.fileName || '').trim().slice(0, 300);
@@ -1225,6 +1322,7 @@ async function startServer() {
         return;
       }
 
+      const includeContent = body.includeContent === true;
       const knownCodes = Array.isArray(body.knownCodes)
         ? body.knownCodes
             .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
@@ -1236,13 +1334,20 @@ async function startServer() {
         `Hãy đọc kỹ nội dung tài liệu "${fileName}" để trích xuất chính xác thông tin phục vụ theo dõi tiến độ nhiệm vụ:`,
         '1. docDate: Ngày ban hành chính thức của văn bản (định dạng YYYY-MM-DD). Chú ý tìm ở phần góc phải đầu văn bản (ví dụ: "Hướng Lập, ngày 15 tháng 11 năm 2026" hoặc "Quảng Trị, ngày ... tháng ... năm ...") hoặc phần chữ ký/dấu ban hành cuối văn bản. Không nhầm lẫn với ngày họp, ngày văn bản căn cứ được nhắc trong nội dung hoặc ngày tải tệp lên. Nếu hoàn toàn không có ngày ban hành, trả về chuỗi rỗng "".',
         '2. docDateRaw: Cụm ngày ban hành nguyên văn đọc được trong tài liệu (ví dụ: "ngày 15 tháng 11 năm 2026").',
-        '3. docSymbol: Số và ký hiệu văn bản (ví dụ: "12-BC/ĐU", "45/KH-UBND"). Nếu không thấy, trả về "".',
+        '3. docSymbol: Số và ký hiệu văn bản chính thức ở góc trái đầu văn bản (ví dụ: "12-CV/ĐU", "45/KH-UBND", "08-NQ/ĐU"). Không lấy số trang hay số điện thoại. Nếu không thấy, trả về "".',
         `4. taskCode: Mã nhiệm vụ được đề cập trong tài liệu nếu có (ví dụ dạng NV-BT-01, NV-UBKT-02${knownCodes.length ? `; danh sách mã gợi ý: ${knownCodes.slice(0, 50).join(', ')}` : ''}). Nếu không có, trả về "".`,
         '5. extractedDeadline: Nếu văn bản nêu rõ hạn hoàn thành / thời hạn báo cáo cụ thể cho nhiệm vụ (định dạng YYYY-MM-DD), trích xuất ngày đó; nếu chỉ là văn bản báo cáo kết quả đã thực hiện và không ấn định hạn mới thì trả về "".',
         '6. extractedDeadlineRaw: Cụm thời hạn nguyên văn trong văn bản nếu có (ví dụ: "trước ngày 30/11/2026").',
         '7. documentRole: Phân loại "evidence" nếu đây là báo cáo/kế hoạch/văn bản minh chứng kết quả thực hiện nhiệm vụ, "assignment" nếu đây là văn bản giao nhiệm vụ mới, hoặc "unknown".',
         '8. summary: Tóm tắt ngắn gọn 1 câu tiếng Việt (tối đa 220 ký tự) về loại văn bản, nội dung chính và ngày ban hành nhận diện được.',
-        '9. confidence: "high" nếu thấy rõ dòng ngày ban hành/ký tên trong văn bản, "medium" nếu suy luận từ nội dung, "low" nếu mờ/không rõ.',
+        '9. keyResults: Trích xuất nội dung và các số liệu chính phản ánh kết quả thực hiện nhiệm vụ đọc được từ tài liệu minh chứng (tổng số, số lượng, tỷ lệ %, kinh phí, diện tích, số cuộc/lượt/hội nghị, kết quả hoàn thành cụ thể...). Trình bày ngắn gọn, rõ số liệu theo từng ý (dùng dấu "- " nếu có nhiều ý) để điền trực tiếp vào mục Kết quả. Nếu không có số liệu/kết quả cụ thể, trả về "".',
+        '10. confidence: "high" nếu thấy rõ dòng ngày ban hành/ký tên trong văn bản, "medium" nếu suy luận từ nội dung, "low" nếu mờ/không rõ.',
+        ...(includeContent
+          ? [
+              '11. docTitle: Tên loại văn bản và trích yếu đầy đủ (ví dụ: "Công văn về việc triển khai..."). Nếu không có, trả về "".',
+              '12. extractedContent: Toàn bộ nội dung chính, các mục nhiệm vụ, số liệu và kết quả đọc được từ văn bản (trình bày rõ ràng theo từng đoạn/mục để người dùng đọc chi tiết).',
+            ]
+          : []),
       ].join('\n');
 
       try {
@@ -1301,6 +1406,20 @@ async function startServer() {
             contentParts.push({
               text: `\n--- NỘI DUNG VĂN BẢN DOCX ---\n${docxText}`,
             });
+          } else if (
+            mimeType ===
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          ) {
+            const xlsxText = await extractXlsxText(buf);
+            if (!xlsxText.trim()) {
+              res.status(400).json({
+                error: 'Không trích xuất được bảng số liệu từ tệp Excel (.xlsx).',
+              });
+              return;
+            }
+            contentParts.push({
+              text: `\n--- NỘI DUNG BẢNG SỐ LIỆU EXCEL ---\n${xlsxText}`,
+            });
           } else {
             contentParts.push({
               inlineData: {
@@ -1316,6 +1435,42 @@ async function startServer() {
           httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
         });
 
+        const schemaProperties: Record<string, { type: Type; enum?: string[] }> = {
+          docDate: { type: Type.STRING },
+          docDateRaw: { type: Type.STRING },
+          docSymbol: { type: Type.STRING },
+          taskCode: { type: Type.STRING },
+          extractedDeadline: { type: Type.STRING },
+          extractedDeadlineRaw: { type: Type.STRING },
+          documentRole: {
+            type: Type.STRING,
+            enum: ['evidence', 'assignment', 'unknown'],
+          },
+          summary: { type: Type.STRING },
+          keyResults: { type: Type.STRING },
+          confidence: {
+            type: Type.STRING,
+            enum: ['high', 'medium', 'low'],
+          },
+        };
+        const schemaRequired = [
+          'docDate',
+          'docDateRaw',
+          'docSymbol',
+          'taskCode',
+          'extractedDeadline',
+          'extractedDeadlineRaw',
+          'documentRole',
+          'summary',
+          'keyResults',
+          'confidence',
+        ];
+        if (includeContent) {
+          schemaProperties.docTitle = { type: Type.STRING };
+          schemaProperties.extractedContent = { type: Type.STRING };
+          schemaRequired.push('docTitle', 'extractedContent');
+        }
+
         const response = await ai.models.generateContent({
           model: 'gemini-4-hydrogen',
           contents: contentParts,
@@ -1324,34 +1479,8 @@ async function startServer() {
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
-              properties: {
-                docDate: { type: Type.STRING },
-                docDateRaw: { type: Type.STRING },
-                docSymbol: { type: Type.STRING },
-                taskCode: { type: Type.STRING },
-                extractedDeadline: { type: Type.STRING },
-                extractedDeadlineRaw: { type: Type.STRING },
-                documentRole: {
-                  type: Type.STRING,
-                  enum: ['evidence', 'assignment', 'unknown'],
-                },
-                summary: { type: Type.STRING },
-                confidence: {
-                  type: Type.STRING,
-                  enum: ['high', 'medium', 'low'],
-                },
-              },
-              required: [
-                'docDate',
-                'docDateRaw',
-                'docSymbol',
-                'taskCode',
-                'extractedDeadline',
-                'extractedDeadlineRaw',
-                'documentRole',
-                'summary',
-                'confidence',
-              ],
+              properties: schemaProperties,
+              required: schemaRequired,
             },
           },
         });
@@ -1366,7 +1495,10 @@ async function startServer() {
           extractedDeadlineRaw?: string;
           documentRole?: string;
           summary?: string;
+          keyResults?: string;
           confidence?: string;
+          docTitle?: string;
+          extractedContent?: string;
         };
 
         const role =
@@ -1387,7 +1519,14 @@ async function startServer() {
           extractedDeadlineRaw: String(parsed.extractedDeadlineRaw || '').trim().slice(0, 160),
           documentRole: role,
           summary: String(parsed.summary || '').trim().slice(0, 300),
+          keyResults: String(parsed.keyResults || '').trim().slice(0, 2000),
           confidence,
+          ...(includeContent
+            ? {
+                docTitle: String(parsed.docTitle || '').trim().slice(0, 400),
+                extractedContent: String(parsed.extractedContent || '').trim().slice(0, 12000),
+              }
+            : {}),
           analyzedAt: new Date().toISOString(),
         });
       } catch (err) {

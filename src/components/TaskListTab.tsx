@@ -35,6 +35,7 @@ interface TaskListTabProps {
   onClearFilters: () => void;
   onSelectTask: (id: string) => void;
   onViewAssignmentFile?: (task: Task) => void;
+  onViewEvidenceFile?: (task: Task) => void;
   onNotify: (msg: string) => void;
   onOpenAddTask: () => void;
   onDeleteTask?: (taskId: string) => void;
@@ -51,6 +52,7 @@ export function TaskListTab({
   onClearFilters,
   onSelectTask,
   onViewAssignmentFile,
+  onViewEvidenceFile,
   onNotify,
   onOpenAddTask,
   onDeleteTask,
@@ -747,7 +749,20 @@ export function TaskListTab({
                             onViewAssignmentFile?.(t);
                           }}
                         >
-                          Xem văn bản giao: {t.vbGiaoFile.name}
+                          Đọc văn bản giao: {t.vbGiaoFile.name}
+                        </button>
+                      ) : null}
+                      {t.minhChungFile ? (
+                        <button
+                          type="button"
+                          className="vb-inline-link"
+                          style={{ color: 'var(--st-good)' }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onViewEvidenceFile?.(t);
+                          }}
+                        >
+                          Đọc minh chứng: {t.minhChungFile.name}
                         </button>
                       ) : null}
                       {xaText ? (

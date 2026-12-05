@@ -27,7 +27,10 @@ const XEP_LOAI_NHAN = (r: CommuneRow) =>
         ? 'Trung bình / Cần lưu ý (50% – dưới 70%, hoặc quá hạn ≥ 3)'
         : 'Chưa đạt (< 50%)';
 
-const FMT1 = (n: number) => n.toFixed(1).replace('.', ',');
+const FMT1 = (n: number | null | undefined) => {
+  const num = Number(n);
+  return (Number.isFinite(num) ? num : 0).toFixed(1).replace('.', ',');
+};
 const NGAY = (s?: string) => (s ? `${s.slice(8, 10)}/${s.slice(5, 7)}/${s.slice(0, 4)}` : '');
 
 export function CommuneRankingTab({
@@ -78,10 +81,16 @@ export function CommuneRankingTab({
   }, [driveMappings]);
 
   const evidenceByCode = useMemo(() => {
-    const map = new Map<string, NonNullable<Task['minhChung']>>();
+    const map = new Map<string, { drive: NonNullable<Task['minhChung']>; localFile?: string }>();
     for (const t of tasks) {
-      if (t.ma && t.minhChung && t.minhChung.length > 0) {
-        map.set(t.ma.trim().toUpperCase(), t.minhChung);
+      const drive = Array.isArray(t.minhChung) ? t.minhChung : [];
+      const localFile = t.minhChungFile?.name;
+      if (drive.length === 0 && !localFile) continue;
+      if (t.ma) {
+        map.set(t.ma.trim().toUpperCase(), { drive, localFile });
+      }
+      if (t.id) {
+        map.set(t.id.trim().toUpperCase(), { drive, localFile });
       }
     }
     return map;
@@ -96,16 +105,18 @@ export function CommuneRankingTab({
     if (!list.length || !data) return null;
     return (
       <ol start={start}>
-        {list.map((m) => {
-          const n = data.nv[m] || ['', ''];
+        {list.map((m, idx) => {
+          const n = (data.nv || {})[m] || ['', ''];
           const b = badge ? badge(m) : null;
-          const evs = evidenceByCode.get(m.trim().toUpperCase()) || [];
+          const evInfo = evidenceByCode.get(String(m).trim().toUpperCase());
+          const evs = evInfo?.drive || [];
+          const localFile = evInfo?.localFile;
           return (
-            <li key={m} className={liClass}>
+            <li key={`${m}-${idx}`} className={liClass}>
               {b ? <span className={`xh-nhan ${b.cls}`}>{b.label}</span> : null}
-              <span className="ma">{m}</span>: {n[0]}
+              <span className="ma">{m}</span>: {n[0] || 'Chưa có mô tả'}
               {n[1] ? <span className="ghi"> (hạn {NGAY(n[1])})</span> : null}
-              {evs.length > 0 ? (
+              {evs.length > 0 || localFile ? (
                 <span className="ghi">
                   {' '}
                   · Minh chứng:{' '}
@@ -122,6 +133,7 @@ export function CommuneRankingTab({
                       </a>
                     </Fragment>
                   ))}
+                  {localFile ? `${evs.length > 0 ? ', ' : ''}${localFile}` : ''}
                 </span>
               ) : null}
             </li>
@@ -133,9 +145,17 @@ export function CommuneRankingTab({
 
   const renderDetail = (r: CommuneRow) => {
     if (!data) return null;
-    const d = (data.ds || {})[r.xa] || { ht: [], tre: [], dth: [], qh: [] };
-    const tn = d.tn || {};
-    const qn = d.qn || {};
+    const rawD = (data.ds || {})[r.xa];
+    const d = {
+      ht: Array.isArray(rawD?.ht) ? rawD.ht : [],
+      tre: Array.isArray(rawD?.tre) ? rawD.tre : [],
+      dth: Array.isArray(rawD?.dth) ? rawD.dth : [],
+      qh: Array.isArray(rawD?.qh) ? rawD.qh : [],
+      tn: rawD?.tn || {},
+      qn: rawD?.qn || {},
+    };
+    const tn = d.tn;
+    const qn = d.qn;
     const latePenaltySum = d.tre.reduce((acc, m) => acc + (2 + (tn[m] ?? 0) / 10), 0);
     const overduePenaltySum = d.qh.reduce((acc, m) => acc + (3 + (qn[m] ?? 0) / 10), 0);
     const truTrePct =
@@ -429,7 +449,7 @@ export function CommuneRankingTab({
                             ) : null}
                           </td>
                           <td style={{ color: mau, fontWeight: 600 }}>
-                            {r.tl.toFixed(1).replace('.', ',')}%
+                            {FMT1(r.tl)}%
                           </td>
                           <td
                             style={{ fontWeight: 700 }}
@@ -439,7 +459,7 @@ export function CommuneRankingTab({
                                 : undefined
                             }
                           >
-                            {r.diem != null ? Number(r.diem).toFixed(1).replace('.', ',') : ''}
+                            {r.diem != null ? FMT1(r.diem) : ''}
                           </td>
                           <td>
                             <button

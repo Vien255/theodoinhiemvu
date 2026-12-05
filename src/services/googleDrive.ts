@@ -58,6 +58,7 @@ export interface DriveDocumentAnalysisResult {
   extractedDeadlineRaw: string;
   documentRole: 'evidence' | 'assignment' | 'unknown';
   summary: string;
+  keyResults?: string;
   confidence: 'high' | 'medium' | 'low';
   analyzedAt: string;
 }
@@ -70,6 +71,7 @@ const GOOGLE_DOC_MIME = 'application/vnd.google-apps.document';
 const GOOGLE_SLIDE_MIME = 'application/vnd.google-apps.presentation';
 const GOOGLE_SHEET_MIME = 'application/vnd.google-apps.spreadsheet';
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const DIRECT_ANALYZABLE_MIMES = new Set([
   'application/pdf',
   'image/png',
@@ -80,6 +82,7 @@ const DIRECT_ANALYZABLE_MIMES = new Set([
   'text/csv',
   'text/html',
   DOCX_MIME,
+  XLSX_MIME,
 ]);
 
 export function isDriveFileAnalyzable(mimeType?: string): boolean {
@@ -203,6 +206,7 @@ export async function analyzeDriveFileWithAI(options: {
     extractedDeadlineRaw: data.extractedDeadlineRaw || '',
     documentRole: data.documentRole || 'unknown',
     summary: data.summary || '',
+    keyResults: data.keyResults || '',
     confidence: data.confidence || 'low',
     analyzedAt: data.analyzedAt || new Date().toISOString(),
   };
@@ -395,10 +399,30 @@ export async function fetchDriveFolderTree(
 }
 
 const UNIT_ALIASES: Record<string, string[]> = {
-  'uy ban kiem tra dang uy': ['uy ban kiem tra', 'ubkt dang uy', 'ubkt', 'kiem tra dang uy'],
-  'uy ban nhan dan xa': ['ubnd xa', 'uy ban nhan dan', 'ubnd'],
-  'uy ban mttq viet nam xa': ['mttq viet nam xa', 'uy ban mttq', 'mttq', 'mat tran to quoc'],
-  'van phong dang uy': ['vp dang uy', 'van phong', 'vpdu'],
+  'uy ban kiem tra dang uy': [
+    'uy ban kiem tra',
+    'ubkt dang uy',
+    'ubkt',
+    'kiem tra dang uy',
+    'uy ban kiem tra dang uy xa',
+  ],
+  'uy ban nhan dan xa': [
+    'ubnd xa huong lap',
+    'uy ban nhan dan xa huong lap',
+    'ubnd xa',
+    'uy ban nhan dan',
+    'ubnd',
+  ],
+  'uy ban mttq viet nam xa': [
+    'uy ban mttq viet nam xa huong lap',
+    'mttq viet nam xa',
+    'uy ban mttq',
+    'mttq xa',
+    'mttq',
+    'mat tran to quoc',
+    'mat tran xa',
+  ],
+  'van phong dang uy': ['vp dang uy', 'van phong du', 'vpdu'],
   'ban xay dung dang': ['xay dung dang', 'bxdd'],
 };
 
@@ -407,6 +431,14 @@ function normUnitText(s: string): string {
     .replace(/[_\-.,/()[\]]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function matchesAliasList(candidateNorm: string, targetNorm: string, aliases: string[]): boolean {
+  if (targetNorm === 'van phong dang uy') {
+    if (candidateNorm === 'van phong') return true;
+    if (candidateNorm.includes('hdnd') || candidateNorm.includes('ubnd')) return false;
+  }
+  return aliases.some((alias) => candidateNorm === alias || candidateNorm.includes(alias));
 }
 
 export function matchUnitToFolder(
@@ -436,13 +468,10 @@ export function matchUnitToFolder(
 
   // 3. Alias match
   const aliases = UNIT_ALIASES[targetNorm] || [];
-  for (const alias of aliases) {
-    const matched = subfolders.find((f) => {
-      const fn = normUnitText(f.name);
-      return fn === alias || fn.includes(alias);
-    });
-    if (matched) return { folder: matched, matchType: 'auto' };
-  }
+  const matchedAlias = subfolders.find((f) =>
+    matchesAliasList(normUnitText(f.name), targetNorm, aliases)
+  );
+  if (matchedAlias) return { folder: matchedAlias, matchType: 'auto' };
 
   return { folder: null, matchType: 'unlinked' };
 }
@@ -677,6 +706,7 @@ export function applyDriveSync({
         docDateRaw: analysis?.docDateRaw || undefined,
         extractedDeadline: analysis?.extractedDeadline || undefined,
         aiSummary: analysis?.summary || undefined,
+        keyResults: analysis?.keyResults || undefined,
         documentRole: analysis?.documentRole || undefined,
         analyzedAt: analysis?.analyzedAt || undefined,
         analysisError: analysisError || undefined,
@@ -690,6 +720,9 @@ export function applyDriveSync({
         existingIdx === -1 || prevEvidence?.modifiedTime !== modifiedTime;
       const analysisUpdatedDate = Boolean(
         analysis?.docDate && prevEvidence?.docDate !== analysis.docDate
+      );
+      const analysisUpdatedMetrics = Boolean(
+        analysis?.keyResults && prevEvidence?.keyResults !== analysis.keyResults
       );
 
       if (existingIdx === -1) {
@@ -721,7 +754,12 @@ export function applyDriveSync({
       }
 
       const prevStatus = matchedTask.trangThai || 'Đang thực hiện';
-      if (isNewOrModified || prevStatus !== 'Đã hoàn thành' || analysisUpdatedDate) {
+      if (
+        isNewOrModified ||
+        prevStatus !== 'Đã hoàn thành' ||
+        analysisUpdatedDate ||
+        analysisUpdatedMetrics
+      ) {
         const labelUnit = unitName || folderName;
         const dateNote = docDate ? ngayVN(docDate) : '';
         const deadlineEval =
@@ -731,19 +769,36 @@ export function applyDriveSync({
               : ' · Đúng hạn'
             : '';
         const sourceTag = dateSource === 'document' ? 'ngày ban hành VB' : '';
-        const summaryLine = `[Minh chứng Drive · ${labelUnit}] ${raw.name}${
+        const metricsNote = analysis?.keyResults || analysis?.summary || '';
+        const summaryHeader = `[Minh chứng Drive · ${labelUnit}] ${raw.name}${
           dateNote ? ` (${sourceTag ? `${sourceTag}: ` : ''}${dateNote}${deadlineEval})` : ''
         }`;
+        const summaryLine = metricsNote ? `${summaryHeader}\n${metricsNote}` : summaryHeader;
 
         const currentResult = String(matchedTask.ketQua || '').trim();
         if (!currentResult.includes(raw.name)) {
           matchedTask.ketQua = currentResult ? `${currentResult}\n${summaryLine}` : summaryLine;
-        } else if (analysisUpdatedDate && dateNote) {
-          // Replace older summary line for the same file with newly detected document issue date
-          const updatedLines = currentResult
-            .split('\n')
-            .map((line) => (line.includes(raw.name) ? summaryLine : line));
-          matchedTask.ketQua = updatedLines.join('\n');
+        } else if (analysisUpdatedDate || analysisUpdatedMetrics) {
+          // Replace older summary block for the same file with newly detected date/metrics
+          const lines = currentResult.split('\n');
+          const nextLines: string[] = [];
+          let skippingOldBlock = false;
+          for (const line of lines) {
+            if (line.startsWith('[Minh chứng Drive') && line.includes(raw.name)) {
+              nextLines.push(summaryLine);
+              skippingOldBlock = true;
+              continue;
+            }
+            if (skippingOldBlock) {
+              if (line.startsWith('[Minh chứng')) {
+                skippingOldBlock = false;
+                nextLines.push(line);
+              }
+              continue;
+            }
+            nextLines.push(line);
+          }
+          matchedTask.ketQua = nextLines.join('\n').trim();
         }
 
         const history = matchedTask.lichSu || [];
@@ -790,6 +845,7 @@ export function applyDriveSync({
         docDateRaw: analysis?.docDateRaw || undefined,
         extractedDeadline: analysis?.extractedDeadline || undefined,
         aiSummary: analysis?.summary || undefined,
+        keyResults: analysis?.keyResults || undefined,
         documentRole: analysis?.documentRole || undefined,
         analyzedAt: analysis?.analyzedAt || undefined,
         analysisError: analysisError || undefined,
@@ -817,6 +873,7 @@ export function applyDriveSync({
       docDateRaw: analysis?.docDateRaw || undefined,
       extractedDeadline: analysis?.extractedDeadline || undefined,
       aiSummary: analysis?.summary || undefined,
+      keyResults: analysis?.keyResults || undefined,
       documentRole: analysis?.documentRole || undefined,
       analyzedAt: analysis?.analyzedAt || undefined,
       analysisError: analysisError || undefined,
@@ -906,7 +963,7 @@ function unitNamesMatch(ownerName: string, unitName: string): boolean {
   if (!on || !un) return false;
   if (on === un || on.includes(un) || un.includes(on)) return true;
   const aliases = UNIT_ALIASES[un] || [];
-  return aliases.some((alias) => on === alias || on.includes(alias));
+  return matchesAliasList(on, un, aliases);
 }
 
 /**
@@ -917,7 +974,7 @@ export function computeLiveCommuneDataset(
   baseData: CommuneDataset | null,
   tasks: Task[]
 ): CommuneDataset | null {
-  if (!baseData) return null;
+  if (!baseData || !Array.isArray(baseData.rows)) return null;
   if (!tasks.length) return baseData;
 
   const todayISO = isoHomNay();
@@ -925,8 +982,9 @@ export function computeLiveCommuneDataset(
   const ds: Record<string, CommuneTaskDetail> = {};
 
   for (const t of tasks) {
-    if (t.ma) {
-      nv[t.ma] = [t.noiDung || t.ma, t.han || ''];
+    const taskKey = (t.ma || '').trim() || t.id;
+    if (taskKey) {
+      nv[taskKey] = [t.noiDung || taskKey, t.han || ''];
     }
   }
 
@@ -937,7 +995,15 @@ export function computeLiveCommuneDataset(
     });
 
     if (!unitTasks.length) {
-      ds[baseRow.xa] = baseData.ds[baseRow.xa] || { ht: [], tre: [], dth: [], qh: [] };
+      const baseDetail = (baseData.ds || {})[baseRow.xa];
+      ds[baseRow.xa] = {
+        ht: Array.isArray(baseDetail?.ht) ? baseDetail.ht : [],
+        tre: Array.isArray(baseDetail?.tre) ? baseDetail.tre : [],
+        dth: Array.isArray(baseDetail?.dth) ? baseDetail.dth : [],
+        qh: Array.isArray(baseDetail?.qh) ? baseDetail.qh : [],
+        tn: baseDetail?.tn,
+        qn: baseDetail?.qn,
+      };
       return baseRow;
     }
 
@@ -952,7 +1018,7 @@ export function computeLiveCommuneDataset(
     let overduePenaltyTasks = 0;
 
     for (const t of unitTasks) {
-      const ma = t.ma || t.id;
+      const ma = (t.ma || '').trim() || t.id;
       const st = tinhTrang(t);
       const unitEvidences = (t.minhChung || []).filter(
         (m) => !m.unitName || unitNamesMatch(m.unitName, baseRow.xa)
@@ -973,7 +1039,12 @@ export function computeLiveCommuneDataset(
         .filter((d) => hopLeISO(d))
         .sort()
         .pop();
-      const latestEvDate = docIssuedDate || evidenceDocDate || explicitTaskDate || uploadedDate || '';
+      const localEvDate =
+        t.minhChungFile?.uploadedAt && hopLeISO(t.minhChungFile.uploadedAt.slice(0, 10))
+          ? t.minhChungFile.uploadedAt.slice(0, 10)
+          : '';
+      const latestEvDate =
+        docIssuedDate || evidenceDocDate || explicitTaskDate || uploadedDate || localEvDate || '';
 
       if (st.k === 'xong') {
         if (t.han && hopLeISO(t.han) && latestEvDate && latestEvDate > t.han) {
