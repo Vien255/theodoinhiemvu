@@ -1207,15 +1207,52 @@ export default function App() {
   return (
     <>
       <header className="mast">
-        <div className="wrap">
+        <div className="mast-backdrop" aria-hidden="true">
+          <div className="mast-waterfall-slot">
+            <img
+              src={`${import.meta.env.BASE_URL}assets/header-waterfall.jpg`}
+              alt=""
+              className="mast-waterfall-img"
+              referrerPolicy="no-referrer"
+              onError={(e) => {
+                e.currentTarget.style.display = 'none';
+              }}
+            />
+          </div>
+        </div>
+        <div className="wrap mast-inner">
           <div className="thethuc" aria-hidden="true">
-            ĐẢNG ỦY
-            <br />
-            XÃ HƯỚNG LẬP
-            <span className="sao">★</span>
+            <svg
+              className="bualiem"
+              viewBox="0 0 64 64"
+              width="38"
+              height="38"
+              fill="none"
+              xmlns="http://www.w3.org/2000/svg"
+            >
+              {/* Sickle blade and curved handle */}
+              <path
+                d="M35.5 11.2C45.8 14.3 51.6 24.4 48.8 34.8C46.5 43.2 38.6 48.8 29.7 48.2C25.9 47.9 22.3 46.5 19.3 44.3L16.5 47.2C14.7 49 11.9 49.1 10.2 47.4C8.6 45.8 8.7 43 10.4 41.2L13.8 37.8L16.4 40.3C19.3 42.5 22.8 43.9 26.7 44.1C34.2 44.5 40.8 39.5 42.7 32.3C44.8 24.4 40.8 16.3 33.4 12.9C30.4 11.5 27 11.1 23.7 11.6C27.5 9.7 31.7 10 35.5 11.2Z"
+                fill="#F5C736"
+              />
+              {/* Hammer head & handle crossing diagonally */}
+              <path
+                d="M23.1 15.1L30.8 22.8L26.7 26.9L24.1 24.3L18.4 30L14.2 25.8L19.9 20.1L17.4 17.6C19 15.9 21.1 14.9 23.1 15.1Z"
+                fill="#F5C736"
+              />
+              <path
+                d="M27.4 23.2L49.5 45.3C50.9 46.7 50.9 49 49.5 50.4C48.1 51.8 45.8 51.8 44.4 50.4L22.3 28.3L27.4 23.2Z"
+                fill="#F5C736"
+              />
+            </svg>
+            <div className="thethuc-chu">
+              <span>ĐẢNG ỦY</span>
+              <span>XÃ HƯỚNG LẬP</span>
+              <span className="sao">★</span>
+            </div>
           </div>
           <div className="tieude">
-            <h1>Theo dõi nhiệm vụ</h1>
+            <h1>THEO DÕI NHIỆM VỤ</h1>
             <p className="phu">
               Nhiệm vụ do Ban Thường vụ Tỉnh ủy giao, Thường trực Đảng ủy, Ban Thường vụ Đảng ủy
             </p>
@@ -1250,11 +1287,10 @@ export default function App() {
               </span>
             </span>
             {currentAdmin ? (
-              <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
+              <div className="mast-user-row">
                 <button
                   type="button"
-                  className="lienket"
-                  style={{ fontSize: '12px', color: '#FCE9B8', textDecoration: 'underline' }}
+                  className="mast-user-link"
                   onClick={() => switchTab('quan-tri')}
                 >
                   {isAdmin ? 'Quản trị' : 'Chỉ xem'}: {currentAdmin.fullName} (
@@ -1262,15 +1298,14 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  className="lienket"
-                  style={{ fontSize: '12px', color: '#FFF8E8', textDecoration: 'underline' }}
+                  className="mast-logout-btn"
                   onClick={() => void handleAdminLogout()}
                 >
                   Đăng xuất
                 </button>
               </div>
             ) : (
-              <span style={{ fontSize: '12px', color: '#FCE9B8' }}>
+              <span className="mast-auth-hint">
                 Nhập SĐT hoặc đăng nhập Google để xem nội dung
               </span>
             )}
