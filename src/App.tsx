@@ -41,6 +41,7 @@ import {
   saveFirestoreTasks,
   subscribePhoneAccessStatus,
   subscribeWorkspace,
+  type TaskWriterContext,
 } from './services/firestoreSync';
 import {
   DEFAULT_DRIVE_FOLDER_URL,
@@ -69,6 +70,7 @@ import type {
   VanBanDoc,
 } from './types/mission';
 import {
+  canonicalNguon,
   chuanNgayChu,
   chuanNgayNV,
   gioVN,
@@ -191,7 +193,8 @@ export default function App() {
 
   const [selectedNguon, setSelectedNguon] = useState<string>(() => {
     const saved = readStorageJson<{ nguon?: string } | null>(KHOA_TQ, null);
-    return saved && typeof saved === 'object' ? String(saved.nguon || '') : '';
+    const raw = saved && typeof saved === 'object' ? String(saved.nguon || '') : '';
+    return raw === '__OTHER__' ? '__OTHER__' : canonicalNguon(raw);
   });
 
   const [filters, setFilters] = useState<ListFilters>(() => ({
@@ -259,6 +262,22 @@ export default function App() {
   const vanbanListRef = useRef<VanBanDoc[]>([]);
   const seededRef = useRef(false);
   const isAdmin = currentAdmin?.role === 'admin';
+  const canEditTasks = currentAdmin?.role === 'admin' || currentAdmin?.role === 'editor';
+  const taskWriter = useMemo<TaskWriterContext | undefined>(() => {
+    if (!currentAdmin) return undefined;
+    return {
+      uid: currentAdmin.uid || currentAdmin.id,
+      authMethod: currentAdmin.authMethod,
+      viewerKey: currentAdmin.viewerKey,
+      editorKey: currentAdmin.editorKey,
+    };
+  }, [
+    currentAdmin?.uid,
+    currentAdmin?.id,
+    currentAdmin?.authMethod,
+    currentAdmin?.viewerKey,
+    currentAdmin?.editorKey,
+  ]);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -340,19 +359,51 @@ export default function App() {
     };
   }, [notify]);
 
-  // Monitor active phone-access sessions for live lock/deletion revocation
+  // Monitor active phone-access sessions for live lock/deletion or permission changes
   useEffect(() => {
     if (!currentAdmin || currentAdmin.authMethod !== 'phone') return;
-    const unsubscribe = subscribePhoneAccessStatus(currentAdmin.id, (reason) => {
-      setCurrentAdmin(null);
-      setTasks([]);
-      setVanbanMap({});
-      vanbanListRef.current = [];
-      setLoaded(false);
-      setLoadError(false);
-      setAuthGateError(reason);
-      notify(reason);
-    });
+    const unsubscribe = subscribePhoneAccessStatus(
+      currentAdmin.id,
+      (reason) => {
+        setCurrentAdmin(null);
+        setTasks([]);
+        setVanbanMap({});
+        vanbanListRef.current = [];
+        setLoaded(false);
+        setLoadError(false);
+        setAuthGateError(reason);
+        notify(reason);
+      },
+      (status) => {
+        setCurrentAdmin((prev) => {
+          if (!prev || prev.authMethod !== 'phone') return prev;
+          const nextUnit = status.unitName || prev.unitName;
+          const nextViewer = status.viewerKey || prev.viewerKey;
+          const changed =
+            prev.role !== status.role ||
+            prev.editorKey !== status.editorKey ||
+            prev.viewerKey !== nextViewer ||
+            prev.unitName !== nextUnit;
+          if (!changed) return prev;
+
+          if (prev.role !== status.role) {
+            notify(
+              status.role === 'editor'
+                ? 'Quản trị viên đã phân quyền Nhập nhiệm vụ cho số điện thoại này.'
+                : 'Quản trị viên đã thu hồi quyền nhập nhiệm vụ (chuyển về Chỉ xem).'
+            );
+          }
+
+          return {
+            ...prev,
+            role: status.role,
+            viewerKey: nextViewer,
+            editorKey: status.editorKey,
+            unitName: nextUnit,
+          };
+        });
+      }
+    );
     return () => unsubscribe();
   }, [currentAdmin?.id, currentAdmin?.authMethod, notify]);
 
@@ -487,11 +538,10 @@ export default function App() {
 
   const persistTasks = useCallback(
     (nextTasks: Task[]) => {
-      if (!isAdmin || !currentAdmin) return;
-      const adminUid = currentAdmin.uid || currentAdmin.id;
+      if (!canEditTasks || !taskWriter) return;
       setTasks(nextTasks);
       const nowISO = new Date().toISOString();
-      void saveFirestoreTasks(adminUid, nextTasks, vanbanListRef.current, nowISO)
+      void saveFirestoreTasks(taskWriter, nextTasks, vanbanListRef.current, nowISO)
         .then((savedIso) => {
           if (savedIso) setSavedAt(savedIso);
           setSyncError(null);
@@ -502,7 +552,7 @@ export default function App() {
           notify(msg);
         });
     },
-    [isAdmin, currentAdmin, notify]
+    [canEditTasks, taskWriter, notify]
   );
 
   const applyTreeAndUpdate = useCallback(
@@ -1009,9 +1059,9 @@ export default function App() {
 
   const handleAddTask = useCallback(
     (newTask: Task) => {
-      if (!isAdmin) return;
+      if (!canEditTasks) return;
       const nextTasks = [chuanNgayNV(newTask), ...tasksRef.current];
-      if (lastTreeRef.current) {
+      if (isAdmin && lastTreeRef.current) {
         applyTreeAndUpdate(
           lastTreeRef.current,
           nextTasks,
@@ -1023,7 +1073,15 @@ export default function App() {
       }
       notify(`Đã thêm nhiệm vụ ${newTask.ma}.`);
     },
-    [isAdmin, applyTreeAndUpdate, customOverrides, autoCreateMissingTasks, persistTasks, notify]
+    [
+      canEditTasks,
+      isAdmin,
+      applyTreeAndUpdate,
+      customOverrides,
+      autoCreateMissingTasks,
+      persistTasks,
+      notify,
+    ]
   );
 
   const handleCreateTaskFromFile = useCallback(
@@ -1064,12 +1122,43 @@ export default function App() {
 
   const handleUpdateTask = useCallback(
     (updated: Task) => {
-      if (!isAdmin) return;
+      if (!canEditTasks) return;
       const nextTasks = tasksRef.current.map((t) => (t.id === updated.id ? chuanNgayNV(updated) : t));
       persistTasks(nextTasks);
       notify(`Đã cập nhật nhiệm vụ ${updated.ma}.`);
     },
-    [isAdmin, persistTasks, notify]
+    [canEditTasks, persistTasks, notify]
+  );
+
+  const handleClassifyTaskNguon = useCallback(
+    (taskId: string, rawNextNguon: string) => {
+      if (!canEditTasks) return;
+      const nextNguon = canonicalNguon(rawNextNguon);
+      const target = tasksRef.current.find((t) => t.id === taskId);
+      if (!target) return;
+      if (canonicalNguon(target.nguon) === nextNguon) return;
+
+      const nowISO = new Date().toISOString();
+      const label = nextNguon || 'Chưa phân loại';
+      const updatedTask = chuanNgayNV({
+        ...target,
+        nguon: nextNguon,
+        capNhat: nowISO,
+        lichSu: [
+          ...(Array.isArray(target.lichSu) ? target.lichSu : []),
+          {
+            luc: nowISO,
+            tt: target.trangThai || 'Đang thực hiện',
+            td: Number(target.tienDo ?? 0),
+            nd: `Phân loại đối tượng giao nhiệm vụ: ${label}`,
+          },
+        ],
+      });
+      const nextTasks = tasksRef.current.map((t) => (t.id === taskId ? updatedTask : t));
+      persistTasks(nextTasks);
+      notify(`Đã phân loại nhiệm vụ ${target.ma || ''} → ${label}.`);
+    },
+    [canEditTasks, persistTasks, notify]
   );
 
   const handleDeleteTasks = useCallback(
@@ -1223,9 +1312,10 @@ export default function App() {
   }, [notify]);
 
   const handleChangeNguon = useCallback((nguon: string) => {
-    setSelectedNguon(nguon);
+    const normalized = nguon === '__OTHER__' ? '__OTHER__' : canonicalNguon(nguon);
+    setSelectedNguon(normalized);
     try {
-      localStorage.setItem(KHOA_TQ, JSON.stringify({ nguon, cv: '' }));
+      localStorage.setItem(KHOA_TQ, JSON.stringify({ nguon: normalized, cv: '' }));
     } catch {
       // ignore
     }
@@ -1254,6 +1344,7 @@ export default function App() {
       setFilters({
         ...EMPTY_FILTERS,
         ...overrides,
+        ...(overrides.nguon ? { nguon: canonicalNguon(overrides.nguon) } : {}),
         ngayloai: overrides.tu || overrides.den ? 'han' : EMPTY_FILTERS.ngayloai,
       });
       switchTab('danh-sach');
@@ -1367,8 +1458,12 @@ export default function App() {
                   className="mast-user-link"
                   onClick={() => switchTab('quan-tri')}
                 >
-                  {isAdmin ? 'Quản trị' : 'Chỉ xem'}: {currentAdmin.fullName} (
-                  {currentAdmin.email || currentAdmin.phone})
+                  {isAdmin
+                    ? 'Quản trị'
+                    : currentAdmin.role === 'editor'
+                      ? 'Nhập nhiệm vụ'
+                      : 'Chỉ xem'}
+                  : {currentAdmin.fullName} ({currentAdmin.email || currentAdmin.phone})
                 </button>
                 <button
                   type="button"
@@ -1494,7 +1589,9 @@ export default function App() {
                 vanbanMap={vanbanMap}
                 loaded={loaded}
                 selectedNguon={selectedNguon}
+                canEdit={canEditTasks}
                 onChangeNguon={handleChangeNguon}
+                onClassifyTaskNguon={handleClassifyTaskNguon}
                 onJumpToList={handleJumpToList}
                 onSelectTask={setSelectedTaskId}
                 onOpenLog={() => switchTab('nhat-ky')}
@@ -1521,10 +1618,11 @@ export default function App() {
                   setViewingDocTaskId(t.id);
                 }}
                 onNotify={notify}
-                onOpenAddTask={() => isAdmin && setAddTaskOpen(true)}
+                onOpenAddTask={() => canEditTasks && setAddTaskOpen(true)}
                 onDeleteTask={handleDeleteTask}
                 onDeleteTasks={handleDeleteTasks}
-                canEdit={isAdmin}
+                canEdit={canEditTasks}
+                canDelete={isAdmin}
               />
             )}
 
@@ -1613,7 +1711,9 @@ export default function App() {
           <TaskDetailModal
             task={selectedTask}
             adminUid={currentAdmin.uid || currentAdmin.id}
-            canEdit={isAdmin}
+            writer={taskWriter}
+            canEdit={canEditTasks}
+            canDelete={isAdmin}
             hasDriveToken={hasDriveToken}
             unitNames={unitNames}
             externalKetQuaDraft={externalKetQuaDraft}
@@ -1637,10 +1737,11 @@ export default function App() {
             }}
             onAnalyzeDriveEvidence={handleAnalyzeSingleDriveEvidence}
           />
-          {isAdmin && (
+          {canEditTasks && (
             <AddTaskModal
               open={addTaskOpen}
               adminUid={currentAdmin.uid || currentAdmin.id}
+              writer={taskWriter}
               unitNames={unitNames}
               onClose={() => setAddTaskOpen(false)}
               onSave={handleAddTask}
@@ -1656,9 +1757,9 @@ export default function App() {
             docKind={viewingDocKind}
             localDoc={previewLocalDoc}
             viewerKey={currentAdmin.authMethod === 'phone' ? currentAdmin.viewerKey : undefined}
-            canAnalyzeAI={isAdmin && currentAdmin.authMethod !== 'phone'}
+            canAnalyzeAI={canEditTasks && currentAdmin.authMethod !== 'phone'}
             onApplyExtractedResult={
-              isAdmin
+              canEditTasks
                 ? (resultText, docDate) => {
                     const targetTaskId = viewingDocTask?.id || selectedTask?.id || '';
                     if (!targetTaskId) return;

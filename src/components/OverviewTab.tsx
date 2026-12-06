@@ -11,11 +11,13 @@ import {
   CANH_BAO_NGAY,
   NGUON,
   NGUON_NGAN,
+  OVERVIEW_NGUON_MODES,
   TEN_DU,
   TEN_UBT,
   TT_LOC,
   TT_LOP,
   TT_TEN,
+  canonicalNguon,
   donViCua,
   formatHistoryLabel,
   getDeltaInfo,
@@ -35,17 +37,22 @@ import {
   tinhTrang,
   tipAttr,
 } from '../utils/missionHelpers';
+import { StatusPill } from './StatusPill';
 
 interface OverviewTabProps {
   tasks: Task[];
   vanbanMap: Record<string, VanBanDoc>;
   loaded: boolean;
   selectedNguon: string;
+  canEdit?: boolean;
   onChangeNguon: (nguon: string) => void;
+  onClassifyTaskNguon?: (taskId: string, nextNguon: string) => void;
   onJumpToList: (overrides: Partial<ListFilters>) => void;
   onSelectTask: (id: string) => void;
   onOpenLog: () => void;
 }
+
+const OTHER_NGUON_MODE = '__OTHER__';
 
 const STATS_TABS: Array<[StatsGroupKey, string]> = [
   ['nguon', 'Nguồn giao'],
@@ -60,7 +67,9 @@ export function OverviewTab({
   vanbanMap,
   loaded,
   selectedNguon,
+  canEdit = false,
   onChangeNguon,
+  onClassifyTaskNguon,
   onJumpToList,
   onSelectTask,
   onOpenLog,
@@ -68,29 +77,78 @@ export function OverviewTab({
   const [statsKey, setStatsKey] = useState<StatsGroupKey>('nguon');
   const [statsShowAll, setStatsShowAll] = useState(false);
   const [chartTableOpen, setChartTableOpen] = useState(false);
+  const [modeListStatus, setModeListStatus] = useState<'all' | StatusKey>('all');
+  const [modeListShowAll, setModeListShowAll] = useState(false);
+
+  const primaryNguonSet = useMemo(() => new Set<string>(OVERVIEW_NGUON_MODES), []);
+
+  const modeCounts = useMemo(() => {
+    const byMode: Record<string, number> = {};
+    for (const m of OVERVIEW_NGUON_MODES) byMode[m] = 0;
+    let other = 0;
+    for (const t of tasks) {
+      const canon = canonicalNguon(t.nguon);
+      if (primaryNguonSet.has(canon)) {
+        byMode[canon] = (byMode[canon] || 0) + 1;
+      } else {
+        other++;
+      }
+    }
+    return { all: tasks.length, byMode, other };
+  }, [tasks, primaryNguonSet]);
 
   const effectiveNguon = useMemo(() => {
-    if (selectedNguon && loaded && !tasks.some((t) => t.nguon === selectedNguon)) {
+    if (!selectedNguon) return '';
+    if (selectedNguon === OTHER_NGUON_MODE) {
+      if (loaded && modeCounts.other === 0) return '';
+      return OTHER_NGUON_MODE;
+    }
+    const canon = canonicalNguon(selectedNguon);
+    if (primaryNguonSet.has(canon)) return canon;
+    if (loaded && !tasks.some((t) => canonicalNguon(t.nguon) === canon)) {
       return '';
     }
-    return selectedNguon;
-  }, [selectedNguon, loaded, tasks]);
+    return canon;
+  }, [selectedNguon, loaded, tasks, primaryNguonSet, modeCounts.other]);
 
-  const ds = useMemo(
-    () => tasks.filter((t) => !effectiveNguon || t.nguon === effectiveNguon),
-    [tasks, effectiveNguon]
-  );
+  const ds = useMemo(() => {
+    if (!effectiveNguon) return tasks;
+    if (effectiveNguon === OTHER_NGUON_MODE) {
+      return tasks.filter((t) => !primaryNguonSet.has(canonicalNguon(t.nguon)));
+    }
+    return tasks.filter((t) => canonicalNguon(t.nguon) === effectiveNguon);
+  }, [tasks, effectiveNguon, primaryNguonSet]);
 
   const locScope = (): Partial<ListFilters> =>
-    effectiveNguon ? { nguon: effectiveNguon } : {};
+    effectiveNguon && effectiveNguon !== OTHER_NGUON_MODE ? { nguon: effectiveNguon } : {};
 
   const c = useMemo(() => phanLoai(ds), [ds]);
   const cTruoc = useMemo(() => phanLoaiTruoc(ds), [ds]);
 
-  const nguonCo = useMemo(
-    () => NGUON.filter((n) => tasks.some((t) => t.nguon === n)),
-    [tasks]
-  );
+  const modeFilteredTasks = useMemo(() => {
+    const base =
+      modeListStatus === 'all'
+        ? ds
+        : ds.filter((t) => tinhTrang(t).k === modeListStatus);
+    return [...base].sort(sapHan);
+  }, [ds, modeListStatus]);
+
+  const visibleModeTasks =
+    !modeListShowAll && modeFilteredTasks.length > 12
+      ? modeFilteredTasks.slice(0, 12)
+      : modeFilteredTasks;
+
+  const extraClassifyOptions = useMemo(() => {
+    const extras = new Set<string>();
+    for (const n of NGUON) {
+      if (!primaryNguonSet.has(n)) extras.add(n);
+    }
+    for (const t of tasks) {
+      const canon = canonicalNguon(t.nguon);
+      if (canon && !primaryNguonSet.has(canon)) extras.add(canon);
+    }
+    return [...extras];
+  }, [tasks, primaryNguonSet]);
 
   const soVB = useMemo(() => new Set(ds.map((t) => t.vanBan).filter(Boolean)).size, [ds]);
 
@@ -241,18 +299,26 @@ export function OverviewTab({
   const statsData = useMemo(() => {
     const nhom = new Map<string, Task[]>();
     for (const t of ds) {
+      const rawVal =
+        statsKey === 'nguon' ? canonicalNguon(t.nguon) : String(t[statsKey] || '').trim();
       const v =
-        String(t[statsKey] || '').trim() ||
-        (statsKey === 'dauMoi' ? 'Chưa phân công' : 'Chưa ghi');
+        rawVal ||
+        (statsKey === 'dauMoi'
+          ? 'Chưa phân công'
+          : statsKey === 'nguon'
+            ? 'Chưa phân loại'
+            : 'Chưa ghi');
       const arr = nhom.get(v);
       if (arr) arr.push(t);
       else nhom.set(v, [t]);
     }
     const hang = [...nhom].map(([ten, list]) => ({ ten, c: phanLoai(list) }));
     if (statsKey === 'nguon') {
-      hang.sort(
-        (a, b) => ((NGUON.indexOf(a.ten) + 99) % 99) - ((NGUON.indexOf(b.ten) + 99) % 99)
-      );
+      hang.sort((a, b) => {
+        const ia = NGUON.indexOf(a.ten);
+        const ib = NGUON.indexOf(b.ten);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      });
     } else if (statsKey === 'vanBan') {
       hang.sort(
         (a, b) =>
@@ -337,31 +403,61 @@ export function OverviewTab({
               ? `Số liệu lúc ${p2(now.getHours())}:${p2(now.getMinutes())} ngày ${ngayVN(
                   isoHomNay()
                 )} · ${ds.length} nhiệm vụ từ ${soVB} văn bản giao${
-                  effectiveNguon ? ` · đang xem ${NGUON_NGAN[effectiveNguon] || effectiveNguon}` : ''
+                  effectiveNguon === OTHER_NGUON_MODE
+                    ? ' · đang xem nguồn khác / chưa phân loại'
+                    : effectiveNguon
+                      ? ` · đang xem ${NGUON_NGAN[effectiveNguon] || effectiveNguon}`
+                      : ''
                 }`
               : ''}
           </p>
         </div>
 
         <div className="tq-loc">
-          <div className="chon" id="tq-nguon" role="group" aria-label="Xem số liệu theo nguồn giao">
+          <div
+            className="chon"
+            id="tq-nguon"
+            role="group"
+            aria-label="Chế độ xem nhiệm vụ theo đối tượng giao"
+          >
             <button
               type="button"
               aria-pressed={!effectiveNguon}
-              onClick={() => onChangeNguon('')}
+              onClick={() => {
+                onChangeNguon('');
+                setModeListShowAll(false);
+              }}
             >
               Tất cả
+              <span className="chon-dem num">{modeCounts.all}</span>
             </button>
-            {nguonCo.map((n) => (
+            {OVERVIEW_NGUON_MODES.map((n) => (
               <button
                 key={n}
                 type="button"
                 aria-pressed={effectiveNguon === n}
-                onClick={() => onChangeNguon(n)}
+                onClick={() => {
+                  onChangeNguon(n);
+                  setModeListShowAll(false);
+                }}
               >
-                {NGUON_NGAN[n] || n}
+                {n}
+                <span className="chon-dem num">{modeCounts.byMode[n] || 0}</span>
               </button>
             ))}
+            {modeCounts.other > 0 && (
+              <button
+                type="button"
+                aria-pressed={effectiveNguon === OTHER_NGUON_MODE}
+                onClick={() => {
+                  onChangeNguon(OTHER_NGUON_MODE);
+                  setModeListShowAll(false);
+                }}
+              >
+                Khác / Chưa phân loại
+                <span className="chon-dem num">{modeCounts.other}</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -540,6 +636,181 @@ export function OverviewTab({
                 </span>
               )}
             </div>
+          </div>
+        </div>
+
+        {/* C12: Danh sách nhiệm vụ theo chế độ đối tượng giao & phân loại */}
+        <div className="panel c12">
+          <header>
+            <h2>
+              {effectiveNguon === OTHER_NGUON_MODE
+                ? 'Danh sách nhiệm vụ · Nguồn khác / Chưa phân loại'
+                : effectiveNguon
+                  ? `Danh sách nhiệm vụ · ${effectiveNguon}`
+                  : 'Danh sách nhiệm vụ theo đối tượng giao nhiệm vụ'}
+            </h2>
+            <span className="chuthich">
+              {loaded
+                ? `${modeFilteredTasks.length}/${ds.length} nhiệm vụ${
+                    canEdit ? ' · chọn lại cột Đối tượng giao để phân loại nhiệm vụ' : ''
+                  }`
+                : 'Đang tải…'}
+            </span>
+            <button
+              type="button"
+              className="lienket day-phai"
+              onClick={() =>
+                onJumpToList(
+                  modeListStatus === 'all'
+                    ? locScope()
+                    : { ...locScope(), tt: TT_LOC[modeListStatus] }
+                )
+              }
+            >
+              Mở ở Danh sách nhiệm vụ ›
+            </button>
+          </header>
+          <div className="than">
+            <div className="tq-list-toolbar">
+              <div
+                className="chon"
+                role="group"
+                aria-label="Lọc tình trạng trong danh sách theo đối tượng giao"
+              >
+                <button
+                  type="button"
+                  aria-pressed={modeListStatus === 'all'}
+                  onClick={() => {
+                    setModeListStatus('all');
+                    setModeListShowAll(false);
+                  }}
+                >
+                  Tất cả
+                  <span className="chon-dem num">{c.tong}</span>
+                </button>
+                {thuTu.map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    aria-pressed={modeListStatus === k}
+                    onClick={() => {
+                      setModeListStatus(k);
+                      setModeListShowAll(false);
+                    }}
+                  >
+                    {TT_TEN[k]}
+                    <span className="chon-dem num">{c[k]}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="cuon">
+              <table className="tk">
+                <thead>
+                  <tr>
+                    <th style={{ textAlign: 'left', width: '96px' }}>Mã</th>
+                    <th style={{ textAlign: 'left' }}>Nhiệm vụ & Văn bản giao</th>
+                    <th style={{ textAlign: 'left' }}>Đơn vị chủ trì</th>
+                    <th style={{ textAlign: 'left' }}>Đối tượng giao nhiệm vụ</th>
+                    <th style={{ textAlign: 'left', width: '115px' }}>Hạn</th>
+                    <th style={{ textAlign: 'left', width: '150px' }}>Tình trạng</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleModeTasks.length > 0 ? (
+                    visibleModeTasks.map((t) => {
+                      const tt = tinhTrang(t);
+                      const canonNguon = canonicalNguon(t.nguon);
+                      return (
+                        <tr
+                          key={t.id}
+                          style={{ cursor: 'pointer' }}
+                          onClick={() => onSelectTask(t.id)}
+                        >
+                          <td style={{ textAlign: 'left', minWidth: '96px' }}>
+                            <button
+                              type="button"
+                              className="ma"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectTask(t.id);
+                              }}
+                            >
+                              {t.ma || '?'}
+                            </button>
+                          </td>
+                          <td style={{ textAlign: 'left' }}>
+                            <span style={{ fontWeight: 500 }}>{t.noiDung}</span>
+                            {t.vanBan ? <small>{t.vanBan}</small> : null}
+                          </td>
+                          <td style={{ textAlign: 'left' }}>
+                            {t.donVi || <span style={{ color: 'var(--ink-3)' }}>Chưa rõ</span>}
+                          </td>
+                          <td
+                            style={{ textAlign: 'left' }}
+                            onClick={(e) => canEdit && e.stopPropagation()}
+                          >
+                            {canEdit && onClassifyTaskNguon ? (
+                              <select
+                                className="tq-classify-select"
+                                aria-label={`Phân loại đối tượng giao cho nhiệm vụ ${t.ma || t.id}`}
+                                value={canonNguon}
+                                onChange={(e) => onClassifyTaskNguon(t.id, e.target.value)}
+                              >
+                                <option value="">— Chưa phân loại —</option>
+                                {OVERVIEW_NGUON_MODES.map((m) => (
+                                  <option key={m} value={m}>
+                                    {m}
+                                  </option>
+                                ))}
+                                {extraClassifyOptions.map((opt) => (
+                                  <option key={opt} value={opt}>
+                                    {opt}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span>{canonNguon || 'Chưa phân loại'}</span>
+                            )}
+                          </td>
+                          <td className="num" style={{ textAlign: 'left', whiteSpace: 'nowrap' }}>
+                            {hopLeISO(t.han) ? ngayVN(t.han) : 'Chưa có hạn'}
+                          </td>
+                          <td style={{ textAlign: 'left' }}>
+                            <StatusPill status={tt} />
+                          </td>
+                        </tr>
+                      );
+                    })
+                  ) : (
+                    <tr>
+                      <td colSpan={6} style={{ textAlign: 'left', color: 'var(--ink-2)' }}>
+                        {loaded
+                          ? effectiveNguon && effectiveNguon !== OTHER_NGUON_MODE
+                            ? `Chưa có nhiệm vụ nào thuộc chế độ "${effectiveNguon}".`
+                            : 'Không có nhiệm vụ nào trong bộ lọc đang chọn.'
+                          : 'Đang tải…'}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {modeFilteredTasks.length > 12 && (
+              <p style={{ margin: '10px 0 0', display: 'flex', gap: '14px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="lienket"
+                  onClick={() => setModeListShowAll((v) => !v)}
+                >
+                  {modeListShowAll
+                    ? 'Thu gọn còn 12 nhiệm vụ'
+                    : `Xem thêm ${modeFilteredTasks.length - 12} nhiệm vụ`}
+                </button>
+              </p>
+            )}
           </div>
         </div>
 

@@ -214,7 +214,7 @@ export type StatsGroupKey = 'nguon' | 'vanBan' | 'donVi' | 'linhVuc' | 'dauMoi';
 export type DateFilterType = 'han' | 'giao' | 'capnhat';
 export type SortType = 'han' | 'ma' | 'moi' | 'dv';
 
-export type AccountRole = 'admin' | 'viewer';
+export type AccountRole = 'admin' | 'editor' | 'viewer';
 
 export interface AdminAccount {
   id: string;
@@ -229,6 +229,7 @@ export interface AdminAccount {
   active: boolean;
   authMethod?: 'google' | 'phone';
   viewerKey?: string;
+  editorKey?: string;
   createdAt: string;
   updatedAt: string;
 }

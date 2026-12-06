@@ -90,11 +90,13 @@ export function AdminTab({
 
   const accountStats = useMemo(() => {
     const adminCount = accounts.filter((a) => a.role === 'admin').length;
-    const viewerCount = accounts.filter((a) => a.role !== 'admin').length;
+    const editorCount = accounts.filter((a) => a.role === 'editor').length;
+    const viewerCount = accounts.filter((a) => a.role === 'viewer').length;
     const lockedCount = accounts.filter((a) => !a.active).length;
     return {
       total: accounts.length,
       adminCount,
+      editorCount,
       viewerCount,
       lockedCount,
     };
@@ -135,11 +137,13 @@ export function AdminTab({
     setCreateBusy(true);
     try {
       const adminUid = currentUser.uid || currentUser.id;
+      const effectiveRole: AccountRole =
+        !newEmail.trim() && newRole === 'admin' ? 'viewer' : newRole;
       const created = await createFirestoreAccountInvite(adminUid, {
         email: newEmail,
         fullName: newName,
         phone: newPhone,
-        role: newEmail.trim() ? newRole : 'viewer',
+        role: effectiveRole,
         unitName: newUnit,
       });
       setNewEmail('');
@@ -147,10 +151,14 @@ export function AdminTab({
       setNewPhone('');
       setNewRole('viewer');
       const targetLabel = created.email || created.phone;
+      const roleLabel =
+        created.role === 'admin'
+          ? 'Quản trị viên'
+          : created.role === 'editor'
+            ? 'Nhập nhiệm vụ'
+            : 'Chỉ xem';
       onNotify(
-        `Đã cấp quyền tài khoản ${created.fullName} (${targetLabel}) với vai trò ${
-          created.role === 'admin' ? 'Quản trị viên' : 'Chỉ xem'
-        }.`
+        `Đã cấp quyền tài khoản ${created.fullName} (${targetLabel}) với vai trò ${roleLabel}.`
       );
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : 'Không thể tạo tài khoản.');
@@ -167,10 +175,13 @@ export function AdminTab({
       const updated = await updateFirestoreAccount(adminUid, roleChangeTarget.account, {
         role: roleChangeTarget.nextRole,
       });
+      const targetLabel = updated.email || updated.phone;
       onNotify(
         updated.role === 'admin'
-          ? `Đã cấp quyền quản trị toàn ứng dụng cho ${updated.fullName} (${updated.email || updated.phone}).`
-          : `Đã chuyển tài khoản ${updated.fullName} (${updated.email || updated.phone}) sang quyền Chỉ xem.`
+          ? `Đã cấp quyền quản trị toàn ứng dụng cho ${updated.fullName} (${targetLabel}).`
+          : updated.role === 'editor'
+            ? `Đã phân quyền Nhập nhiệm vụ cho ${updated.fullName} (${targetLabel}).`
+            : `Đã chuyển tài khoản ${updated.fullName} (${targetLabel}) sang quyền Chỉ xem.`
       );
       setRoleChangeTarget(null);
     } catch (err) {
@@ -236,8 +247,9 @@ export function AdminTab({
           <div className="than">
             <p className="auth-gate-lead">
               Cán bộ đã được quản trị viên cấp quyền có thể <b>nhập số điện thoại</b> để truy cập
-              xem toàn bộ nhiệm vụ, văn bản giao, xếp hạng cấp xã và chỉ tiêu KT-XH mà không cần
-              đăng nhập Gmail. Tài khoản quản trị viên đăng nhập bằng Google để chỉnh sửa dữ liệu.
+              xem toàn bộ nhiệm vụ, xếp hạng cấp xã, chỉ tiêu KT-XH hoặc <b>nhập nhiệm vụ</b> (nếu
+              được phân quyền) mà không cần đăng nhập Gmail. Quản trị viên đăng nhập bằng Google để
+              quản lý toàn hệ thống.
             </p>
 
             {authGateError && (
@@ -355,6 +367,7 @@ export function AdminTab({
   }
 
   const isAdmin = currentUser.role === 'admin';
+  const isEditor = currentUser.role === 'editor';
   const currentEmail = (currentUser.email || '').toLowerCase();
 
   // 2. Authenticated view
@@ -371,8 +384,16 @@ export function AdminTab({
         <div className="than">
           <div className="drive-connected-bar">
             <div className="drive-user">
-              <span className={`admin-role-tag ${isAdmin ? 'is-admin' : 'is-viewer'}`}>
-                {isAdmin ? 'Quản trị viên toàn ứng dụng' : 'Tài khoản chỉ xem'}
+              <span
+                className={`admin-role-tag ${
+                  isAdmin ? 'is-admin' : isEditor ? 'is-editor' : 'is-viewer'
+                }`}
+              >
+                {isAdmin
+                  ? 'Quản trị viên toàn ứng dụng'
+                  : isEditor
+                    ? 'Được phân quyền nhập nhiệm vụ'
+                    : 'Tài khoản chỉ xem'}
               </span>
               <span aria-hidden="true">·</span>
               <b>{currentUser.fullName}</b>
@@ -396,8 +417,10 @@ export function AdminTab({
             </div>
             <span className="chuthich">
               {isAdmin
-                ? 'Toàn quyền xem toàn bộ nhiệm vụ, thêm/sửa/xóa nhiệm vụ, đồng bộ Drive, quản lý và cấp quyền tài khoản Google.'
-                : 'Được xem toàn bộ các nhiệm vụ trên hệ thống, thống kê tổng quan, xếp hạng cấp xã, chỉ tiêu KT-XH, nhật ký cập nhật và xuất báo cáo Word; không có quyền chỉnh sửa.'}
+                ? 'Toàn quyền xem toàn bộ nhiệm vụ, thêm/sửa/xóa nhiệm vụ, đồng bộ Drive, quản lý và cấp quyền tài khoản.'
+                : isEditor
+                  ? 'Được xem toàn bộ nhiệm vụ, thêm mới và cập nhật tiến độ, kết quả, tải lên văn bản giao và minh chứng nhiệm vụ; không được xóa nhiệm vụ hoặc quản trị hệ thống.'
+                  : 'Được xem toàn bộ các nhiệm vụ trên hệ thống, thống kê tổng quan, xếp hạng cấp xã, chỉ tiêu KT-XH, nhật ký cập nhật và xuất báo cáo Word; không có quyền chỉnh sửa.'}
             </span>
           </div>
 
@@ -411,6 +434,12 @@ export function AdminTab({
                 <span className="chuthich">Quản trị viên toàn ứng dụng</span>
                 <b className="num" style={{ color: 'var(--brand)' }}>
                   {accountStats.adminCount}
+                </b>
+              </div>
+              <div>
+                <span className="chuthich">Được nhập nhiệm vụ</span>
+                <b className="num" style={{ color: 'var(--st-good)' }}>
+                  {accountStats.editorCount}
                 </b>
               </div>
               <div>
@@ -433,15 +462,15 @@ export function AdminTab({
         </div>
       </div>
 
-      {/* Cấp quyền & quản lý tài khoản Google (Admin only) */}
+      {/* Cấp quyền & quản lý tài khoản Google / SĐT (Admin only) */}
       {isAdmin && (
         <>
           <div className="panel">
             <header>
               <h2>Cấp quyền truy cập mới</h2>
               <span className="chuthich">
-                Chỉ cần nhập Số điện thoại để cán bộ vào xem trang không cần Gmail; nhập thêm Email
-                Google nếu muốn cấp quyền Quản trị viên
+                Nhập Số điện thoại để cán bộ truy cập không cần Gmail (có thể chọn Chỉ xem hoặc Nhập
+                nhiệm vụ); nhập thêm Email Google nếu cấp quyền Quản trị viên
               </span>
             </header>
             <div className="than">
@@ -497,12 +526,15 @@ export function AdminTab({
                   <label className="o">
                     <span>Phân quyền</span>
                     <select
-                      value={newEmail.trim() ? newRole : 'viewer'}
+                      value={!newEmail.trim() && newRole === 'admin' ? 'viewer' : newRole}
                       onChange={(e) => setNewRole(e.target.value as AccountRole)}
                     >
-                      <option value="viewer">Xem toàn hệ thống (không được chỉnh sửa)</option>
+                      <option value="viewer">Chỉ xem toàn hệ thống (không được nhập nhiệm vụ)</option>
+                      <option value="editor">
+                        Nhập nhiệm vụ (được thêm, cập nhật nhiệm vụ & minh chứng)
+                      </option>
                       {newEmail.trim() ? (
-                        <option value="admin">Quản trị viên (toàn quyền)</option>
+                        <option value="admin">Quản trị viên (toàn quyền hệ thống)</option>
                       ) : null}
                     </select>
                   </label>
@@ -556,14 +588,20 @@ export function AdminTab({
                       ? `Cấp quyền quản trị cho ${roleChangeTarget.account.fullName} (${
                           roleChangeTarget.account.email || roleChangeTarget.account.phone
                         })?`
-                      : `Hủy quyền quản trị của ${roleChangeTarget.account.fullName} (${
-                          roleChangeTarget.account.email || roleChangeTarget.account.phone
-                        })?`}
+                      : roleChangeTarget.nextRole === 'editor'
+                        ? `Phân quyền nhập nhiệm vụ cho ${roleChangeTarget.account.fullName} (${
+                            roleChangeTarget.account.phone || roleChangeTarget.account.email
+                          })?`
+                        : `Chuyển tài khoản ${roleChangeTarget.account.fullName} (${
+                            roleChangeTarget.account.phone || roleChangeTarget.account.email
+                          }) về Chỉ xem?`}
                   </h3>
                   <p>
                     {roleChangeTarget.nextRole === 'admin'
                       ? 'Sau khi cấp quyền, tài khoản này sẽ có toàn quyền quản trị ứng dụng: thêm/sửa/xóa nhiệm vụ, đồng bộ Drive, quản lý và cấp quyền cho tài khoản khác.'
-                      : 'Sau khi thu hồi quyền quản trị, tài khoản này sẽ chỉ được xem nội dung theo dõi và không thể chỉnh sửa dữ liệu.'}
+                      : roleChangeTarget.nextRole === 'editor'
+                        ? 'Sau khi phân quyền, số điện thoại / tài khoản này được phép thêm nhiệm vụ mới, cập nhật tiến độ, kết quả và tải lên văn bản giao, file minh chứng; không được xóa nhiệm vụ hoặc vào mục Quản trị trang.'
+                        : 'Sau khi thu hồi quyền chỉnh sửa, tài khoản này sẽ chỉ được xem nội dung theo dõi và không thể thêm hay cập nhật nhiệm vụ.'}
                   </p>
                   <div style={{ display: 'flex', gap: '8px' }}>
                     <button
@@ -576,7 +614,9 @@ export function AdminTab({
                         ? 'Đang lưu…'
                         : roleChangeTarget.nextRole === 'admin'
                           ? 'Xác nhận cấp quyền quản trị'
-                          : 'Xác nhận chuyển về Chỉ xem'}
+                          : roleChangeTarget.nextRole === 'editor'
+                            ? 'Xác nhận cấp quyền nhập NV'
+                            : 'Xác nhận chuyển về Chỉ xem'}
                     </button>
                     <button
                       type="button"
@@ -650,6 +690,7 @@ export function AdminTab({
                           acc.linkedUid === currentUser.uid ||
                           acc.id === currentUser.id;
                         const accIsAdmin = acc.role === 'admin';
+                        const accIsEditor = acc.role === 'editor';
                         return (
                           <tr key={acc.id}>
                             <td style={{ textAlign: 'left', fontWeight: 600 }}>
@@ -673,9 +714,15 @@ export function AdminTab({
                             <td style={{ textAlign: 'left' }}>{acc.unitName || '—'}</td>
                             <td style={{ textAlign: 'left' }}>
                               <span
-                                className={`admin-role-tag ${accIsAdmin ? 'is-admin' : 'is-viewer'}`}
+                                className={`admin-role-tag ${
+                                  accIsAdmin ? 'is-admin' : accIsEditor ? 'is-editor' : 'is-viewer'
+                                }`}
                               >
-                                {accIsAdmin ? 'Quản trị viên' : 'Chỉ xem'}
+                                {accIsAdmin
+                                  ? 'Quản trị viên'
+                                  : accIsEditor
+                                    ? 'Nhập nhiệm vụ'
+                                    : 'Chỉ xem'}
                               </span>
                             </td>
                             <td style={{ textAlign: 'left' }}>
@@ -701,6 +748,21 @@ export function AdminTab({
                                     flexWrap: 'wrap',
                                   }}
                                 >
+                                  {!accIsAdmin && (
+                                    <button
+                                      type="button"
+                                      className={`btn nho${!acc.email && !accIsEditor ? ' chinh' : ''}`}
+                                      onClick={() => {
+                                        setDeleteTarget(null);
+                                        setRoleChangeTarget({
+                                          account: acc,
+                                          nextRole: accIsEditor ? 'viewer' : 'editor',
+                                        });
+                                      }}
+                                    >
+                                      {accIsEditor ? 'Hủy quyền nhập NV' : 'Cấp quyền nhập NV'}
+                                    </button>
+                                  )}
                                   {acc.email ? (
                                     <button
                                       type="button"

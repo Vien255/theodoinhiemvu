@@ -9,29 +9,48 @@ import type {
   VanBanDoc,
 } from '../types/mission';
 
+export const OVERVIEW_NGUON_MODES = [
+  'Ban Thường vụ Tỉnh ủy',
+  'Ban Thường vụ Đảng ủy',
+  'Bí thư Đảng ủy',
+  'Phó Bí thư Đảng ủy',
+] as const;
+
 export const NGUON = [
+  'Ban Thường vụ Tỉnh ủy',
+  'Ban Thường vụ Đảng ủy',
   'Bí thư Đảng ủy',
   'Phó Bí thư Đảng ủy',
   'Thường trực Đảng ủy',
-  'Ban Thường vụ Đảng ủy',
   'Bí thư Tỉnh ủy',
   'Phó Bí thư Tỉnh ủy',
   'Thường trực Tỉnh ủy',
-  'Ban Thường vụ Tỉnh ủy',
   'Ban Chấp hành Đảng bộ tỉnh',
 ];
 
 export const NGUON_NGAN: Record<string, string> = {
-  'Bí thư Đảng ủy': 'Bí thư ĐU',
-  'Phó Bí thư Đảng ủy': 'Phó Bí thư ĐU',
-  'Thường trực Đảng ủy': 'Thường trực ĐU',
-  'Ban Thường vụ Đảng ủy': 'Ban Thường vụ ĐU',
-  'Bí thư Tỉnh ủy': 'Bí thư TU',
-  'Phó Bí thư Tỉnh ủy': 'Phó Bí thư TU',
-  'Thường trực Tỉnh ủy': 'Thường trực TU',
-  'Ban Thường vụ Tỉnh ủy': 'Ban Thường vụ TU',
-  'Ban Chấp hành Đảng bộ tỉnh': 'Ban Chấp hành',
+  'Bí thư Đảng ủy': 'Bí thư Đảng ủy',
+  'Phó Bí thư Đảng ủy': 'Phó Bí thư Đảng ủy',
+  'Thường trực Đảng ủy': 'Thường trực Đảng ủy',
+  'Ban Thường vụ Đảng ủy': 'Ban Thường vụ Đảng ủy',
+  'Bí thư Tỉnh ủy': 'Bí thư Tỉnh ủy',
+  'Phó Bí thư Tỉnh ủy': 'Phó Bí thư Tỉnh ủy',
+  'Thường trực Tỉnh ủy': 'Thường trực Tỉnh ủy',
+  'Ban Thường vụ Tỉnh ủy': 'Ban Thường vụ Tỉnh ủy',
+  'Ban Chấp hành Đảng bộ tỉnh': 'Ban Chấp hành Đảng bộ tỉnh',
 };
+
+export function canonicalNguon(raw?: string): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/uỷ/g, 'ủy')
+    .replace(/UỶ/g, 'ỦY');
+  if (!cleaned) return '';
+  const lower = cleaned.toLowerCase();
+  const matched = NGUON.find((item) => item.toLowerCase() === lower);
+  return matched || cleaned;
+}
 
 export const LINH_VUC = [
   'Xây dựng Đảng, kiểm tra, giám sát',

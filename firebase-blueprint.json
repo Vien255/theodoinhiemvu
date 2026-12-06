@@ -35,7 +35,7 @@
         },
         "role": {
           "type": "string",
-          "enum": ["admin", "viewer"],
+          "enum": ["admin", "editor", "viewer"],
           "description": "Application-wide access role"
         },
         "active": {
@@ -95,7 +95,7 @@
         },
         "role": {
           "type": "string",
-          "enum": ["admin", "viewer"],
+          "enum": ["admin", "editor", "viewer"],
           "description": "Assigned role"
         },
         "active": {
@@ -352,9 +352,57 @@
       },
       "required": ["viewerKey", "enabled", "updatedByUid", "updatedAt"]
     },
+    "WorkspaceEditorConfigDoc": {
+      "title": "WorkspaceEditorConfigDoc",
+      "description": "Admin-managed capability key enabling task-entry writes for authorized phone editors.",
+      "type": "object",
+      "properties": {
+        "editorKey": {
+          "type": "string",
+          "description": "Opaque capability key for /editorSpaces/{editorKey}",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether phone task-entry permission is enabled"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Admin UID who updated editor config",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated"
+        }
+      },
+      "required": ["editorKey", "enabled", "updatedByUid", "updatedAt"]
+    },
+    "EditorActivityDoc": {
+      "title": "EditorActivityDoc",
+      "description": "Ephemeral atomic write-proof document written inside the same batch as task/file updates by authorized phone task editors.",
+      "type": "object",
+      "properties": {
+        "proofId": {
+          "type": "string",
+          "description": "Random batch proof identifier matching document ID",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when written"
+        }
+      },
+      "required": ["proofId", "updatedAt"]
+    },
     "PhoneAccessDoc": {
       "title": "PhoneAccessDoc",
-      "description": "Zero-PII hashed phone authorization record mapping an active phone hash to the read-only viewer capability key.",
+      "description": "Zero-PII hashed phone authorization record mapping an active phone hash to viewer and optional task-editor capability keys.",
       "type": "object",
       "properties": {
         "phoneHash": {
@@ -370,6 +418,17 @@
         "viewerKey": {
           "type": "string",
           "description": "Read-only workspace capability key",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["viewer", "editor"],
+          "description": "Phone access permission level (viewer or task editor)"
+        },
+        "editorKey": {
+          "type": "string",
+          "description": "Task-entry capability key present only when role is editor",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
@@ -436,11 +495,19 @@
     },
     "/workspace/viewerConfig": {
       "schema": { "$ref": "#/entities/WorkspaceViewerConfigDoc" },
-      "description": "Admin-only viewer capability key configuration"
+      "description": "Admin/editor viewer capability key configuration"
+    },
+    "/workspace/editorConfig": {
+      "schema": { "$ref": "#/entities/WorkspaceEditorConfigDoc" },
+      "description": "Admin-only phone task-editor capability key configuration"
+    },
+    "/editorSpaces/{editorKey}/activity/{proofId}": {
+      "schema": { "$ref": "#/entities/EditorActivityDoc" },
+      "description": "Write-only atomic proof records validating authorized phone task-editor batch commits"
     },
     "/phoneAccess/{phoneHash}": {
       "schema": { "$ref": "#/entities/PhoneAccessDoc" },
-      "description": "Hashed phone-number access lookup for passwordless read-only viewing"
+      "description": "Hashed phone-number access lookup for passwordless viewing or task entry"
     },
     "/viewerSpaces/{viewerKey}/docs/tasks": {
       "schema": { "$ref": "#/entities/WorkspaceTasksDoc" },

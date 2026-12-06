@@ -1,6 +1,7 @@
 import type { User } from 'firebase/auth';
 import {
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   onSnapshot,
@@ -111,9 +112,9 @@ export async function computePhoneHash(phoneRaw: string): Promise<string> {
   return normalized.replace(/[^a-z0-9]/g, '_').slice(0, 120) || 'phone';
 }
 
-function generateViewerKey(): string {
+function generateCapabilityKey(prefix: string): string {
   const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-  let out = 'vk_';
+  let out = prefix;
   if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
     const arr = new Uint8Array(28);
     crypto.getRandomValues(arr);
@@ -122,10 +123,11 @@ function generateViewerKey(): string {
     }
     return out;
   }
-  return `vk_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+  return `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
 }
 
 let cachedViewerKey: string | null = null;
+let cachedEditorKey: string | null = null;
 
 async function getOrEnsureViewerKey(adminUid: string): Promise<string> {
   if (cachedViewerKey) return cachedViewerKey;
@@ -138,7 +140,7 @@ async function getOrEnsureViewerKey(adminUid: string): Promise<string> {
       return cachedViewerKey;
     }
   }
-  const nextKey = generateViewerKey();
+  const nextKey = generateCapabilityKey('vk_');
   await setDoc(cfgRef, {
     viewerKey: nextKey,
     enabled: true,
@@ -147,6 +149,46 @@ async function getOrEnsureViewerKey(adminUid: string): Promise<string> {
   });
   cachedViewerKey = nextKey;
   return nextKey;
+}
+
+async function getOrEnsureEditorKey(adminUid: string): Promise<string> {
+  if (cachedEditorKey) return cachedEditorKey;
+  const cfgRef = doc(db, 'workspace', 'editorConfig');
+  const snap = await getDoc(cfgRef);
+  if (snap.exists()) {
+    const d = snap.data();
+    if (typeof d.editorKey === 'string' && /^[a-zA-Z0-9_\-]+$/.test(d.editorKey) && d.enabled === true) {
+      cachedEditorKey = d.editorKey;
+      return cachedEditorKey;
+    }
+  }
+  const nextKey = generateCapabilityKey('ek_');
+  await setDoc(cfgRef, {
+    editorKey: nextKey,
+    enabled: true,
+    updatedByUid: adminUid,
+    updatedAt: serverTimestamp(),
+  });
+  cachedEditorKey = nextKey;
+  return nextKey;
+}
+
+function generateProofId(): string {
+  return generateCapabilityKey('pe_').slice(0, 64);
+}
+
+export interface TaskWriterContext {
+  uid: string;
+  authMethod?: 'google' | 'phone';
+  viewerKey?: string;
+  editorKey?: string;
+}
+
+function normalizeTaskWriter(writer: TaskWriterContext | string): TaskWriterContext {
+  if (typeof writer === 'string') {
+    return { uid: writer, authMethod: 'google' };
+  }
+  return writer;
 }
 
 function tsToIso(val: unknown): string {
@@ -287,7 +329,8 @@ export async function resolveAuthorizedUser(user: User): Promise<ResolveAuthResu
     };
   }
 
-  const assignedRole: AccountRole = invite.role === 'admin' ? 'admin' : 'viewer';
+  const assignedRole: AccountRole =
+    invite.role === 'admin' ? 'admin' : invite.role === 'editor' ? 'editor' : 'viewer';
   const assignedName = String(invite.fullName || user.displayName || email).slice(0, 120);
   const assignedPhone = String(invite.phone || '').slice(0, 30);
   const assignedUnit = String(invite.unitName || '').slice(0, 120);
@@ -404,26 +447,41 @@ export async function resolvePhoneAccess(phoneRaw: string): Promise<ResolveAuthR
     };
   }
 
+  const editorKey =
+    d.role === 'editor' && typeof d.editorKey === 'string' && d.editorKey
+      ? d.editorKey
+      : undefined;
+  const role: AccountRole = editorKey ? 'editor' : 'viewer';
+
   return {
     authorized: true,
     account: {
       id: phoneHash,
       phone,
       fullName: `Truy cập SĐT (${maskPhoneNumber(phone)})`,
-      role: 'viewer',
+      role,
       unitName: String(d.unitName || 'Đảng ủy xã Hướng Lập'),
       active: true,
       authMethod: 'phone',
       viewerKey,
+      ...(editorKey ? { editorKey } : {}),
       createdAt: tsToIso(d.createdAt),
       updatedAt: tsToIso(d.updatedAt),
     },
   };
 }
 
+export interface PhoneAccessLiveStatus {
+  role: 'editor' | 'viewer';
+  viewerKey: string;
+  editorKey?: string;
+  unitName?: string;
+}
+
 export function subscribePhoneAccessStatus(
   phoneHash: string,
-  onRevoked: (reason: string) => void
+  onRevoked: (reason: string) => void,
+  onStatusChange?: (status: PhoneAccessLiveStatus) => void
 ): () => void {
   if (!phoneHash) return () => {};
   return onSnapshot(
@@ -433,9 +491,22 @@ export function subscribePhoneAccessStatus(
         onRevoked('Số điện thoại này đã bị quản trị viên thu hồi quyền truy cập.');
         return;
       }
-      if (snap.data().active !== true) {
+      const d = snap.data();
+      if (d.active !== true) {
         onRevoked('Số điện thoại này đã bị quản trị viên tạm khóa.');
+        return;
       }
+      const viewerKey = typeof d.viewerKey === 'string' ? d.viewerKey : '';
+      const editorKey =
+        d.role === 'editor' && typeof d.editorKey === 'string' && d.editorKey
+          ? d.editorKey
+          : undefined;
+      onStatusChange?.({
+        role: editorKey ? 'editor' : 'viewer',
+        viewerKey,
+        editorKey,
+        unitName: typeof d.unitName === 'string' ? d.unitName : undefined,
+      });
     },
     () => {
       // ignore transient listener error
@@ -707,6 +778,11 @@ export async function ensureViewerMirrorSync(adminUid: string): Promise<void> {
       const accounts = Array.isArray(wsRosterSnap.data().accounts)
         ? (wsRosterSnap.data().accounts as AdminAccount[])
         : [];
+      const hasAnyPhoneEditor = accounts.some(
+        (acc) => acc.role === 'editor' && isValidVietnamesePhone(normalizePhoneNumber(acc.phone))
+      );
+      const editorKey = hasAnyPhoneEditor ? await getOrEnsureEditorKey(adminUid) : null;
+
       for (const acc of accounts) {
         const phone = normalizePhoneNumber(acc.phone);
         if (!isValidVietnamesePhone(phone)) continue;
@@ -715,11 +791,16 @@ export async function ensureViewerMirrorSync(adminUid: string): Promise<void> {
         const phoneSnap = await getDoc(phoneRef);
         const unitName = String(acc.unitName || '').trim().slice(0, 120);
         const active = acc.active === true;
+        const phoneRole: 'editor' | 'viewer' = acc.role === 'editor' ? 'editor' : 'viewer';
+        const wantsEditorKey = phoneRole === 'editor' && active && Boolean(editorKey);
+
         if (!phoneSnap.exists()) {
           batch.set(phoneRef, {
             phoneHash,
             active,
             viewerKey,
+            role: phoneRole,
+            ...(wantsEditorKey && editorKey ? { editorKey } : {}),
             unitName,
             createdByUid: adminUid,
             createdAt: serverTimestamp(),
@@ -728,10 +809,20 @@ export async function ensureViewerMirrorSync(adminUid: string): Promise<void> {
           hasWrites = true;
         } else {
           const pd = phoneSnap.data();
-          if (pd.active !== active || pd.viewerKey !== viewerKey || (pd.unitName || '') !== unitName) {
+          const currentEditorKey = typeof pd.editorKey === 'string' ? pd.editorKey : '';
+          const desiredEditorKey = wantsEditorKey && editorKey ? editorKey : '';
+          if (
+            pd.active !== active ||
+            pd.viewerKey !== viewerKey ||
+            (pd.role || 'viewer') !== phoneRole ||
+            currentEditorKey !== desiredEditorKey ||
+            (pd.unitName || '') !== unitName
+          ) {
             batch.update(phoneRef, {
               active,
               viewerKey,
+              role: phoneRole,
+              editorKey: desiredEditorKey ? desiredEditorKey : deleteField(),
               unitName,
               updatedAt: serverTimestamp(),
             });
@@ -901,28 +992,48 @@ export function subscribeWorkspace(
 }
 
 export async function saveFirestoreTasks(
-  adminUid: string,
+  writerInput: TaskWriterContext | string,
   tasks: Task[],
   vanban: VanBanDoc[] = [],
   luuLucValue?: string
 ): Promise<string> {
+  const writer = normalizeTaskWriter(writerInput);
   const luuLuc = (luuLucValue || new Date().toISOString()).slice(0, 64);
   const path = 'workspace/tasks';
   try {
-    const viewerKey = await getOrEnsureViewerKey(adminUid);
+    const batch = writeBatch(db);
+    let viewerKey = writer.viewerKey || '';
+    let actorRefId = writer.uid;
+
+    if (writer.authMethod === 'phone') {
+      if (!writer.editorKey || !viewerKey) {
+        throw new Error('Số điện thoại này chưa được phân quyền nhập nhiệm vụ.');
+      }
+      const proofId = generateProofId();
+      actorRefId = proofId;
+      batch.set(doc(db, 'editorSpaces', writer.editorKey, 'activity', proofId), {
+        proofId,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      viewerKey = await getOrEnsureViewerKey(writer.uid);
+    }
+
     const payload = {
       tasks: sanitizeForFirestore(tasks.slice(0, 1500)),
       vanban: sanitizeForFirestore(vanban.slice(0, 500)),
       luuLuc,
-      updatedByUid: adminUid,
+      updatedByUid: actorRefId,
       updatedAt: serverTimestamp(),
     };
-    const batch = writeBatch(db);
     batch.set(doc(db, 'workspace', 'tasks'), payload);
     batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks'), payload);
     await batch.commit();
     return luuLuc;
   } catch (err) {
+    if (err instanceof Error && err.message.includes('chưa được phân quyền nhập nhiệm vụ')) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
@@ -1151,12 +1262,17 @@ export async function createFirestoreAccountInvite(
 
   if (!email && input.role === 'admin') {
     throw new Error(
-      'Tài khoản Quản trị viên cần có Email Google để xác thực khi chỉnh sửa dữ liệu. Nếu chỉ cấp theo Số điện thoại, vui lòng chọn quyền Xem toàn hệ thống.'
+      'Tài khoản Quản trị viên cần có Email Google để xác thực. Với số điện thoại không dùng Gmail, vui lòng chọn quyền Chỉ xem hoặc Nhập nhiệm vụ.'
     );
   }
 
   const unitName = input.unitName.trim().slice(0, 120);
-  const role: AccountRole = email && input.role === 'admin' ? 'admin' : 'viewer';
+  const role: AccountRole =
+    email && input.role === 'admin'
+      ? 'admin'
+      : input.role === 'editor'
+        ? 'editor'
+        : 'viewer';
   const inviteId = email
     ? await computeInviteId(email)
     : `ph_${(await computePhoneHash(phone)).slice(0, 60)}`;
@@ -1223,16 +1339,20 @@ export async function createFirestoreAccountInvite(
     });
 
     if (phone) {
-      const [phoneHash, viewerKey] = await Promise.all([
+      const [phoneHash, viewerKey, editorKey] = await Promise.all([
         computePhoneHash(phone),
         getOrEnsureViewerKey(adminUid),
+        role === 'editor' ? getOrEnsureEditorKey(adminUid) : Promise.resolve(null),
       ]);
       const phoneRef = doc(db, 'phoneAccess', phoneHash);
       const phoneSnap = await getDoc(phoneRef);
+      const phoneRole: 'editor' | 'viewer' = role === 'editor' ? 'editor' : 'viewer';
       if (phoneSnap.exists()) {
         batch.update(phoneRef, {
           active: true,
           viewerKey,
+          role: phoneRole,
+          editorKey: editorKey ? editorKey : deleteField(),
           unitName,
           updatedAt: serverTimestamp(),
         });
@@ -1241,6 +1361,8 @@ export async function createFirestoreAccountInvite(
           phoneHash,
           active: true,
           viewerKey,
+          role: phoneRole,
+          ...(editorKey ? { editorKey } : {}),
           unitName,
           createdByUid: adminUid,
           createdAt: serverTimestamp(),
@@ -1263,6 +1385,38 @@ export async function createFirestoreAccountInvite(
   }
 }
 
+async function applyEditorKeyRotation(
+  batch: ReturnType<typeof writeBatch>,
+  adminUid: string,
+  remainingAccounts: AdminAccount[],
+  excludePhoneHash?: string
+): Promise<string> {
+  const nextEditorKey = generateCapabilityKey('ek_');
+  cachedEditorKey = nextEditorKey;
+  batch.set(doc(db, 'workspace', 'editorConfig'), {
+    editorKey: nextEditorKey,
+    enabled: true,
+    updatedByUid: adminUid,
+    updatedAt: serverTimestamp(),
+  });
+  for (const acc of remainingAccounts) {
+    if (acc.role !== 'editor' || acc.active !== true) continue;
+    const p = normalizePhoneNumber(acc.phone);
+    if (!isValidVietnamesePhone(p)) continue;
+    const hash = await computePhoneHash(p);
+    if (excludePhoneHash && hash === excludePhoneHash) continue;
+    const pRef = doc(db, 'phoneAccess', hash);
+    const pSnap = await getDoc(pRef);
+    if (pSnap.exists()) {
+      batch.update(pRef, {
+        editorKey: nextEditorKey,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+  return nextEditorKey;
+}
+
 export async function updateFirestoreAccount(
   adminUid: string,
   target: AdminAccount,
@@ -1275,7 +1429,10 @@ export async function updateFirestoreAccount(
   }
 ): Promise<AdminAccount> {
   const email = (target.email || '').trim().toLowerCase();
-  if (email === OWNER_ADMIN_EMAIL.toLowerCase() && (patch.role === 'viewer' || patch.active === false)) {
+  if (
+    email === OWNER_ADMIN_EMAIL.toLowerCase() &&
+    (patch.role === 'viewer' || patch.role === 'editor' || patch.active === false)
+  ) {
     throw new Error('Không thể hạ quyền hoặc khóa tài khoản quản trị gốc của hệ thống.');
   }
   if (!email && patch.role === 'admin') {
@@ -1300,11 +1457,13 @@ export async function updateFirestoreAccount(
       (inviteSnap.exists() ? String(inviteSnap.data().linkedUid || '') : '');
 
     const nextRole: AccountRole =
-      email && (patch.role === 'admin' || patch.role === 'viewer')
-        ? patch.role
-        : email
-          ? target.role
-          : 'viewer';
+      patch.role === 'admin'
+        ? email
+          ? 'admin'
+          : 'viewer'
+        : patch.role === 'editor' || patch.role === 'viewer'
+          ? patch.role
+          : target.role;
     const nextActive = typeof patch.active === 'boolean' ? patch.active : target.active;
     const nextFullName = (patch.fullName ?? target.fullName).trim().slice(0, 120);
     const nextPhone = normalizePhoneNumber(patch.phone ?? target.phone).slice(0, 30);
@@ -1323,6 +1482,16 @@ export async function updateFirestoreAccount(
       active: nextActive,
       updatedAt: nowISO,
     };
+
+    const currentRoster =
+      rosterSnap.exists() && Array.isArray(rosterSnap.data().accounts)
+        ? (rosterSnap.data().accounts as AdminAccount[])
+        : [];
+    const nextRoster = currentRoster.map((item) =>
+      item.id === target.id || item.inviteId === inviteId || (email && item.email === email)
+        ? sanitizeForFirestore(updatedAccount)
+        : item
+    );
 
     const batch = writeBatch(db);
     if (inviteSnap.exists()) {
@@ -1352,29 +1521,55 @@ export async function updateFirestoreAccount(
     }
 
     const oldPhone = normalizePhoneNumber(target.phone);
+    const wasActivePhoneEditor =
+      target.role === 'editor' && target.active === true && isValidVietnamesePhone(oldPhone);
+    const willBeActivePhoneEditor =
+      nextRole === 'editor' && nextActive === true && isValidVietnamesePhone(nextPhone);
+    const shouldRotateEditorKey =
+      wasActivePhoneEditor && (!willBeActivePhoneEditor || oldPhone !== nextPhone);
+
+    const nextPhoneHash = isValidVietnamesePhone(nextPhone)
+      ? await computePhoneHash(nextPhone)
+      : '';
+
+    let activeEditorKey: string | null = null;
+    if (shouldRotateEditorKey) {
+      activeEditorKey = await applyEditorKeyRotation(
+        batch,
+        adminUid,
+        nextRoster,
+        nextPhoneHash || undefined
+      );
+    } else if (willBeActivePhoneEditor) {
+      activeEditorKey = await getOrEnsureEditorKey(adminUid);
+    }
+
     if (isValidVietnamesePhone(oldPhone) && oldPhone !== nextPhone) {
       const oldHash = await computePhoneHash(oldPhone);
       batch.delete(doc(db, 'phoneAccess', oldHash));
     }
-    if (isValidVietnamesePhone(nextPhone)) {
-      const [phoneHash, viewerKey] = await Promise.all([
-        computePhoneHash(nextPhone),
-        getOrEnsureViewerKey(adminUid),
-      ]);
-      const phoneRef = doc(db, 'phoneAccess', phoneHash);
+    if (nextPhoneHash) {
+      const viewerKey = await getOrEnsureViewerKey(adminUid);
+      const phoneRef = doc(db, 'phoneAccess', nextPhoneHash);
       const phoneSnap = await getDoc(phoneRef);
+      const phoneRole: 'editor' | 'viewer' = nextRole === 'editor' ? 'editor' : 'viewer';
       if (phoneSnap.exists()) {
         batch.update(phoneRef, {
           active: nextActive,
           viewerKey,
+          role: phoneRole,
+          editorKey:
+            willBeActivePhoneEditor && activeEditorKey ? activeEditorKey : deleteField(),
           unitName: nextUnit,
           updatedAt: serverTimestamp(),
         });
       } else {
         batch.set(phoneRef, {
-          phoneHash,
+          phoneHash: nextPhoneHash,
           active: nextActive,
           viewerKey,
+          role: phoneRole,
+          ...(willBeActivePhoneEditor && activeEditorKey ? { editorKey: activeEditorKey } : {}),
           unitName: nextUnit,
           createdByUid: adminUid,
           createdAt: serverTimestamp(),
@@ -1383,15 +1578,6 @@ export async function updateFirestoreAccount(
       }
     }
 
-    const currentRoster =
-      rosterSnap.exists() && Array.isArray(rosterSnap.data().accounts)
-        ? (rosterSnap.data().accounts as AdminAccount[])
-        : [];
-    const nextRoster = currentRoster.map((item) =>
-      item.id === target.id || item.inviteId === inviteId || (email && item.email === email)
-        ? sanitizeForFirestore(updatedAccount)
-        : item
-    );
     batch.set(rosterRef, {
       accounts: nextRoster.slice(0, 200),
       updatedByUid: adminUid,
@@ -1445,9 +1631,10 @@ export async function deleteFirestoreAccount(
     }
 
     const phone = normalizePhoneNumber(target.phone);
+    let deletedPhoneHash: string | undefined;
     if (isValidVietnamesePhone(phone)) {
-      const phoneHash = await computePhoneHash(phone);
-      batch.delete(doc(db, 'phoneAccess', phoneHash));
+      deletedPhoneHash = await computePhoneHash(phone);
+      batch.delete(doc(db, 'phoneAccess', deletedPhoneHash));
     }
 
     const currentRoster =
@@ -1460,6 +1647,11 @@ export async function deleteFirestoreAccount(
         item.inviteId !== inviteId &&
         (!email || (item.email || '').toLowerCase() !== email)
     );
+
+    if (target.role === 'editor' && target.active === true && deletedPhoneHash) {
+      await applyEditorKeyRotation(batch, adminUid, nextRoster, deletedPhoneHash);
+    }
+
     batch.set(rosterRef, {
       accounts: nextRoster.slice(0, 200),
       updatedByUid: adminUid,
@@ -1517,10 +1709,11 @@ export function formatFileSize(bytes: number): string {
 }
 
 export async function uploadTaskAssignmentFile(
-  adminUid: string,
+  writerInput: TaskWriterContext | string,
   file: File,
   taskId?: string
 ): Promise<TaskAssignmentFileMeta> {
+  const writer = normalizeTaskWriter(writerInput);
   if (!file || file.size <= 0) {
     throw new Error('Tệp văn bản giao nhiệm vụ trống hoặc không hợp lệ.');
   }
@@ -1545,13 +1738,31 @@ export async function uploadTaskAssignmentFile(
   const path = `taskFiles/${fileId}`;
 
   try {
+    const batch = writeBatch(db);
+    let viewerKey = writer.viewerKey || '';
+    let actorRefId = writer.uid;
+
+    if (writer.authMethod === 'phone') {
+      if (!writer.editorKey || !viewerKey) {
+        throw new Error('Số điện thoại này chưa được phân quyền nhập nhiệm vụ.');
+      }
+      const proofId = generateProofId();
+      actorRefId = proofId;
+      batch.set(doc(db, 'editorSpaces', writer.editorKey, 'activity', proofId), {
+        proofId,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      viewerKey = await getOrEnsureViewerKey(writer.uid);
+    }
+
     const payload: Record<string, unknown> = {
       fileId,
       name,
       mimeType,
       size,
       dataBase64,
-      createdByUid: adminUid,
+      createdByUid: actorRefId,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -1559,8 +1770,6 @@ export async function uploadTaskAssignmentFile(
       payload.taskId = taskId.slice(0, 128);
     }
 
-    const viewerKey = await getOrEnsureViewerKey(adminUid);
-    const batch = writeBatch(db);
     batch.set(doc(db, 'taskFiles', fileId), payload);
     batch.set(doc(db, 'viewerSpaces', viewerKey, 'taskFiles', fileId), payload);
     await batch.commit();
@@ -1584,6 +1793,9 @@ export async function uploadTaskAssignmentFile(
       uploadedAt,
     };
   } catch (err) {
+    if (err instanceof Error && err.message.includes('chưa được phân quyền nhập nhiệm vụ')) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.CREATE, path);
   }
 }

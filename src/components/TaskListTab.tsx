@@ -10,6 +10,7 @@ import {
   CO_QUAN_DAU_MOI,
   NGUON,
   boDau,
+  canonicalNguon,
   demXa,
   donViCua,
   extractReportingCommunesCount,
@@ -41,6 +42,7 @@ interface TaskListTabProps {
   onDeleteTask?: (taskId: string) => void;
   onDeleteTasks?: (taskIds: string[]) => void;
   canEdit?: boolean;
+  canDelete?: boolean;
 }
 
 export function TaskListTab({
@@ -58,7 +60,9 @@ export function TaskListTab({
   onDeleteTask,
   onDeleteTasks,
   canEdit = false,
+  canDelete,
 }: TaskListTabProps) {
+  const allowDelete = canDelete ?? canEdit;
   const [limit, setLimit] = useState(200);
   const [tuInput, setTuInput] = useState(() => ngayVN(filters.tu));
   const [denInput, setDenInput] = useState(() => ngayVN(filters.den));
@@ -116,7 +120,7 @@ export function TaskListTab({
         a.localeCompare(b, 'vi')
       );
     return {
-      nguon: [...new Set([...NGUON, ...extract('nguon')])],
+      nguon: [...new Set([...NGUON, ...extract('nguon').map((v) => canonicalNguon(v)).filter(Boolean)])],
       vanBan: extract('vanBan'),
       donVi: extract('donVi'),
       linhVuc: extract('linhVuc'),
@@ -129,9 +133,10 @@ export function TaskListTab({
     const mDV = /^Đơn vị:\s*(.+)$/.exec(qTho);
     const locDV = mDV ? mDV[1].trim() : '';
     const q = locDV ? '' : boDau(qTho);
+    const targetNguon = canonicalNguon(filters.nguon);
 
     const ds = tasks.filter((t) => {
-      if (filters.nguon && (t.nguon || '').trim() !== filters.nguon) return false;
+      if (targetNguon && canonicalNguon(t.nguon) !== targetNguon) return false;
       if (filters.vanBan && (t.vanBan || '').trim() !== filters.vanBan) return false;
       if (filters.donVi && (t.donVi || '').trim() !== filters.donVi) return false;
       if (filters.linhVuc && (t.linhVuc || '').trim() !== filters.linhVuc) return false;
@@ -352,7 +357,7 @@ export function TaskListTab({
               <span>Nguồn giao</span>
               <select
                 id="l-nguon"
-                value={filters.nguon}
+                value={canonicalNguon(filters.nguon)}
                 onChange={(e) => onChangeFilters((p) => ({ ...p, nguon: e.target.value }))}
               >
                 <option value="">Tất cả</option>
@@ -608,7 +613,7 @@ export function TaskListTab({
               </button>
             )}
 
-            {canEdit && selectedIds.length > 0 && (
+            {allowDelete && selectedIds.length > 0 && (
               <>
                 <button
                   type="button"
@@ -654,7 +659,7 @@ export function TaskListTab({
             </details>
           </div>
 
-          {canEdit && pendingDeleteIds.length > 0 && (
+          {allowDelete && pendingDeleteIds.length > 0 && (
             <div className="xh-canh do" role="alert" style={{ marginTop: '12px', marginBottom: 0 }}>
               <h3>
                 {pendingDeleteIds.length === 1
@@ -686,7 +691,7 @@ export function TaskListTab({
           <table className="ds">
             <thead>
               <tr>
-                {canEdit && (
+                {allowDelete && (
                   <th style={{ width: '34px', textAlign: 'center' }}>
                     <input
                       type="checkbox"
@@ -702,7 +707,7 @@ export function TaskListTab({
                 <th>Cơ quan đầu mối</th>
                 <th>Hạn hoàn thành</th>
                 <th>Tình trạng</th>
-                {canEdit && <th style={{ width: '72px' }}>Thao tác</th>}
+                {allowDelete && <th style={{ width: '72px' }}>Thao tác</th>}
               </tr>
             </thead>
             <tbody id="ds">
@@ -712,7 +717,7 @@ export function TaskListTab({
                 const isSelected = selectedSet.has(t.id);
                 return (
                   <tr key={t.id} onClick={() => onSelectTask(t.id)}>
-                    {canEdit && (
+                    {allowDelete && (
                       <td
                         style={{ textAlign: 'center', verticalAlign: 'middle' }}
                         onClick={(e) => e.stopPropagation()}
@@ -821,7 +826,7 @@ export function TaskListTab({
                         <small className="num">Tiến độ {Number(t.tienDo)}%</small>
                       ) : null}
                     </td>
-                    {canEdit && (
+                    {allowDelete && (
                       <td onClick={(e) => e.stopPropagation()}>
                         <button
                           type="button"

@@ -48,11 +48,35 @@ service cloud.firestore {
       );
     }
 
+    function isTaskEditorMember() {
+      return isAdmin() || (
+        isEmailVerified() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['admin', 'editor'] &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true
+      );
+    }
+
     function isValidViewerSpace(viewerKey) {
       return isValidId(viewerKey) &&
         exists(/databases/$(database)/documents/workspace/viewerConfig) &&
         get(/databases/$(database)/documents/workspace/viewerConfig).data.viewerKey == viewerKey &&
         get(/databases/$(database)/documents/workspace/viewerConfig).data.enabled == true;
+    }
+
+    function isValidEditorSpace(editorKey) {
+      return isValidId(editorKey) &&
+        exists(/databases/$(database)/documents/workspace/editorConfig) &&
+        get(/databases/$(database)/documents/workspace/editorConfig).data.editorKey == editorKey &&
+        get(/databases/$(database)/documents/workspace/editorConfig).data.enabled == true;
+    }
+
+    function isPhoneTaskEditorWrite(proofId) {
+      return isValidId(proofId) &&
+        exists(/databases/$(database)/documents/workspace/editorConfig) &&
+        get(/databases/$(database)/documents/workspace/editorConfig).data.enabled == true &&
+        isValidId(get(/databases/$(database)/documents/workspace/editorConfig).data.editorKey) &&
+        existsAfter(/databases/$(database)/documents/editorSpaces/$(get(/databases/$(database)/documents/workspace/editorConfig).data.editorKey)/activity/$(proofId));
     }
 
     function isValidUserProfile(data) {
@@ -64,7 +88,7 @@ service cloud.firestore {
         (!('phone' in data) || (data.phone is string && data.phone.size() <= 30)) &&
         (!('unitName' in data) || (data.unitName is string && data.unitName.size() <= 120)) &&
         (!('inviteId' in data) || isValidId(data.inviteId)) &&
-        data.role in ['admin', 'viewer'] &&
+        data.role in ['admin', 'editor', 'viewer'] &&
         data.active is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -80,7 +104,7 @@ service cloud.firestore {
         data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
         (!('unitName' in data) || (data.unitName is string && data.unitName.size() <= 120)) &&
         (!('linkedUid' in data) || (data.linkedUid is string && data.linkedUid.size() <= 128)) &&
-        data.role in ['admin', 'viewer'] &&
+        data.role in ['admin', 'editor', 'viewer'] &&
         data.active is bool &&
         isValidId(data.createdByUid) &&
         data.createdAt is timestamp &&
@@ -148,12 +172,30 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidWorkspaceEditorConfig(data) {
+      return data.keys().hasAll(['editorKey', 'enabled', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['editorKey', 'enabled', 'updatedByUid', 'updatedAt']) &&
+        isValidId(data.editorKey) &&
+        data.enabled is bool &&
+        isValidId(data.updatedByUid) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEditorActivity(data) {
+      return data.keys().hasAll(['proofId', 'updatedAt']) &&
+        data.keys().hasOnly(['proofId', 'updatedAt']) &&
+        isValidId(data.proofId) &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidPhoneAccess(data) {
       return data.keys().hasAll(['phoneHash', 'active', 'viewerKey', 'createdByUid', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['phoneHash', 'active', 'viewerKey', 'unitName', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['phoneHash', 'active', 'viewerKey', 'role', 'editorKey', 'unitName', 'createdByUid', 'createdAt', 'updatedAt']) &&
         isValidId(data.phoneHash) &&
         data.active is bool &&
         isValidId(data.viewerKey) &&
+        (!('role' in data) || data.role in ['viewer', 'editor']) &&
+        (!('editorKey' in data) || isValidId(data.editorKey)) &&
         (!('unitName' in data) || (data.unitName is string && data.unitName.size() <= 120)) &&
         isValidId(data.createdByUid) &&
         data.createdAt is timestamp &&
@@ -261,7 +303,7 @@ service cloud.firestore {
     }
 
     match /workspace/viewerConfig {
-      allow get: if isAdmin();
+      allow get: if isTaskEditorMember();
       allow create, update: if isAdmin() &&
         isValidWorkspaceViewerConfig(incoming()) &&
         incoming().updatedByUid == request.auth.uid &&
@@ -269,12 +311,33 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    match /workspace/tasks {
-      allow get: if isAuthorizedMember();
+    match /workspace/editorConfig {
+      allow get: if isAdmin();
       allow create, update: if isAdmin() &&
-        isValidWorkspaceTasks(incoming()) &&
+        isValidWorkspaceEditorConfig(incoming()) &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /editorSpaces/{editorKey}/activity/{proofId} {
+      allow get: if false;
+      allow create, update: if isValidId(proofId) &&
+        isValidEditorSpace(editorKey) &&
+        isValidEditorActivity(incoming()) &&
+        incoming().proofId == proofId &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(editorKey) && isValidId(proofId);
+    }
+
+    match /workspace/tasks {
+      allow get: if isAuthorizedMember();
+      allow create, update: if isValidWorkspaceTasks(incoming()) &&
+        incoming().updatedAt == request.time &&
+        (
+          (isTaskEditorMember() && incoming().updatedByUid == request.auth.uid) ||
+          isPhoneTaskEditorWrite(incoming().updatedByUid)
+        );
       allow delete: if false;
     }
 
@@ -317,11 +380,13 @@ service cloud.firestore {
 
     match /viewerSpaces/{viewerKey}/docs/tasks {
       allow get: if isValidViewerSpace(viewerKey);
-      allow create, update: if isAdmin() &&
-        isValidId(viewerKey) &&
+      allow create, update: if isValidViewerSpace(viewerKey) &&
         isValidWorkspaceTasks(incoming()) &&
-        incoming().updatedByUid == request.auth.uid &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (
+          (isTaskEditorMember() && incoming().updatedByUid == request.auth.uid) ||
+          isPhoneTaskEditorWrite(incoming().updatedByUid)
+        );
       allow delete: if false;
     }
 
@@ -347,15 +412,17 @@ service cloud.firestore {
 
     match /viewerSpaces/{viewerKey}/taskFiles/{fileId} {
       allow get: if isValidId(fileId) && isValidViewerSpace(viewerKey);
-      allow create: if isAdmin() &&
-        isValidId(viewerKey) &&
+      allow create: if isValidViewerSpace(viewerKey) &&
         isValidId(fileId) &&
         isValidTaskFile(incoming()) &&
         incoming().fileId == fileId &&
-        incoming().createdByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() &&
+        incoming().updatedAt == request.time &&
+        (
+          (isTaskEditorMember() && incoming().createdByUid == request.auth.uid) ||
+          isPhoneTaskEditorWrite(incoming().createdByUid)
+        );
+      allow update: if isTaskEditorMember() &&
         isValidId(viewerKey) &&
         isValidId(fileId) &&
         isValidTaskFile(incoming()) &&
@@ -368,14 +435,16 @@ service cloud.firestore {
 
     match /taskFiles/{fileId} {
       allow get: if isAuthorizedMember() && isValidId(fileId);
-      allow create: if isAdmin() &&
-        isValidId(fileId) &&
+      allow create: if isValidId(fileId) &&
         isValidTaskFile(incoming()) &&
         incoming().fileId == fileId &&
-        incoming().createdByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() &&
+        incoming().updatedAt == request.time &&
+        (
+          (isTaskEditorMember() && incoming().createdByUid == request.auth.uid) ||
+          isPhoneTaskEditorWrite(incoming().createdByUid)
+        );
+      allow update: if isTaskEditorMember() &&
         isValidId(fileId) &&
         isValidTaskFile(incoming()) &&
         incoming().fileId == existing().fileId &&

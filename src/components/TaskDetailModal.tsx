@@ -5,12 +5,14 @@ import {
   formatFileSize,
   MAX_TASK_FILE_BYTES,
   uploadTaskAssignmentFile,
+  type TaskWriterContext,
 } from '../services/firestoreSync';
 import { isDriveFileAnalyzable } from '../services/googleDrive';
 import {
   CO_QUAN_DAU_MOI,
   LINH_VUC,
   NGUON,
+  canonicalNguon,
   formatHistoryLabel,
   gioVN,
   hopLeISO,
@@ -39,7 +41,9 @@ export interface ExternalKetQuaDraft {
 interface TaskDetailModalProps {
   task: Task | null;
   adminUid?: string;
+  writer?: TaskWriterContext;
   canEdit?: boolean;
+  canDelete?: boolean;
   hasDriveToken?: boolean;
   unitNames?: string[];
   externalKetQuaDraft?: ExternalKetQuaDraft | null;
@@ -66,7 +70,9 @@ interface TaskDetailModalProps {
 export function TaskDetailModal({
   task,
   adminUid = '',
+  writer,
   canEdit = false,
+  canDelete,
   hasDriveToken = false,
   unitNames = [],
   externalKetQuaDraft = null,
@@ -78,6 +84,7 @@ export function TaskDetailModal({
   onPreviewLocalFile,
   onAnalyzeDriveEvidence,
 }: TaskDetailModalProps) {
+  const allowDelete = canDelete ?? canEdit;
   const dialogRef = useRef<HTMLDialogElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const evidenceFileInputRef = useRef<HTMLInputElement>(null);
@@ -146,7 +153,7 @@ export function TaskDetailModal({
       setPendingFile(null);
       setRemoveExistingFile(false);
       setNoiDung(task.noiDung || '');
-      setNguon(task.nguon || '');
+      setNguon(canonicalNguon(task.nguon) || task.nguon || '');
       setVanBan(task.vanBan || '');
       setLinhVuc(task.linhVuc || '');
       setDonVi(task.donVi || '');
@@ -196,7 +203,8 @@ export function TaskDetailModal({
 
   const tt = tinhTrang(task);
   const ls = Array.isArray(task.lichSu) ? [...task.lichSu].reverse() : [];
-  const nguonOptions = [...new Set(task.nguon ? [...NGUON, task.nguon] : NGUON)];
+  const canonTaskNguon = canonicalNguon(task.nguon);
+  const nguonOptions = [...new Set(canonTaskNguon ? [...NGUON, canonTaskNguon] : NGUON)];
 
   const handlePickFile = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] || null;
@@ -416,7 +424,7 @@ export function TaskDetailModal({
     try {
       let nextVbGiaoFile = removeExistingFile ? undefined : task.vbGiaoFile;
       if (pendingFile) {
-        nextVbGiaoFile = await uploadTaskAssignmentFile(adminUid, pendingFile, task.id);
+        nextVbGiaoFile = await uploadTaskAssignmentFile(writer || adminUid, pendingFile, task.id);
       }
       if ((pendingFile || removeExistingFile) && task.vbGiaoFile?.id) {
         void deleteTaskAssignmentFile(task.vbGiaoFile.id);
@@ -424,7 +432,11 @@ export function TaskDetailModal({
 
       let nextMinhChungFile = removeExistingEvidenceFile ? undefined : task.minhChungFile;
       if (pendingEvidenceFile && pendingEvidenceCanStore) {
-        nextMinhChungFile = await uploadTaskAssignmentFile(adminUid, pendingEvidenceFile, task.id);
+        nextMinhChungFile = await uploadTaskAssignmentFile(
+          writer || adminUid,
+          pendingEvidenceFile,
+          task.id
+        );
       }
       if (
         ((pendingEvidenceFile && pendingEvidenceCanStore) || removeExistingEvidenceFile) &&
@@ -508,14 +520,16 @@ export function TaskDetailModal({
               <button type="button" className="btn nho chinh" onClick={() => setEditing(true)}>
                 Chỉnh sửa
               </button>
-              <button
-                type="button"
-                className="btn nho"
-                style={{ color: 'var(--st-crit)' }}
-                onClick={() => setConfirmDelete(true)}
-              >
-                Xóa
-              </button>
+              {allowDelete && (
+                <button
+                  type="button"
+                  className="btn nho"
+                  style={{ color: 'var(--st-crit)' }}
+                  onClick={() => setConfirmDelete(true)}
+                >
+                  Xóa
+                </button>
+              )}
             </>
           )}
           <button type="button" className="btn nho" id="d-dong" onClick={onClose}>
@@ -524,7 +538,7 @@ export function TaskDetailModal({
         </div>
 
         <div className="dlg-than">
-          {confirmDelete && canEdit && (
+          {confirmDelete && allowDelete && (
             <div className="o day">
               <div className="xh-canh do" style={{ marginBottom: 0 }}>
                 <h3>Xác nhận xóa nhiệm vụ {task.ma}?</h3>
@@ -1232,15 +1246,17 @@ export function TaskDetailModal({
 
         {editing && canEdit && (
           <div className="dlg-chan">
-            <button
-              type="button"
-              className="btn nho"
-              style={{ color: 'var(--st-crit)' }}
-              disabled={saving}
-              onClick={() => setConfirmDelete(true)}
-            >
-              Xóa nhiệm vụ
-            </button>
+            {allowDelete && (
+              <button
+                type="button"
+                className="btn nho"
+                style={{ color: 'var(--st-crit)' }}
+                disabled={saving}
+                onClick={() => setConfirmDelete(true)}
+              >
+                Xóa nhiệm vụ
+              </button>
+            )}
             <div style={{ marginLeft: 'auto', display: 'flex', gap: '8px' }}>
               <button
                 type="button"

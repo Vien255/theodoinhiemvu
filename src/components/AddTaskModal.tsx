@@ -4,6 +4,7 @@ import {
   formatFileSize,
   MAX_TASK_FILE_BYTES,
   uploadTaskAssignmentFile,
+  type TaskWriterContext,
 } from '../services/firestoreSync';
 import {
   analyzeAssignmentDocWithAI,
@@ -15,6 +16,7 @@ import { CO_QUAN_DAU_MOI, hopLeISO, LINH_VUC, NGUON } from '../utils/missionHelp
 interface AddTaskModalProps {
   open: boolean;
   adminUid: string;
+  writer?: TaskWriterContext;
   unitNames: string[];
   onClose: () => void;
   onSave: (task: Task) => void;
@@ -24,6 +26,7 @@ interface AddTaskModalProps {
 export function AddTaskModal({
   open,
   adminUid,
+  writer,
   unitNames,
   onClose,
   onSave,
@@ -223,7 +226,7 @@ export function AddTaskModal({
     try {
       const taskId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const vbGiaoFile = selectedFile
-        ? await uploadTaskAssignmentFile(adminUid, selectedFile, taskId)
+        ? await uploadTaskAssignmentFile(writer || adminUid, selectedFile, taskId)
         : undefined;
 
       const nowISO = new Date().toISOString();
