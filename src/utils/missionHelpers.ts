@@ -26,6 +26,9 @@ export const NGUON = [
   'Phó Bí thư Tỉnh ủy',
   'Thường trực Tỉnh ủy',
   'Ban Chấp hành Đảng bộ tỉnh',
+  'Ban Tổ chức Tỉnh ủy',
+  'Văn phòng Tỉnh ủy',
+  'Ban Nội chính Tỉnh ủy',
 ];
 
 export const NGUON_NGAN: Record<string, string> = {
@@ -38,6 +41,9 @@ export const NGUON_NGAN: Record<string, string> = {
   'Thường trực Tỉnh ủy': 'Thường trực Tỉnh ủy',
   'Ban Thường vụ Tỉnh ủy': 'Ban Thường vụ Tỉnh ủy',
   'Ban Chấp hành Đảng bộ tỉnh': 'Ban Chấp hành Đảng bộ tỉnh',
+  'Ban Tổ chức Tỉnh ủy': 'Ban Tổ chức Tỉnh ủy',
+  'Văn phòng Tỉnh ủy': 'Văn phòng Tỉnh ủy',
+  'Ban Nội chính Tỉnh ủy': 'Ban Nội chính Tỉnh ủy',
 };
 
 export function canonicalNguon(raw?: string): string {
@@ -76,9 +82,10 @@ export const LINH_VUC = [
 ];
 
 export const CO_QUAN_DAU_MOI = [
-  'Văn phòng HĐND-UBND',
+  'Văn phòng HĐND và UBND',
   'Phòng Kinh tế',
   'Phòng Văn hóa - Xã hội',
+  'Trung tâm PVHCC',
   'Ban Xây dựng Đảng',
   'Văn phòng Đảng ủy',
   'Ủy ban kiểm tra',
@@ -90,6 +97,10 @@ export const CO_QUAN_DAU_MOI = [
 
 export const DEFAULT_COMMUNE_UNIT_DEFS: Array<{ xa: string; loai: string }> = [
   { xa: 'Ủy ban nhân dân xã', loai: 'Khối chính quyền' },
+  { xa: 'Văn phòng HĐND và UBND', loai: 'Khối chính quyền' },
+  { xa: 'Phòng Kinh tế', loai: 'Khối chính quyền' },
+  { xa: 'Phòng Văn hóa - Xã hội', loai: 'Khối chính quyền' },
+  { xa: 'Trung tâm PVHCC', loai: 'Khối chính quyền' },
   { xa: 'Ủy ban MTTQ Việt Nam xã', loai: 'Mặt trận - Đoàn thể' },
   { xa: 'Đoàn TNCS Hồ Chí Minh xã', loai: 'Mặt trận - Đoàn thể' },
   { xa: 'Hội Phụ nữ', loai: 'Mặt trận - Đoàn thể' },
@@ -156,6 +167,9 @@ export const TIEN_TO_MA: Record<string, string> = {
   'Bí thư Tỉnh ủy': 'NV-BTTU',
   'Phó Bí thư Tỉnh ủy': 'NV-PBTTU',
   'Thường trực Tỉnh ủy': 'NV-TTTU',
+  'Ban Tổ chức Tỉnh ủy': 'NV-BTCTU',
+  'Văn phòng Tỉnh ủy': 'NV-VPTU',
+  'Ban Nội chính Tỉnh ủy': 'NV-BNCTU',
 };
 
 export function getTaskCodePrefix(nguon?: string): string {

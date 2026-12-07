@@ -14,6 +14,7 @@ import {
   COLLECTIVE_FRONT_MASS_ORG_UNIT,
   COLLECTIVE_PARTY_ADVISORY_UNIT,
   COLLECTIVE_PARTY_ORG_UNIT,
+  DEFAULT_COMMUNE_UNIT_NAMES,
   FRONT_MASS_ORG_UNIT_NAMES,
   PARTY_ADVISORY_UNIT_NAMES,
   PARTY_ORG_NAMES,
@@ -508,6 +509,22 @@ const UNIT_ALIASES: Record<string, string[]> = {
   ],
   'van phong dang uy': ['vp dang uy', 'van phong du', 'vpdu'],
   'ban xay dung dang': ['xay dung dang', 'bxdd'],
+  'van phong hdnd va ubnd': [
+    'van phong hdnd ubnd',
+    'vp hdnd va ubnd',
+    'vp hdnd ubnd',
+    'van phong hdnd',
+    'van phong ubnd',
+  ],
+  'phong kinh te': ['phong kt', 'kinh te xa', 'kinh te'],
+  'phong van hoa xa hoi': ['van hoa xa hoi', 'phong vh xh', 'vh xh', 'vhxh', 'phong vhxh'],
+  'trung tam pvhcc': [
+    'trung tam phuc vu hanh chinh cong',
+    'phuc vu hanh chinh cong',
+    'pvhcc',
+    'bo phan mot cua',
+    'mot cua',
+  ],
   // 18 Tổ chức cơ sở Đảng
   'chi bo thon a xoc cha ly': [
     'thon a xoc cha ly',
@@ -641,6 +658,12 @@ function stripUnitPrefix(normText: string): string {
 }
 
 function passesMutualExclusionGuard(candidateNorm: string, targetNorm: string): boolean {
+  if (targetNorm === 'uy ban nhan dan xa') {
+    if (candidateNorm.includes('van phong') || candidateNorm.includes('hdnd')) return false;
+  }
+  if (targetNorm === 'van phong hdnd va ubnd') {
+    if (candidateNorm.includes('dang uy')) return false;
+  }
   if (targetNorm === 'van phong dang uy' || targetNorm === 'chi bo van phong dang uy') {
     if (candidateNorm.includes('hdnd') || candidateNorm.includes('ubnd')) return false;
   }
@@ -1302,6 +1325,23 @@ export function unitMatchesTaskOwner(ownerName: string, unitName: string): boole
     on === 'mttq va cac to chuc chinh tri xa hoi xa'
   ) {
     return FRONT_MASS_ORG_UNIT_NAMES.some((p) => normUnitText(p) === un);
+  }
+
+  const ownerIsPartyCell = on.startsWith('chi bo ') || on.startsWith('dang bo ');
+  const unitIsPartyCell = un.startsWith('chi bo ') || un.startsWith('dang bo ');
+  if (
+    unitIsPartyCell &&
+    !ownerIsPartyCell &&
+    DEFAULT_COMMUNE_UNIT_NAMES.some((d) => normUnitText(d) === on)
+  ) {
+    return false;
+  }
+  if (
+    ownerIsPartyCell &&
+    !unitIsPartyCell &&
+    DEFAULT_COMMUNE_UNIT_NAMES.some((d) => normUnitText(d) === un)
+  ) {
+    return false;
   }
 
   return unitNamesMatch(ownerName, unitName);
