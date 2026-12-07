@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { Task } from '../types/mission';
+import type { Task, VanBanDoc } from '../types/mission';
 import {
   formatFileSize,
   getTaskAssignmentFile,
@@ -17,7 +17,7 @@ import {
   type ExtractedAssignmentDocInfo,
   type ParsedSpreadsheetSheet,
 } from '../utils/assignmentDocParser';
-import { gioVN, hopLeISO, ngayVN } from '../utils/missionHelpers';
+import { formatTaskHeaderTitle, formatTaskVanBanWithDate, gioVN, hopLeISO, ngayVN } from '../utils/missionHelpers';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -32,6 +32,7 @@ export interface LocalAssignmentDocPreview {
 
 interface AssignmentDocViewerModalProps {
   task: Task | null;
+  vanbanMap?: Record<string, VanBanDoc>;
   docKind?: DocViewerKind;
   localDoc?: LocalAssignmentDocPreview | null;
   viewerKey?: string;
@@ -290,6 +291,7 @@ function PdfCanvasViewer({ bytes, fileName, blobUrl }: PdfCanvasViewerProps) {
 
 export function AssignmentDocViewerModal({
   task,
+  vanbanMap,
   docKind = 'assignment',
   localDoc = null,
   viewerKey,
@@ -321,7 +323,12 @@ export function AssignmentDocViewerModal({
   const activeFileSize = localDoc?.file.size ?? fileMeta?.size ?? 0;
   const activeMimeRaw = localDoc?.file.type || fileData?.mimeType || fileMeta?.mimeType || '';
   const activeMa = localDoc?.ma || task?.ma || '';
-  const activeVanBan = localDoc?.vanBan || task?.vanBan || '';
+  const activeVanBan = formatTaskVanBanWithDate(localDoc?.vanBan || task?.vanBan || '', vanbanMap);
+  const activeHeaderTitle = activeMa || activeVanBan
+    ? formatTaskHeaderTitle({ ma: activeMa, vanBan: activeVanBan }, vanbanMap)
+    : effectiveKind === 'evidence'
+      ? 'Đọc file minh chứng nhiệm vụ'
+      : 'Đọc văn bản giao nhiệm vụ';
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -532,16 +539,11 @@ export function AssignmentDocViewerModal({
     >
       <div className="dlg-dau">
         <div style={{ flex: 1, minWidth: 0 }}>
-          <h2 id="dlg-xem-vb-tieude">
-            {effectiveKind === 'evidence'
-              ? 'Đọc file minh chứng nhiệm vụ'
-              : 'Đọc văn bản giao nhiệm vụ'}
-            {activeMa ? ` · ${activeMa}` : ''}
-          </h2>
+          <h2 id="dlg-xem-vb-tieude">{activeHeaderTitle}</h2>
           <p className="chuthich" style={{ margin: '2px 0 0' }}>
+            {effectiveKind === 'evidence' ? 'Minh chứng nhiệm vụ' : 'Văn bản giao nhiệm vụ'} ·{' '}
             {activeFileName} · {formatFileSize(activeFileSize)}
             {fileMeta?.uploadedAt ? ` · tải lên ${gioVN(fileMeta.uploadedAt)}` : ''}
-            {activeVanBan ? ` · Văn bản giao: ${activeVanBan}` : ''}
           </p>
         </div>
         {blobUrl ? (

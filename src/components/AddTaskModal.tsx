@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import type { Task } from '../types/mission';
 import {
   formatFileSize,
@@ -11,13 +11,22 @@ import {
   extractAssignmentDocDetails,
   formatVanBanSymbolAndDate,
 } from '../utils/assignmentDocParser';
-import { CO_QUAN_DAU_MOI, hopLeISO, LINH_VUC, NGUON } from '../utils/missionHelpers';
+import {
+  COLLECTIVE_UNIT_OPTIONS,
+  CO_QUAN_DAU_MOI,
+  generateNextTaskCode,
+  hopLeISO,
+  LINH_VUC,
+  NGUON,
+} from '../utils/missionHelpers';
 
 interface AddTaskModalProps {
   open: boolean;
   adminUid: string;
   writer?: TaskWriterContext;
   unitNames: string[];
+  partyUnitNames?: string[];
+  tasks?: Task[];
   onClose: () => void;
   onSave: (task: Task) => void;
   onPreviewFile?: (file: File, context: { ma?: string; vanBan?: string }) => void;
@@ -28,6 +37,8 @@ export function AddTaskModal({
   adminUid,
   writer,
   unitNames,
+  partyUnitNames = [],
+  tasks = [],
   onClose,
   onSave,
   onPreviewFile,
@@ -38,9 +49,11 @@ export function AddTaskModal({
   const lastAutoVanBanRef = useRef('');
   const lastAutoHanRef = useRef('');
 
-  const [ma, setMa] = useState('');
-  const [noiDung, setNoiDung] = useState('');
   const [nguon, setNguon] = useState('Ban Thường vụ Đảng ủy');
+  const suggestedMa = useMemo(() => generateNextTaskCode(nguon, tasks), [nguon, tasks]);
+  const [ma, setMa] = useState(() => generateNextTaskCode('Ban Thường vụ Đảng ủy', tasks));
+  const [isManualMa, setIsManualMa] = useState(false);
+  const [noiDung, setNoiDung] = useState('');
   const [vanBan, setVanBan] = useState('');
   const [linhVuc, setLinhVuc] = useState('');
   const [donVi, setDonVi] = useState(unitNames[0] || '');
@@ -67,6 +80,20 @@ export function AddTaskModal({
       dlg.close();
     }
   }, [open, donVi, unitNames]);
+
+  useEffect(() => {
+    if (open && !isManualMa) {
+      setMa(suggestedMa);
+    }
+  }, [open, isManualMa, suggestedMa]);
+
+  const normalizedMa = ma.trim().toUpperCase();
+  const isDuplicateMa = useMemo(
+    () =>
+      Boolean(normalizedMa) &&
+      tasks.some((t) => String(t.ma || '').trim().toUpperCase() === normalizedMa),
+    [normalizedMa, tasks]
+  );
 
   const nguonChoices = [...new Set(['Ban Thường vụ Đảng ủy', ...NGUON])];
 
@@ -213,7 +240,13 @@ export function AddTaskModal({
     const cleanMa = ma.trim().toUpperCase();
     const cleanNoiDung = noiDung.trim();
     if (!cleanMa) {
-      setError('Vui lòng nhập mã nhiệm vụ (ví dụ: NV-UBKT-01).');
+      setError(`Vui lòng nhập mã nhiệm vụ (ví dụ: ${suggestedMa}).`);
+      return;
+    }
+    if (tasks.some((t) => String(t.ma || '').trim().toUpperCase() === cleanMa)) {
+      setError(
+        `Mã nhiệm vụ "${cleanMa}" đã tồn tại. Vui lòng nhập mã khác hoặc chọn mã tự động (${suggestedMa}).`
+      );
       return;
     }
     if (!cleanNoiDung) {
@@ -262,6 +295,7 @@ export function AddTaskModal({
       };
 
       onSave(newTask);
+      setIsManualMa(false);
       setMa('');
       setNoiDung('');
       setVanBan('');
@@ -327,21 +361,85 @@ export function AddTaskModal({
             <input
               type="text"
               value={ma}
-              onChange={(e) => setMa(e.target.value)}
-              placeholder="Ví dụ: NV-UBKT-01"
+              onChange={(e) => {
+                setIsManualMa(true);
+                setMa(e.target.value);
+              }}
+              placeholder={`Ví dụ: ${suggestedMa}`}
               required
             />
+            {isDuplicateMa ? (
+              <div className="vb-read-status">
+                <span>Mã {normalizedMa} đã tồn tại.</span>
+                <button
+                  type="button"
+                  className="btn nho"
+                  onClick={() => {
+                    setIsManualMa(false);
+                    setMa(suggestedMa);
+                  }}
+                >
+                  Dùng mã tự động ({suggestedMa})
+                </button>
+              </div>
+            ) : isManualMa && normalizedMa !== suggestedMa ? (
+              <div className="vb-read-status">
+                <span>Mã tự động tiếp theo: {suggestedMa}</span>
+                <button
+                  type="button"
+                  className="btn nho"
+                  onClick={() => {
+                    setIsManualMa(false);
+                    setMa(suggestedMa);
+                  }}
+                >
+                  Dùng mã tự động
+                </button>
+              </div>
+            ) : (
+              <span className="chuthich">Tự động nhảy mã theo nguồn giao ({suggestedMa})</span>
+            )}
           </label>
 
           <label className="o">
             <span>Đơn vị chủ trì *</span>
             <select value={donVi} onChange={(e) => setDonVi(e.target.value)}>
               <option value="">-- Chọn đơn vị --</option>
-              {unitNames.map((u) => (
-                <option key={u} value={u}>
-                  {u}
-                </option>
-              ))}
+              <optgroup label="Giao chung theo khối">
+                {COLLECTIVE_UNIT_OPTIONS.map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
+                ))}
+              </optgroup>
+              {partyUnitNames.length > 0 ? (
+                <>
+                  <optgroup label="Cơ quan, đơn vị cấp xã">
+                    {unitNames.map((u) => (
+                      <option key={u} value={u}>
+                        {u}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Tổ chức cơ sở Đảng">
+                    {partyUnitNames
+                      .filter((p) => !unitNames.includes(p))
+                      .map((p) => (
+                        <option key={p} value={p}>
+                          {p}
+                        </option>
+                      ))}
+                  </optgroup>
+                </>
+              ) : (
+                <optgroup label="Cơ quan, đơn vị cấp xã">
+                  {unitNames.map((u) => (
+                    <option key={u} value={u}>
+                      {u}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
           </label>
 

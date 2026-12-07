@@ -953,8 +953,8 @@ dialog {
   margin: auto;
 }
 dialog::backdrop { background: rgba(20, 10, 8, .55); }
-.dlg-dau { display: flex; align-items: center; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--surface); z-index: 1; }
-.dlg-dau h2 { font-family: var(--f-doc); font-size: 17px; margin: 0; flex: 1; min-width: 0; }
+.dlg-dau { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--surface); z-index: 1; }
+.dlg-dau h2 { font-family: var(--f-doc); font-weight: 700; font-size: 17px; line-height: 1.35; color: var(--ink); margin: 0; flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
 .dlg-than { padding: 16px 18px; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
 .dlg-than .o { grid-column: span 2; }
 .dlg-than .o.day { grid-column: 1 / -1; }
@@ -1293,6 +1293,23 @@ dialog::backdrop { background: rgba(20, 10, 8, .55); }
 .ktxh-table tbody tr:hover {
   background: color-mix(in srgb, var(--surface-2) 55%, transparent);
 }
+.ktxh-add-panel {
+  border-color: color-mix(in srgb, var(--brand) 32%, var(--line));
+}
+.ktxh-add-grid {
+  display: grid;
+  grid-template-columns: 76px minmax(220px, 2fr) minmax(130px, 1fr) minmax(130px, 1fr) 120px minmax(140px, 1fr);
+  gap: 10px;
+  align-items: end;
+}
+@media (max-width: 960px) {
+  .ktxh-add-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+  .ktxh-add-name {
+    grid-column: 1 / -1;
+  }
+}
 .ktxh-cell-input {
   width: 100%;
   border: 1px solid transparent;
@@ -1301,6 +1318,10 @@ dialog::backdrop { background: rgba(20, 10, 8, .55); }
   padding: 5px 7px;
   font-size: 13.5px;
   line-height: 1.35;
+}
+.ktxh-cell-input.is-editable {
+  border-color: color-mix(in srgb, var(--line) 65%, transparent);
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
 }
 .ktxh-cell-input:hover {
   border-color: var(--line);

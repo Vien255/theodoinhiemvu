@@ -30,6 +30,7 @@ import {
 } from './services/firebaseAuth';
 import {
   createDefaultCommuneDataset,
+  createDefaultPartyOrgDataset,
   deleteTaskAssignmentFile,
   ensureInitialWorkspaceSeed,
   formatFirestoreSyncError,
@@ -37,6 +38,7 @@ import {
   resolveAuthorizedUser,
   resolvePhoneAccess,
   saveFirestoreDriveState,
+  saveFirestorePartyDriveState,
   saveFirestoreSocioEconomic,
   saveFirestoreTasks,
   subscribePhoneAccessStatus,
@@ -45,10 +47,13 @@ import {
 } from './services/firestoreSync';
 import {
   DEFAULT_DRIVE_FOLDER_URL,
+  DEFAULT_PARTY_DRIVE_FOLDER_ID,
+  DEFAULT_PARTY_DRIVE_FOLDER_URL,
   DriveAuthExpiredError,
   analysisCacheKey,
   analyzeDriveFileWithAI,
   applyDriveSync,
+  buildEffectiveUnitMappings,
   computeLiveCommuneDataset,
   fetchDriveFolderTree,
   isDriveFileAnalyzable,
@@ -70,6 +75,8 @@ import type {
   VanBanDoc,
 } from './types/mission';
 import {
+  DEFAULT_COMMUNE_UNIT_NAMES,
+  PARTY_ORG_NAMES,
   canonicalNguon,
   chuanNgayChu,
   chuanNgayNV,
@@ -85,6 +92,8 @@ import {
 const KHOA_TQ = 'theo-doi-nhiem-vu-tinh-uy:pham-vi';
 const KHOA_DRIVE_URL = 'theo-doi-nhiem-vu-hl:drive-url';
 const KHOA_DRIVE_OVERRIDES = 'theo-doi-nhiem-vu-hl:drive-overrides';
+const KHOA_PARTY_DRIVE_URL = 'theo-doi-nhiem-vu-hl:party-drive-url';
+const KHOA_PARTY_DRIVE_OVERRIDES = 'theo-doi-nhiem-vu-hl:party-drive-overrides';
 const KHOA_DRIVE_AUTO_SYNC = 'theo-doi-nhiem-vu-hl:drive-auto-sync';
 const KHOA_DRIVE_AUTO_CREATE = 'theo-doi-nhiem-vu-hl:drive-auto-create';
 const KHOA_DRIVE_AUTO_ANALYZE = 'theo-doi-nhiem-vu-hl:drive-auto-analyze';
@@ -93,19 +102,14 @@ const VALID_TABS: TabId[] = [
   'tong-quan',
   'danh-sach',
   'xep-hang',
+  'to-chuc-dang',
   'chi-tieu-ktxh',
   'lien-ket-drive',
   'quan-tri',
   'nhat-ky',
 ];
 
-const DEFAULT_UNITS = [
-  'Ủy ban nhân dân xã',
-  'Ủy ban MTTQ Việt Nam xã',
-  'Văn phòng Đảng ủy',
-  'Ban Xây dựng Đảng',
-  'Ủy ban kiểm tra Đảng ủy',
-];
+const DEFAULT_UNITS = DEFAULT_COMMUNE_UNIT_NAMES;
 
 const EMPTY_FILTERS: ListFilters = {
   q: '',
@@ -143,7 +147,7 @@ function parseInitialHash(): {
 
   try {
     const sp = new URLSearchParams(qStr);
-    if (tab === 'xep-hang') {
+    if (tab === 'xep-hang' || tab === 'to-chuc-dang') {
       return { tab, xa: sp.get('xa') || undefined };
     }
     const listParams: Partial<ListFilters> = {};
@@ -186,6 +190,9 @@ export default function App() {
   const [baseCommuneData, setBaseCommuneData] = useState<CommuneDataset>(() =>
     createDefaultCommuneDataset()
   );
+  const [basePartyOrgData, setBasePartyOrgData] = useState<CommuneDataset>(() =>
+    createDefaultPartyOrgDataset()
+  );
   const [socioEconomic, setSocioEconomic] = useState<SocioEconomicDataset>(() =>
     createDefaultSocioEconomicDataset()
   );
@@ -218,10 +225,13 @@ export default function App() {
   const [authUser, setAuthUser] = useState<User | null>(null);
 
   // Google Drive Sync states
+  const [driveScope, setDriveScope] = useState<'commune' | 'party'>('commune');
   const [hasDriveToken, setHasDriveToken] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [isSyncingDrive, setIsSyncingDrive] = useState(false);
   const [driveSyncError, setDriveSyncError] = useState<string | null>(null);
+  const [isSyncingPartyDrive, setIsSyncingPartyDrive] = useState(false);
+  const [partySyncError, setPartySyncError] = useState<string | null>(null);
 
   const [driveUrl, setDriveUrl] = useState<string>(() => {
     try {
@@ -232,6 +242,16 @@ export default function App() {
   });
   const [customOverrides, setCustomOverrides] = useState<Record<string, string>>(() =>
     readStorageJson<Record<string, string>>(KHOA_DRIVE_OVERRIDES, {})
+  );
+  const [partyDriveUrl, setPartyDriveUrl] = useState<string>(() => {
+    try {
+      return localStorage.getItem(KHOA_PARTY_DRIVE_URL) || DEFAULT_PARTY_DRIVE_FOLDER_URL;
+    } catch {
+      return DEFAULT_PARTY_DRIVE_FOLDER_URL;
+    }
+  });
+  const [partyCustomOverrides, setPartyCustomOverrides] = useState<Record<string, string>>(() =>
+    readStorageJson<Record<string, string>>(KHOA_PARTY_DRIVE_OVERRIDES, {})
   );
   const [autoSyncEnabled, setAutoSyncEnabled] = useState<boolean>(() =>
     readStorageJson<boolean>(KHOA_DRIVE_AUTO_SYNC, true)
@@ -254,7 +274,13 @@ export default function App() {
   const [scannedFiles, setScannedFiles] = useState<DriveScannedFile[]>([]);
   const [driveSummary, setDriveSummary] = useState<DriveSyncSummary | null>(null);
 
+  const [partyDiscoveredFolders, setPartyDiscoveredFolders] = useState<DriveFolderInfo[]>([]);
+  const [partyDriveMappings, setPartyDriveMappings] = useState<UnitDriveMapping[]>([]);
+  const [partyScannedFiles, setPartyScannedFiles] = useState<DriveScannedFile[]>([]);
+  const [partyDriveSummary, setPartyDriveSummary] = useState<DriveSyncSummary | null>(null);
+
   const lastTreeRef = useRef<DriveFolderTreeResult | null>(null);
+  const lastPartyTreeRef = useRef<DriveFolderTreeResult | null>(null);
   const analysisCacheRef = useRef<Record<string, DriveDocumentAnalysisResult>>({});
   const analysisErrorsRef = useRef<Record<string, string>>({});
   const tasksRef = useRef<Task[]>(tasks);
@@ -489,6 +515,37 @@ export default function App() {
         analysisCacheRef.current = hydratedCache;
         setDriveSummary(drive.driveSummary || null);
       },
+      onPartyDrive: (drive) => {
+        if (!active) return;
+        if (drive.driveUrl) setPartyDriveUrl(drive.driveUrl);
+        setPartyCustomOverrides(drive.customOverrides || {});
+        setPartyDiscoveredFolders(drive.discoveredFolders || []);
+        setPartyDriveMappings(drive.driveMappings || []);
+        const loadedFiles = drive.scannedFiles || [];
+        setPartyScannedFiles(loadedFiles);
+
+        const hydratedCache: Record<string, DriveDocumentAnalysisResult> = {
+          ...analysisCacheRef.current,
+        };
+        for (const sf of loadedFiles) {
+          if (sf && sf.fileId && sf.analyzedAt) {
+            hydratedCache[analysisCacheKey(sf.fileId, sf.modifiedTime)] = {
+              docDate: sf.docDate || '',
+              docDateRaw: sf.docDateRaw || '',
+              docSymbol: sf.docSymbol || '',
+              taskCode: sf.extractedCode || '',
+              extractedDeadline: sf.extractedDeadline || '',
+              extractedDeadlineRaw: '',
+              documentRole: sf.documentRole || 'unknown',
+              summary: sf.aiSummary || '',
+              confidence: 'high',
+              analyzedAt: sf.analyzedAt,
+            };
+          }
+        }
+        analysisCacheRef.current = hydratedCache;
+        setPartyDriveSummary(drive.driveSummary || null);
+      },
       onError: (err) => {
         if (!active) return;
         const msg = formatFirestoreSyncError(err);
@@ -525,15 +582,42 @@ export default function App() {
   }, []);
 
   const unitNames = useMemo(() => {
-    if (baseCommuneData?.rows?.length) {
-      return baseCommuneData.rows.map((r) => r.xa);
-    }
-    return DEFAULT_UNITS;
+    const fromCommune = baseCommuneData?.rows?.length
+      ? baseCommuneData.rows.map((r) => r.xa)
+      : [];
+    return [...new Set([...fromCommune, ...DEFAULT_UNITS])];
   }, [baseCommuneData]);
+
+  const effectiveDriveMappings = useMemo(
+    () =>
+      buildEffectiveUnitMappings(
+        unitNames,
+        driveMappings,
+        customOverrides,
+        discoveredFolders
+      ),
+    [unitNames, driveMappings, customOverrides, discoveredFolders]
+  );
+
+  const effectivePartyDriveMappings = useMemo(
+    () =>
+      buildEffectiveUnitMappings(
+        PARTY_ORG_NAMES,
+        partyDriveMappings,
+        partyCustomOverrides,
+        partyDiscoveredFolders
+      ),
+    [partyDriveMappings, partyCustomOverrides, partyDiscoveredFolders]
+  );
 
   const liveCommuneData = useMemo(
     () => computeLiveCommuneDataset(baseCommuneData, tasks),
     [baseCommuneData, tasks]
+  );
+
+  const livePartyOrgData = useMemo(
+    () => computeLiveCommuneDataset(basePartyOrgData, tasks),
+    [basePartyOrgData, tasks]
   );
 
   const persistTasks = useCallback(
@@ -607,12 +691,65 @@ export default function App() {
     [unitNames, driveUrl, currentAdmin, isAdmin, notify]
   );
 
+  const applyPartyTreeAndUpdate = useCallback(
+    (
+      tree: DriveFolderTreeResult,
+      currentTasks: Task[],
+      overrides: Record<string, string>,
+      allowAutoCreate: boolean
+    ) => {
+      const result = applyDriveSync({
+        tree,
+        tasks: currentTasks,
+        unitNames: PARTY_ORG_NAMES,
+        customOverrides: overrides,
+        autoCreateMissingTasks: allowAutoCreate,
+        analysisResults: analysisCacheRef.current,
+        analysisErrors: analysisErrorsRef.current,
+      });
+
+      tasksRef.current = result.updatedTasks;
+      setTasks(result.updatedTasks);
+      setPartyDiscoveredFolders(tree.unitSubfolders);
+      setPartyDriveMappings(result.mappings);
+      setPartyScannedFiles(result.scannedFiles);
+      setPartyDriveSummary(result.summary);
+
+      if (currentAdmin && isAdmin) {
+        const adminUid = currentAdmin.uid || currentAdmin.id;
+        void saveFirestorePartyDriveState(adminUid, {
+          driveUrl: partyDriveUrl,
+          customOverrides: overrides,
+          discoveredFolders: tree.unitSubfolders,
+          driveMappings: result.mappings,
+          scannedFiles: result.scannedFiles,
+          driveSummary: result.summary,
+          tasks: result.updatedTasks,
+          vanban: vanbanListRef.current,
+        })
+          .then((savedIso) => {
+            if (savedIso) setSavedAt(savedIso);
+            setSyncError(null);
+          })
+          .catch((err) => {
+            const msg = formatFirestoreSyncError(err);
+            setSyncError(msg);
+            notify(msg);
+          });
+      }
+
+      return result;
+    },
+    [partyDriveUrl, currentAdmin, isAdmin, notify]
+  );
+
   const analyzeFilesBatch = useCallback(
     async (
       files: DriveScannedFile[],
       explicitToken?: string,
       forceReanalyze = false,
-      silent = false
+      silent = false,
+      targetScope: 'commune' | 'party' = 'commune'
     ) => {
       if (!isAdmin) return;
       const adminToken = await getFirebaseIdToken();
@@ -645,13 +782,28 @@ export default function App() {
         return;
       }
 
-      setDriveSyncError(null);
+      const setActiveScopeError =
+        targetScope === 'party' ? setPartySyncError : setDriveSyncError;
+      setActiveScopeError(null);
       let successCount = 0;
       let fatalError: string | null = null;
 
       try {
-        if (!lastTreeRef.current) {
-          lastTreeRef.current = await fetchDriveFolderTree(driveToken, driveUrl);
+        if (targetScope === 'party') {
+          if (!lastPartyTreeRef.current) {
+            lastPartyTreeRef.current = await fetchDriveFolderTree(
+              driveToken,
+              partyDriveUrl,
+              partyCustomOverrides,
+              DEFAULT_PARTY_DRIVE_FOLDER_ID
+            );
+          }
+        } else if (!lastTreeRef.current) {
+          lastTreeRef.current = await fetchDriveFolderTree(
+            driveToken,
+            driveUrl,
+            customOverrides
+          );
         }
 
         const knownCodes = tasksRef.current.map((t) => t.ma).filter(Boolean);
@@ -691,7 +843,16 @@ export default function App() {
           }
         }
 
-        if (lastTreeRef.current) {
+        if (targetScope === 'party') {
+          if (lastPartyTreeRef.current) {
+            applyPartyTreeAndUpdate(
+              lastPartyTreeRef.current,
+              tasksRef.current,
+              partyCustomOverrides,
+              autoCreateMissingTasks
+            );
+          }
+        } else if (lastTreeRef.current) {
           applyTreeAndUpdate(
             lastTreeRef.current,
             tasksRef.current,
@@ -701,7 +862,7 @@ export default function App() {
         }
 
         if (fatalError) {
-          setDriveSyncError(fatalError);
+          setActiveScopeError(fatalError);
           if (!silent) notify(fatalError);
         } else if (!silent) {
           notify(
@@ -715,14 +876,24 @@ export default function App() {
         }
         const message =
           err instanceof Error ? err.message : 'Không thể phân tích tài liệu từ Google Drive.';
-        setDriveSyncError(message);
+        setActiveScopeError(message);
         if (!silent) notify(message);
       } finally {
         setAnalyzingProgress(null);
         setAnalyzingFileId(null);
       }
     },
-    [isAdmin, driveUrl, customOverrides, autoCreateMissingTasks, applyTreeAndUpdate, notify]
+    [
+      isAdmin,
+      driveUrl,
+      customOverrides,
+      partyDriveUrl,
+      partyCustomOverrides,
+      autoCreateMissingTasks,
+      applyTreeAndUpdate,
+      applyPartyTreeAndUpdate,
+      notify,
+    ]
   );
 
   const runDriveSync = useCallback(
@@ -740,7 +911,7 @@ export default function App() {
       setIsSyncingDrive(true);
       setDriveSyncError(null);
       try {
-        const tree = await fetchDriveFolderTree(token, driveUrl);
+        const tree = await fetchDriveFolderTree(token, driveUrl, customOverrides);
         lastTreeRef.current = tree;
         const result = applyTreeAndUpdate(
           tree,
@@ -769,7 +940,7 @@ export default function App() {
           );
           if (unanalyzed.length > 0) {
             setIsSyncingDrive(false);
-            await analyzeFilesBatch(unanalyzed, token, false, silent);
+            await analyzeFilesBatch(unanalyzed, token, false, silent, 'commune');
           }
         }
       } catch (err) {
@@ -801,14 +972,98 @@ export default function App() {
     ]
   );
 
+  const runPartyDriveSync = useCallback(
+    async (explicitToken?: string, silent = false) => {
+      if (!isAdmin) return;
+      const token = explicitToken || (await getAccessToken());
+      if (!token) {
+        setHasDriveToken(false);
+        if (!silent) {
+          notify('Vui lòng kết nối Google Drive để đồng bộ minh chứng tổ chức Đảng.');
+        }
+        return;
+      }
+
+      setIsSyncingPartyDrive(true);
+      setPartySyncError(null);
+      try {
+        const tree = await fetchDriveFolderTree(
+          token,
+          partyDriveUrl,
+          partyCustomOverrides,
+          DEFAULT_PARTY_DRIVE_FOLDER_ID
+        );
+        lastPartyTreeRef.current = tree;
+        const result = applyPartyTreeAndUpdate(
+          tree,
+          tasksRef.current,
+          partyCustomOverrides,
+          autoCreateMissingTasks
+        );
+
+        if (!silent) {
+          if (result.summary.updatedTasks > 0 || result.summary.createdTasks > 0) {
+            notify(
+              `Đã đồng bộ Drive tổ chức Đảng: liên kết ${result.summary.linkedUnits}/${PARTY_ORG_NAMES.length} tổ chức, khớp ${result.summary.matchedFiles} tệp.`
+            );
+          } else {
+            notify(
+              `Đã quét Drive tổ chức Đảng: liên kết ${result.summary.linkedUnits}/${PARTY_ORG_NAMES.length} tổ chức (${result.summary.totalFiles} tệp).`
+            );
+          }
+        }
+
+        if (autoAnalyzeDocs) {
+          const unanalyzed = result.scannedFiles.filter(
+            (f) =>
+              isDriveFileAnalyzable(f.mimeType) &&
+              !analysisCacheRef.current[analysisCacheKey(f.fileId, f.modifiedTime)]
+          );
+          if (unanalyzed.length > 0) {
+            setIsSyncingPartyDrive(false);
+            await analyzeFilesBatch(unanalyzed, token, false, silent, 'party');
+          }
+        }
+      } catch (err) {
+        if (err instanceof DriveAuthExpiredError) {
+          clearAccessToken();
+          setHasDriveToken(false);
+        }
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Không thể đồng bộ dữ liệu tổ chức Đảng từ Google Drive.';
+        setPartySyncError(message);
+        if (!silent) {
+          notify(message);
+        }
+      } finally {
+        setIsSyncingPartyDrive(false);
+      }
+    },
+    [
+      isAdmin,
+      partyDriveUrl,
+      partyCustomOverrides,
+      autoCreateMissingTasks,
+      autoAnalyzeDocs,
+      applyPartyTreeAndUpdate,
+      analyzeFilesBatch,
+      notify,
+    ]
+  );
+
   // Periodic auto-sync every 5 minutes when authenticated as admin with Drive token
   useEffect(() => {
     if (!isAdmin || !hasDriveToken || !autoSyncEnabled) return;
     const id = setInterval(() => {
-      void runDriveSync(undefined, true);
+      void (async () => {
+        await runDriveSync(undefined, true);
+        await runPartyDriveSync(undefined, true);
+      })();
     }, 5 * 60 * 1000);
     return () => clearInterval(id);
-  }, [isAdmin, hasDriveToken, autoSyncEnabled, runDriveSync]);
+  }, [isAdmin, hasDriveToken, autoSyncEnabled, runDriveSync, runPartyDriveSync]);
 
   const handleAppGoogleLogin = useCallback(async () => {
     try {
@@ -862,22 +1117,33 @@ export default function App() {
   const handleGoogleSignIn = useCallback(async () => {
     setIsLoggingIn(true);
     setDriveSyncError(null);
+    setPartySyncError(null);
     try {
       const { user, accessToken } = await googleSignIn();
       setAuthUser(user);
       setHasDriveToken(true);
-      await runDriveSync(accessToken, false);
+      if (driveScope === 'party') {
+        await runPartyDriveSync(accessToken, false);
+        await runDriveSync(accessToken, true);
+      } else {
+        await runDriveSync(accessToken, false);
+        await runPartyDriveSync(accessToken, true);
+      }
     } catch (err) {
       const message =
         err instanceof Error
           ? err.message
           : 'Đăng nhập Google Drive không thành công. Vui lòng thử lại.';
-      setDriveSyncError(message);
+      if (driveScope === 'party') {
+        setPartySyncError(message);
+      } else {
+        setDriveSyncError(message);
+      }
       notify(message);
     } finally {
       setIsLoggingIn(false);
     }
-  }, [runDriveSync, notify]);
+  }, [driveScope, runDriveSync, runPartyDriveSync, notify]);
 
   const handleGoogleSignOut = useCallback(() => {
     clearDriveTokenOnly();
@@ -915,6 +1181,36 @@ export default function App() {
     notify('Đã khôi phục đường dẫn thư mục Drive mặc định.');
   }, [isAdmin, handleChangeDriveUrl, notify]);
 
+  const handleChangePartyDriveUrl = useCallback(
+    (url: string) => {
+      if (!isAdmin || !currentAdmin) return;
+      setPartyDriveUrl(url);
+      try {
+        localStorage.setItem(KHOA_PARTY_DRIVE_URL, url);
+      } catch {
+        // ignore
+      }
+      const adminUid = currentAdmin.uid || currentAdmin.id;
+      void saveFirestorePartyDriveState(adminUid, { driveUrl: url })
+        .then((savedIso) => {
+          if (savedIso) setSavedAt(savedIso);
+          setSyncError(null);
+        })
+        .catch((err) => {
+          const msg = formatFirestoreSyncError(err);
+          setSyncError(msg);
+          notify(msg);
+        });
+    },
+    [isAdmin, currentAdmin, notify]
+  );
+
+  const handleResetPartyDriveUrl = useCallback(() => {
+    if (!isAdmin) return;
+    handleChangePartyDriveUrl(DEFAULT_PARTY_DRIVE_FOLDER_URL);
+    notify('Đã khôi phục đường dẫn thư mục Drive tổ chức cơ sở Đảng mặc định.');
+  }, [isAdmin, handleChangePartyDriveUrl, notify]);
+
   const handleToggleAutoSync = useCallback((enabled: boolean) => {
     setAutoSyncEnabled(enabled);
     try {
@@ -943,22 +1239,23 @@ export default function App() {
   }, []);
 
   const handleAnalyzeAllDocs = useCallback(async () => {
-    const analyzable = scannedFiles.filter((f) => isDriveFileAnalyzable(f.mimeType));
+    const scopeFiles = driveScope === 'party' ? partyScannedFiles : scannedFiles;
+    const analyzable = scopeFiles.filter((f) => isDriveFileAnalyzable(f.mimeType));
     const pending = analyzable.filter(
       (f) => !analysisCacheRef.current[analysisCacheKey(f.fileId, f.modifiedTime)]
     );
     if (pending.length > 0) {
-      await analyzeFilesBatch(pending, undefined, false, false);
+      await analyzeFilesBatch(pending, undefined, false, false, driveScope);
     } else {
-      await analyzeFilesBatch(analyzable, undefined, true, false);
+      await analyzeFilesBatch(analyzable, undefined, true, false, driveScope);
     }
-  }, [scannedFiles, analyzeFilesBatch]);
+  }, [driveScope, partyScannedFiles, scannedFiles, analyzeFilesBatch]);
 
   const handleAnalyzeSingleFile = useCallback(
     async (file: DriveScannedFile) => {
-      await analyzeFilesBatch([file], undefined, true, false);
+      await analyzeFilesBatch([file], undefined, true, false, driveScope);
     },
-    [analyzeFilesBatch]
+    [driveScope, analyzeFilesBatch]
   );
 
   const handleAnalyzeSingleDriveEvidence = useCallback(
@@ -996,6 +1293,14 @@ export default function App() {
             autoCreateMissingTasks
           );
         }
+        if (lastPartyTreeRef.current) {
+          applyPartyTreeAndUpdate(
+            lastPartyTreeRef.current,
+            tasksRef.current,
+            partyCustomOverrides,
+            autoCreateMissingTasks
+          );
+        }
         return {
           keyResults: analysis.keyResults || '',
           aiSummary: analysis.summary || '',
@@ -1015,7 +1320,15 @@ export default function App() {
         return null;
       }
     },
-    [isAdmin, customOverrides, autoCreateMissingTasks, applyTreeAndUpdate, notify]
+    [
+      isAdmin,
+      customOverrides,
+      partyCustomOverrides,
+      autoCreateMissingTasks,
+      applyTreeAndUpdate,
+      applyPartyTreeAndUpdate,
+      notify,
+    ]
   );
 
   const handleChangeUnitOverride = useCallback(
@@ -1057,18 +1370,77 @@ export default function App() {
     [isAdmin, currentAdmin, customOverrides, applyTreeAndUpdate, autoCreateMissingTasks, notify]
   );
 
+  const handleChangePartyUnitOverride = useCallback(
+    (unitName: string, folderId: string) => {
+      if (!isAdmin || !currentAdmin) return;
+      const next = { ...partyCustomOverrides };
+      if (folderId) {
+        next[unitName] = folderId;
+      } else {
+        delete next[unitName];
+      }
+      setPartyCustomOverrides(next);
+      try {
+        localStorage.setItem(KHOA_PARTY_DRIVE_OVERRIDES, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      if (lastPartyTreeRef.current) {
+        applyPartyTreeAndUpdate(
+          lastPartyTreeRef.current,
+          tasksRef.current,
+          next,
+          autoCreateMissingTasks
+        );
+      } else {
+        const adminUid = currentAdmin.uid || currentAdmin.id;
+        void saveFirestorePartyDriveState(adminUid, { customOverrides: next })
+          .then((savedIso) => {
+            if (savedIso) setSavedAt(savedIso);
+            setSyncError(null);
+          })
+          .catch((err) => {
+            const msg = formatFirestoreSyncError(err);
+            setSyncError(msg);
+            notify(msg);
+          });
+      }
+    },
+    [
+      isAdmin,
+      currentAdmin,
+      partyCustomOverrides,
+      applyPartyTreeAndUpdate,
+      autoCreateMissingTasks,
+      notify,
+    ]
+  );
+
   const handleAddTask = useCallback(
     (newTask: Task) => {
       if (!canEditTasks) return;
-      const nextTasks = [chuanNgayNV(newTask), ...tasksRef.current];
+      let nextTasks = [chuanNgayNV(newTask), ...tasksRef.current];
+      let persistedViaDrive = false;
       if (isAdmin && lastTreeRef.current) {
-        applyTreeAndUpdate(
+        const res = applyTreeAndUpdate(
           lastTreeRef.current,
           nextTasks,
           customOverrides,
           autoCreateMissingTasks
         );
-      } else {
+        nextTasks = res.updatedTasks;
+        persistedViaDrive = true;
+      }
+      if (isAdmin && lastPartyTreeRef.current) {
+        applyPartyTreeAndUpdate(
+          lastPartyTreeRef.current,
+          nextTasks,
+          partyCustomOverrides,
+          autoCreateMissingTasks
+        );
+        persistedViaDrive = true;
+      }
+      if (!persistedViaDrive) {
         persistTasks(nextTasks);
       }
       notify(`Đã thêm nhiệm vụ ${newTask.ma}.`);
@@ -1077,7 +1449,9 @@ export default function App() {
       canEditTasks,
       isAdmin,
       applyTreeAndUpdate,
+      applyPartyTreeAndUpdate,
       customOverrides,
+      partyCustomOverrides,
       autoCreateMissingTasks,
       persistTasks,
       notify,
@@ -1105,7 +1479,14 @@ export default function App() {
         capNhat: file.modifiedTime || nowISO,
       };
       const nextTasks = [created, ...tasksRef.current];
-      if (lastTreeRef.current) {
+      if (driveScope === 'party' && lastPartyTreeRef.current) {
+        applyPartyTreeAndUpdate(
+          lastPartyTreeRef.current,
+          nextTasks,
+          partyCustomOverrides,
+          autoCreateMissingTasks
+        );
+      } else if (lastTreeRef.current) {
         applyTreeAndUpdate(
           lastTreeRef.current,
           nextTasks,
@@ -1117,7 +1498,17 @@ export default function App() {
       }
       notify(`Đã tạo và liên kết nhiệm vụ ${file.extractedCode}.`);
     },
-    [isAdmin, applyTreeAndUpdate, customOverrides, autoCreateMissingTasks, persistTasks, notify]
+    [
+      isAdmin,
+      driveScope,
+      applyTreeAndUpdate,
+      applyPartyTreeAndUpdate,
+      customOverrides,
+      partyCustomOverrides,
+      autoCreateMissingTasks,
+      persistTasks,
+      notify,
+    ]
   );
 
   const handleUpdateTask = useCallback(
@@ -1187,65 +1578,131 @@ export default function App() {
       const hasAffectedDriveFiles = scannedFiles.some(
         (f) => f.matchedTaskId && idSet.has(f.matchedTaskId)
       );
+      const hasAffectedPartyDriveFiles = partyScannedFiles.some(
+        (f) => f.matchedTaskId && idSet.has(f.matchedTaskId)
+      );
 
-      if (hasAffectedDriveFiles) {
-        const nextScannedFiles: DriveScannedFile[] = scannedFiles.map((f) =>
-          f.matchedTaskId && idSet.has(f.matchedTaskId)
-            ? {
-                ...f,
-                status: 'unmatched',
-                matchedTaskId: undefined,
-                matchedTaskMa: undefined,
-              }
-            : f
-        );
-        const matchedCountByFolder = new Map<string, number>();
-        for (const sf of nextScannedFiles) {
-          if (sf.status === 'matched') {
-            matchedCountByFolder.set(
-              sf.folderId,
-              (matchedCountByFolder.get(sf.folderId) || 0) + 1
-            );
-          }
-        }
-        const nextMappings = driveMappings.map((m) => ({
-          ...m,
-          matchedCount: m.folderId ? matchedCountByFolder.get(m.folderId) || 0 : 0,
-        }));
-        const nextMatchedFiles = nextScannedFiles.filter((f) => f.status === 'matched').length;
-        const nextSummary = driveSummary
-          ? {
-              ...driveSummary,
-              matchedFiles: nextMatchedFiles,
-              unmatchedFiles: nextScannedFiles.length - nextMatchedFiles,
-            }
-          : null;
-
-        setScannedFiles(nextScannedFiles);
-        setDriveMappings(nextMappings);
-        setDriveSummary(nextSummary);
+      if (hasAffectedDriveFiles || hasAffectedPartyDriveFiles) {
+        const adminUid = currentAdmin.uid || currentAdmin.id;
         setTasks(nextTasks);
 
-        const adminUid = currentAdmin.uid || currentAdmin.id;
-        void saveFirestoreDriveState(adminUid, {
-          driveUrl,
-          customOverrides,
-          discoveredFolders,
-          driveMappings: nextMappings,
-          scannedFiles: nextScannedFiles,
-          driveSummary: nextSummary,
-          tasks: nextTasks,
-          vanban: vanbanListRef.current,
-        })
-          .then((savedIso) => {
-            if (savedIso) setSavedAt(savedIso);
-            setSyncError(null);
+        if (hasAffectedDriveFiles) {
+          const nextScannedFiles: DriveScannedFile[] = scannedFiles.map((f) =>
+            f.matchedTaskId && idSet.has(f.matchedTaskId)
+              ? {
+                  ...f,
+                  status: 'unmatched',
+                  matchedTaskId: undefined,
+                  matchedTaskMa: undefined,
+                }
+              : f
+          );
+          const matchedCountByFolder = new Map<string, number>();
+          for (const sf of nextScannedFiles) {
+            if (sf.status === 'matched') {
+              matchedCountByFolder.set(
+                sf.folderId,
+                (matchedCountByFolder.get(sf.folderId) || 0) + 1
+              );
+            }
+          }
+          const nextMappings = driveMappings.map((m) => ({
+            ...m,
+            matchedCount: m.folderId ? matchedCountByFolder.get(m.folderId) || 0 : 0,
+          }));
+          const nextMatchedFiles = nextScannedFiles.filter((f) => f.status === 'matched').length;
+          const nextSummary = driveSummary
+            ? {
+                ...driveSummary,
+                matchedFiles: nextMatchedFiles,
+                unmatchedFiles: nextScannedFiles.length - nextMatchedFiles,
+              }
+            : null;
+
+          setScannedFiles(nextScannedFiles);
+          setDriveMappings(nextMappings);
+          setDriveSummary(nextSummary);
+
+          void saveFirestoreDriveState(adminUid, {
+            driveUrl,
+            customOverrides,
+            discoveredFolders,
+            driveMappings: nextMappings,
+            scannedFiles: nextScannedFiles,
+            driveSummary: nextSummary,
+            tasks: nextTasks,
+            vanban: vanbanListRef.current,
           })
-          .catch((err) => {
-            const msg = formatFirestoreSyncError(err);
-            setSyncError(msg);
-            notify(msg);
-          });
+            .then((savedIso) => {
+              if (savedIso) setSavedAt(savedIso);
+              setSyncError(null);
+            })
+            .catch((err) => {
+              const msg = formatFirestoreSyncError(err);
+              setSyncError(msg);
+              notify(msg);
+            });
+        }
+
+        if (hasAffectedPartyDriveFiles) {
+          const nextPartyScannedFiles: DriveScannedFile[] = partyScannedFiles.map((f) =>
+            f.matchedTaskId && idSet.has(f.matchedTaskId)
+              ? {
+                  ...f,
+                  status: 'unmatched',
+                  matchedTaskId: undefined,
+                  matchedTaskMa: undefined,
+                }
+              : f
+          );
+          const matchedCountByFolder = new Map<string, number>();
+          for (const sf of nextPartyScannedFiles) {
+            if (sf.status === 'matched') {
+              matchedCountByFolder.set(
+                sf.folderId,
+                (matchedCountByFolder.get(sf.folderId) || 0) + 1
+              );
+            }
+          }
+          const nextPartyMappings = partyDriveMappings.map((m) => ({
+            ...m,
+            matchedCount: m.folderId ? matchedCountByFolder.get(m.folderId) || 0 : 0,
+          }));
+          const nextMatchedFiles = nextPartyScannedFiles.filter(
+            (f) => f.status === 'matched'
+          ).length;
+          const nextPartySummary = partyDriveSummary
+            ? {
+                ...partyDriveSummary,
+                matchedFiles: nextMatchedFiles,
+                unmatchedFiles: nextPartyScannedFiles.length - nextMatchedFiles,
+              }
+            : null;
+
+          setPartyScannedFiles(nextPartyScannedFiles);
+          setPartyDriveMappings(nextPartyMappings);
+          setPartyDriveSummary(nextPartySummary);
+
+          void saveFirestorePartyDriveState(adminUid, {
+            driveUrl: partyDriveUrl,
+            customOverrides: partyCustomOverrides,
+            discoveredFolders: partyDiscoveredFolders,
+            driveMappings: nextPartyMappings,
+            scannedFiles: nextPartyScannedFiles,
+            driveSummary: nextPartySummary,
+            tasks: nextTasks,
+            vanban: vanbanListRef.current,
+          })
+            .then((savedIso) => {
+              if (savedIso) setSavedAt(savedIso);
+              setSyncError(null);
+            })
+            .catch((err) => {
+              const msg = formatFirestoreSyncError(err);
+              setSyncError(msg);
+              notify(msg);
+            });
+        }
       } else {
         persistTasks(nextTasks);
       }
@@ -1267,6 +1724,12 @@ export default function App() {
       driveUrl,
       customOverrides,
       discoveredFolders,
+      partyScannedFiles,
+      partyDriveMappings,
+      partyDriveSummary,
+      partyDriveUrl,
+      partyCustomOverrides,
+      partyDiscoveredFolders,
       persistTasks,
       notify,
     ]
@@ -1290,10 +1753,15 @@ export default function App() {
     vanbanListRef.current = [];
     setSavedAt('');
     setBaseCommuneData(createDefaultCommuneDataset());
+    setBasePartyOrgData(createDefaultPartyOrgDataset());
     setDiscoveredFolders([]);
     setDriveMappings([]);
     setScannedFiles([]);
     setDriveSummary(null);
+    setPartyDiscoveredFolders([]);
+    setPartyDriveMappings([]);
+    setPartyScannedFiles([]);
+    setPartyDriveSummary(null);
     setSocioEconomic(createDefaultSocioEconomicDataset());
     setSelectedTaskId(null);
     setViewingDocTaskId(null);
@@ -1306,6 +1774,7 @@ export default function App() {
     setSyncError(null);
     seededRef.current = false;
     lastTreeRef.current = null;
+    lastPartyTreeRef.current = null;
     analysisCacheRef.current = {};
     analysisErrorsRef.current = {};
     notify('Đã đăng xuất khỏi hệ thống.');
@@ -1323,10 +1792,9 @@ export default function App() {
 
   const handleSaveSocioEconomic = useCallback(
     async (next: SocioEconomicDataset) => {
-      if (!isAdmin || !currentAdmin) return;
-      const adminUid = currentAdmin.uid || currentAdmin.id;
+      if (!canEditTasks || !currentAdmin || !taskWriter) return;
       try {
-        const res = await saveFirestoreSocioEconomic(adminUid, next);
+        const res = await saveFirestoreSocioEconomic(taskWriter, next);
         setSocioEconomic(normalizeSocioEconomicDataset(res.socioEconomic));
         if (res.luuLuc) setSavedAt(res.luuLuc);
         setSyncError(null);
@@ -1336,7 +1804,7 @@ export default function App() {
         throw new Error(msg);
       }
     },
-    [isAdmin, currentAdmin]
+    [canEditTasks, currentAdmin, taskWriter]
   );
 
   const handleJumpToList = useCallback(
@@ -1443,7 +1911,7 @@ export default function App() {
                     : loadError || syncError
                       ? 'Mất đồng bộ Firebase'
                       : loaded
-                        ? driveSummary
+                        ? driveSummary || partyDriveSummary
                           ? `Đã đồng bộ Firebase & Drive${formattedSavedTime}`
                           : tasks.length
                             ? `Đã đồng bộ Firebase${formattedSavedTime}`
@@ -1522,6 +1990,16 @@ export default function App() {
               type="button"
               className="tab"
               role="tab"
+              data-tab="to-chuc-dang"
+              aria-selected={activeTab === 'to-chuc-dang'}
+              onClick={() => switchTab('to-chuc-dang')}
+            >
+              Chỉ số tổ chức cơ sở Đảng
+            </button>
+            <button
+              type="button"
+              className="tab"
+              role="tab"
               data-tab="chi-tieu-ktxh"
               aria-selected={activeTab === 'chi-tieu-ktxh'}
               onClick={() => switchTab('chi-tieu-ktxh')}
@@ -1539,8 +2017,10 @@ export default function App() {
                 onClick={() => switchTab('lien-ket-drive')}
               >
                 Liên kết Drive
-                {driveSummary ? (
-                  <span className="dem num">{driveSummary.matchedFiles}</span>
+                {driveSummary || partyDriveSummary ? (
+                  <span className="dem num">
+                    {(driveSummary?.matchedFiles || 0) + (partyDriveSummary?.matchedFiles || 0)}
+                  </span>
                 ) : null}
               </button>
             )}
@@ -1576,6 +2056,7 @@ export default function App() {
             pendingEmail={authUser?.email || null}
             currentUser={null}
             unitNames={unitNames}
+            partyUnitNames={PARTY_ORG_NAMES}
             onGoogleLogin={handleAppGoogleLogin}
             onPhoneAccess={handlePhoneAccess}
             onLogout={handleAdminLogout}
@@ -1630,8 +2111,32 @@ export default function App() {
               <CommuneRankingTab
                 data={liveCommuneData}
                 deepLinkXa={deepLinkXa}
-                driveMappings={driveMappings}
+                driveMappings={effectiveDriveMappings}
+                scannedFiles={scannedFiles}
                 tasks={tasks}
+                driveRootUrl={driveUrl}
+                canSyncDrive={isAdmin && hasDriveToken}
+                isSyncingDrive={isSyncingDrive}
+                onSyncDriveNow={() => void runDriveSync(undefined, false)}
+              />
+            )}
+
+            {activeTab === 'to-chuc-dang' && (
+              <CommuneRankingTab
+                sectionId="tab-to-chuc-dang"
+                title="Chỉ số hoàn thành nhiệm vụ của các tổ chức cơ sở Đảng"
+                unitColumnLabel="Tổ chức cơ sở Đảng"
+                searchPlaceholder="Tìm chi bộ, đảng bộ..."
+                emptyMessage="Chưa có dữ liệu tổ chức cơ sở Đảng."
+                data={livePartyOrgData}
+                deepLinkXa={deepLinkXa}
+                driveMappings={effectivePartyDriveMappings}
+                scannedFiles={partyScannedFiles}
+                tasks={tasks}
+                driveRootUrl={partyDriveUrl}
+                canSyncDrive={isAdmin && hasDriveToken}
+                isSyncingDrive={isSyncingPartyDrive}
+                onSyncDriveNow={() => void runPartyDriveSync(undefined, false)}
               />
             )}
 
@@ -1639,7 +2144,7 @@ export default function App() {
               <SocioEconomicTab
                 dataset={socioEconomic}
                 loaded={loaded}
-                canEdit={isAdmin}
+                canEdit={canEditTasks}
                 onSaveDataset={handleSaveSocioEconomic}
                 onNotify={notify}
               />
@@ -1647,14 +2152,22 @@ export default function App() {
 
             {activeTab === 'lien-ket-drive' && isAdmin && (
               <DriveSyncTab
-                driveUrl={driveUrl}
-                onChangeDriveUrl={handleChangeDriveUrl}
-                onResetDriveUrl={handleResetDriveUrl}
+                scope={driveScope}
+                onChangeScope={setDriveScope}
+                communeUnitCount={unitNames.length}
+                partyUnitCount={PARTY_ORG_NAMES.length}
+                driveUrl={driveScope === 'party' ? partyDriveUrl : driveUrl}
+                onChangeDriveUrl={
+                  driveScope === 'party' ? handleChangePartyDriveUrl : handleChangeDriveUrl
+                }
+                onResetDriveUrl={
+                  driveScope === 'party' ? handleResetPartyDriveUrl : handleResetDriveUrl
+                }
                 user={authUser}
                 hasToken={hasDriveToken}
                 isLoggingIn={isLoggingIn}
-                isSyncing={isSyncingDrive}
-                syncError={driveSyncError}
+                isSyncing={driveScope === 'party' ? isSyncingPartyDrive : isSyncingDrive}
+                syncError={driveScope === 'party' ? partySyncError : driveSyncError}
                 autoSyncEnabled={autoSyncEnabled}
                 onToggleAutoSync={handleToggleAutoSync}
                 autoCreateMissingTasks={autoCreateMissingTasks}
@@ -1665,16 +2178,30 @@ export default function App() {
                 analyzingFileId={analyzingFileId}
                 onSignIn={handleGoogleSignIn}
                 onSignOut={handleGoogleSignOut}
-                onSyncNow={() => void runDriveSync(undefined, false)}
+                onSyncNow={() =>
+                  void (driveScope === 'party'
+                    ? runPartyDriveSync(undefined, false)
+                    : runDriveSync(undefined, false))
+                }
                 onAnalyzeAllDocs={() => void handleAnalyzeAllDocs()}
                 onAnalyzeSingleFile={(file) => void handleAnalyzeSingleFile(file)}
-                unitNames={unitNames}
-                discoveredFolders={discoveredFolders}
-                customOverrides={customOverrides}
-                onChangeUnitOverride={handleChangeUnitOverride}
-                mappings={driveMappings}
-                scannedFiles={scannedFiles}
-                summary={driveSummary}
+                unitNames={driveScope === 'party' ? PARTY_ORG_NAMES : unitNames}
+                discoveredFolders={
+                  driveScope === 'party' ? partyDiscoveredFolders : discoveredFolders
+                }
+                customOverrides={
+                  driveScope === 'party' ? partyCustomOverrides : customOverrides
+                }
+                onChangeUnitOverride={
+                  driveScope === 'party'
+                    ? handleChangePartyUnitOverride
+                    : handleChangeUnitOverride
+                }
+                mappings={
+                  driveScope === 'party' ? effectivePartyDriveMappings : effectiveDriveMappings
+                }
+                scannedFiles={driveScope === 'party' ? partyScannedFiles : scannedFiles}
+                summary={driveScope === 'party' ? partyDriveSummary : driveSummary}
                 tasks={tasks}
                 onSelectTask={setSelectedTaskId}
                 onCreateTaskFromFile={handleCreateTaskFromFile}
@@ -1688,6 +2215,7 @@ export default function App() {
                 pendingEmail={authUser?.email || null}
                 currentUser={currentAdmin}
                 unitNames={unitNames}
+                partyUnitNames={PARTY_ORG_NAMES}
                 onGoogleLogin={handleAppGoogleLogin}
                 onPhoneAccess={handlePhoneAccess}
                 onLogout={handleAdminLogout}
@@ -1710,12 +2238,16 @@ export default function App() {
         <>
           <TaskDetailModal
             task={selectedTask}
+            vanbanMap={vanbanMap}
             adminUid={currentAdmin.uid || currentAdmin.id}
             writer={taskWriter}
             canEdit={canEditTasks}
             canDelete={isAdmin}
             hasDriveToken={hasDriveToken}
             unitNames={unitNames}
+            partyUnitNames={PARTY_ORG_NAMES}
+            driveMappings={effectiveDriveMappings}
+            partyDriveMappings={effectivePartyDriveMappings}
             externalKetQuaDraft={externalKetQuaDraft}
             onClose={() => setSelectedTaskId(null)}
             onUpdateTask={handleUpdateTask}
@@ -1743,6 +2275,8 @@ export default function App() {
               adminUid={currentAdmin.uid || currentAdmin.id}
               writer={taskWriter}
               unitNames={unitNames}
+              partyUnitNames={PARTY_ORG_NAMES}
+              tasks={tasks}
               onClose={() => setAddTaskOpen(false)}
               onSave={handleAddTask}
               onPreviewFile={(file, ctx) => {
@@ -1754,6 +2288,7 @@ export default function App() {
           )}
           <AssignmentDocViewerModal
             task={viewingDocTask}
+            vanbanMap={vanbanMap}
             docKind={viewingDocKind}
             localDoc={previewLocalDoc}
             viewerKey={currentAdmin.authMethod === 'phone' ? currentAdmin.viewerKey : undefined}

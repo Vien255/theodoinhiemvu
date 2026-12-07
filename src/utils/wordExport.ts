@@ -49,6 +49,8 @@ export function moTaLoc(filters: ListFilters): string {
     canchuy: 'quá hạn và sắp đến hạn',
     tronghan: 'trong hạn',
     xong: 'đã hoàn thành',
+    dunghan: 'hoàn thành đúng hạn',
+    trehan: 'hoàn thành trễ hạn',
     khonghan: 'chưa có hạn cụ thể',
   };
 
@@ -153,7 +155,7 @@ export async function exportWordReport(ds: Task[], filters: ListFilters): Promis
 
   const theThuc = new Table({
     width: { size: 14854, type: WidthType.DXA },
-    columnWidths: [5200, 9654],
+    columnWidths: [5200, 4854, 4800],
     layout: TableLayoutType.FIXED,
     borders: { ...khongVien, insideHorizontal: KHONG, insideVertical: KHONG },
     rows: [
@@ -163,25 +165,30 @@ export async function exportWordReport(ds: Task[], filters: ListFilters): Promis
             width: { size: 5200, type: WidthType.DXA },
             borders: khongVien,
             children: [
-              doan(chu('TỈNH ỦY QUẢNG TRỊ'), { can: GIUA, sau: 0 }),
+              doan(chu('ĐẢNG BỘ XÃ HƯỚNG LẬP'), { can: GIUA, sau: 0 }),
               doan(chu('VĂN PHÒNG', { dam: true }), { can: GIUA, sau: 0 }),
               doan(chu('*'), { can: GIUA, sau: 0 }),
             ],
           }),
           new TableCell({
-            width: { size: 9654, type: WidthType.DXA },
+            width: { size: 4854, type: WidthType.DXA },
+            borders: khongVien,
+            children: [doan(chu(''), { sau: 0 })],
+          }),
+          new TableCell({
+            width: { size: 4800, type: WidthType.DXA },
             borders: khongVien,
             children: [
               doan(chu('ĐẢNG CỘNG SẢN VIỆT NAM', { dam: true, gach: true }), {
-                can: AlignmentType.RIGHT,
-                sau: 60,
+                can: GIUA,
+                sau: 40,
               }),
               doan(
                 chu(
-                  `Quảng Trị, ngày ${p2(homNay.getDate())} tháng ${p2(homNay.getMonth() + 1)} năm ${homNay.getFullYear()}`,
+                  `Hướng Lập, ngày ${p2(homNay.getDate())} tháng ${p2(homNay.getMonth() + 1)} năm ${homNay.getFullYear()}`,
                   { nghieng: true }
                 ),
-                { can: AlignmentType.RIGHT, sau: 0 }
+                { can: GIUA, sau: 0 }
               ),
             ],
           }),
@@ -317,7 +324,7 @@ export async function exportWordReport(ds: Task[], filters: ListFilters): Promis
     ]);
 
   const doc = new Document({
-    creator: 'Văn phòng Tỉnh ủy Quảng Trị',
+    creator: 'Văn phòng Đảng ủy xã Hướng Lập',
     title: 'Báo cáo tình hình thực hiện nhiệm vụ',
     styles: { default: { document: { run: { font: F, size: 26 } } } },
     sections: [
@@ -346,13 +353,15 @@ export async function exportWordReport(ds: Task[], filters: ListFilters): Promis
           theThuc,
           doan(chu('BÁO CÁO', { dam: true, co: 30 }), { can: GIUA, truoc: 300, sau: 0 }),
           doan(
-            chu('tình hình thực hiện nhiệm vụ do đồng chí Bí thư Tỉnh ủy, Thường trực Tỉnh ủy,', {
-              dam: true,
-              co: 28,
-            }),
+            chu(
+              'tình hình thực hiện nhiệm vụ do đồng chí Ban Thường vụ Tỉnh ủy, Bí thư Đảng uỷ, Phó Bí thư Đảng uỷ giao',
+              {
+                dam: true,
+                co: 26,
+              }
+            ),
             { can: GIUA, sau: 0 }
           ),
-          doan(chu('Ban Thường vụ Tỉnh ủy giao', { dam: true, co: 28 }), { can: GIUA, sau: 0 }),
           doan(chu(`(${moTaLoc(filters)}; số liệu tính đến ngày ${ngayVN(isoHomNay())})`, { nghieng: true }), {
             can: GIUA,
             sau: 0,

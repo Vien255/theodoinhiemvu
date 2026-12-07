@@ -11,6 +11,12 @@ import type {
   UnitDriveMapping,
 } from '../types/mission';
 import {
+  COLLECTIVE_FRONT_MASS_ORG_UNIT,
+  COLLECTIVE_PARTY_ADVISORY_UNIT,
+  COLLECTIVE_PARTY_ORG_UNIT,
+  FRONT_MASS_ORG_UNIT_NAMES,
+  PARTY_ADVISORY_UNIT_NAMES,
+  PARTY_ORG_NAMES,
   boDau,
   diffDaysISO,
   hopLeISO,
@@ -24,6 +30,9 @@ import {
 export const DEFAULT_DRIVE_FOLDER_URL =
   'https://drive.google.com/drive/folders/1smkgJn6tyCEofjvdfMqsdm7R31PlaU6a?usp=sharing';
 export const DEFAULT_DRIVE_FOLDER_ID = '1smkgJn6tyCEofjvdfMqsdm7R31PlaU6a';
+export const DEFAULT_PARTY_DRIVE_FOLDER_URL =
+  'https://drive.google.com/drive/folders/1HWr8qSxxRLW1f9H26xJL7dX0FCeLWAHo?usp=sharing';
+export const DEFAULT_PARTY_DRIVE_FOLDER_ID = '1HWr8qSxxRLW1f9H26xJL7dX0FCeLWAHo';
 
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
@@ -212,15 +221,29 @@ export async function analyzeDriveFileWithAI(options: {
   };
 }
 
-export function extractDriveFolderId(urlOrId: string): string {
+export function extractDriveFolderId(
+  urlOrId: string,
+  fallbackId = DEFAULT_DRIVE_FOLDER_ID
+): string {
   const trimmed = String(urlOrId || '').trim();
-  if (!trimmed) return DEFAULT_DRIVE_FOLDER_ID;
+  if (!trimmed) return fallbackId;
   const folderMatch = /\/folders\/([a-zA-Z0-9_-]+)/.exec(trimmed);
   if (folderMatch) return folderMatch[1];
   const idParamMatch = /[?&]id=([a-zA-Z0-9_-]+)/.exec(trimmed);
   if (idParamMatch) return idParamMatch[1];
   if (/^[a-zA-Z0-9_-]{10,}$/.test(trimmed)) return trimmed;
-  return DEFAULT_DRIVE_FOLDER_ID;
+  return fallbackId;
+}
+
+export function parseDriveFolderOverride(raw?: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  const folderMatch = /\/folders\/([a-zA-Z0-9_-]+)/.exec(trimmed);
+  if (folderMatch) return folderMatch[1];
+  const idParamMatch = /[?&]id=([a-zA-Z0-9_-]+)/.exec(trimmed);
+  if (idParamMatch) return idParamMatch[1];
+  if (/^[a-zA-Z0-9_-]{10,}$/.test(trimmed)) return trimmed;
+  return '';
 }
 
 export function buildDriveFolderUrl(folderId: string): string {
@@ -318,11 +341,49 @@ export interface DriveFolderTreeResult {
   rootDirectFiles: RawDriveFile[];
 }
 
+async function collectFolderFilesRecursive(
+  accessToken: string,
+  startFolderId: string,
+  rootFolderId?: string
+): Promise<RawDriveFile[]> {
+  const collected: RawDriveFile[] = [];
+  const visited = new Set<string>(rootFolderId ? [rootFolderId, startFolderId] : [startFolderId]);
+  const queue: Array<{ id: string; depth: number }> = [{ id: startFolderId, depth: 0 }];
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const children = await listFolderChildren(accessToken, current.id);
+    for (const child of children) {
+      if (child.mimeType === FOLDER_MIME) {
+        if (current.depth < 3 && !visited.has(child.id)) {
+          visited.add(child.id);
+          queue.push({ id: child.id, depth: current.depth + 1 });
+        }
+      } else if (
+        child.mimeType === SHORTCUT_MIME &&
+        child.shortcutDetails?.targetId &&
+        child.shortcutDetails?.targetMimeType === FOLDER_MIME
+      ) {
+        if (current.depth < 3 && !visited.has(child.shortcutDetails.targetId)) {
+          visited.add(child.shortcutDetails.targetId);
+          queue.push({ id: child.shortcutDetails.targetId, depth: current.depth + 1 });
+        }
+      } else {
+        collected.push(child);
+      }
+    }
+  }
+
+  return collected;
+}
+
 export async function fetchDriveFolderTree(
   accessToken: string,
-  rawFolderIdOrUrl: string
+  rawFolderIdOrUrl: string,
+  customOverrides: Record<string, string> = {},
+  fallbackFolderId = DEFAULT_DRIVE_FOLDER_ID
 ): Promise<DriveFolderTreeResult> {
-  const targetId = extractDriveFolderId(rawFolderIdOrUrl);
+  const targetId = extractDriveFolderId(rawFolderIdOrUrl, fallbackFolderId);
   const rootFolder = await resolveTargetFolder(accessToken, targetId);
   const rootChildren = await listFolderChildren(accessToken, rootFolder.id);
 
@@ -359,35 +420,31 @@ export async function fetchDriveFolderTree(
 
   for (const sub of folderEntries) {
     unitSubfolders.push(sub);
-    const collected: RawDriveFile[] = [];
-    const visited = new Set<string>([rootFolder.id, sub.id]);
-    const queue: Array<{ id: string; depth: number }> = [{ id: sub.id, depth: 0 }];
+    filesByTopFolderId[sub.id] = await collectFolderFilesRecursive(
+      accessToken,
+      sub.id,
+      rootFolder.id
+    );
+  }
 
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      const children = await listFolderChildren(accessToken, current.id);
-      for (const child of children) {
-        if (child.mimeType === FOLDER_MIME) {
-          if (current.depth < 3 && !visited.has(child.id)) {
-            visited.add(child.id);
-            queue.push({ id: child.id, depth: current.depth + 1 });
-          }
-        } else if (
-          child.mimeType === SHORTCUT_MIME &&
-          child.shortcutDetails?.targetId &&
-          child.shortcutDetails?.targetMimeType === FOLDER_MIME
-        ) {
-          if (current.depth < 3 && !visited.has(child.shortcutDetails.targetId)) {
-            visited.add(child.shortcutDetails.targetId);
-            queue.push({ id: child.shortcutDetails.targetId, depth: current.depth + 1 });
-          }
-        } else {
-          collected.push(child);
-        }
-      }
+  // Also scan any unit-specific Drive folder links outside the root folder
+  const seenFolderIds = new Set(unitSubfolders.map((f) => f.id));
+  for (const rawOverride of Object.values(customOverrides)) {
+    const overrideId = parseDriveFolderOverride(rawOverride);
+    if (!overrideId || overrideId === rootFolder.id || seenFolderIds.has(overrideId)) continue;
+    try {
+      const folderMeta = await resolveTargetFolder(accessToken, overrideId);
+      if (seenFolderIds.has(folderMeta.id)) continue;
+      seenFolderIds.add(folderMeta.id);
+      unitSubfolders.push(folderMeta);
+      filesByTopFolderId[folderMeta.id] = await collectFolderFilesRecursive(
+        accessToken,
+        folderMeta.id,
+        rootFolder.id
+      );
+    } catch {
+      // Skip inaccessible custom unit folder without breaking overall sync
     }
-
-    filesByTopFolderId[sub.id] = collected;
   }
 
   return {
@@ -422,8 +479,151 @@ const UNIT_ALIASES: Record<string, string[]> = {
     'mat tran to quoc',
     'mat tran xa',
   ],
+  'doan tncs ho chi minh xa': [
+    'doan tncs ho chi minh',
+    'doan tncs',
+    'doan thanh nien xa',
+    'doan thanh nien',
+    'doan xa',
+    'bch doan xa',
+  ],
+  'hoi phu nu': [
+    'hoi lien hiep phu nu',
+    'hoi lhpn',
+    'phu nu xa',
+    'phu nu',
+    'lhpn',
+  ],
+  'hoi cuu chien binh': [
+    'cuu chien binh',
+    'hoi ccb',
+    'ccb xa',
+    'ccb',
+  ],
+  'hoi nong dan': [
+    'nong dan xa',
+    'nong dan',
+    'hoi nd',
+    'hnd',
+  ],
   'van phong dang uy': ['vp dang uy', 'van phong du', 'vpdu'],
   'ban xay dung dang': ['xay dung dang', 'bxdd'],
+  // 18 Tổ chức cơ sở Đảng
+  'chi bo thon a xoc cha ly': [
+    'thon a xoc cha ly',
+    'a xoc cha ly',
+    'chi bo a xoc cha ly',
+    'chi bo thon a xoc',
+    'a xoc',
+  ],
+  'chi bo thon cuoi tri': [
+    'thon cuoi tri',
+    'cuoi tri',
+    'chi bo cuoi tri',
+    'chi bo thon cuoi',
+  ],
+  'chi bo thon ta rung': [
+    'thon ta rung',
+    'ta rung',
+    'chi bo ta rung',
+  ],
+  'chi bo thon cu bai': [
+    'thon cu bai',
+    'cu bai',
+    'chi bo cu bai',
+  ],
+  'chi bo truong mam non huong lap': [
+    'truong mam non huong lap',
+    'mam non huong lap',
+    'mn huong lap',
+    'chi bo mam non',
+  ],
+  'chi bo truong tieu hoc va thcs huong viet': [
+    'truong tieu hoc va thcs huong viet',
+    'tieu hoc va thcs huong viet',
+    'th va thcs huong viet',
+    'th thcs huong viet',
+    'truong huong viet',
+    'huong viet',
+  ],
+  'chi bo truong ptdt ban tru tieu hoc va thcs huong lap': [
+    'truong ptdt ban tru tieu hoc va thcs huong lap',
+    'ptdt ban tru tieu hoc va thcs huong lap',
+    'ptdtbt tieu hoc va thcs huong lap',
+    'ptdtbt th va thcs huong lap',
+    'ptdt bt th va thcs huong lap',
+    'ptdtbt th thcs huong lap',
+    'ptdtbt huong lap',
+    'ban tru huong lap',
+    'tieu hoc va thcs huong lap',
+  ],
+  'chi bo van phong dang uy': [
+    'van phong dang uy',
+    'vp dang uy',
+    'vpdu',
+  ],
+  'chi bo ban xay dung dang': [
+    'ban xay dung dang',
+    'xay dung dang',
+    'bxdd',
+  ],
+  'chi bo quan su': [
+    'chi bo quan su xa',
+    'quan su xa',
+    'ban chqs',
+    'chqs xa',
+    'quan su',
+  ],
+  'chi bo uy ban kiem tra dang uy': [
+    'uy ban kiem tra dang uy',
+    'ubkt dang uy',
+    'uy ban kiem tra',
+    'ubkt',
+  ],
+  'chi bo uy ban mttq viet nam xa': [
+    'uy ban mttq viet nam xa',
+    'mttq viet nam xa',
+    'uy ban mttq',
+    'mttq xa',
+    'mttq',
+    'mat tran to quoc',
+  ],
+  'chi bo hoi dong nhan dan xa': [
+    'hoi dong nhan dan xa',
+    'hoi dong nhan dan',
+    'hdnd xa',
+    'hdnd',
+  ],
+  'chi bo phong van hoa xa hoi': [
+    'phong van hoa xa hoi',
+    'van hoa xa hoi',
+    'phong vh xh',
+    'vh xh',
+    'vhxh',
+  ],
+  'chi bo phong kinh te': [
+    'phong kinh te',
+    'kinh te',
+  ],
+  'chi bo tram y te': [
+    'tram y te xa',
+    'tram y te',
+    'y te xa',
+    'tyt',
+  ],
+  'dang bo cong an xa': [
+    'chi bo cong an xa',
+    'dang bo cong an',
+    'cong an xa',
+    'cong an',
+  ],
+  'chi bo van phong hdnd va ubnd': [
+    'van phong hdnd va ubnd',
+    'van phong hdnd ubnd',
+    'vp hdnd va ubnd',
+    'vp hdnd ubnd',
+    'van phong hdnd',
+  ],
 };
 
 function normUnitText(s: string): string {
@@ -433,12 +633,72 @@ function normUnitText(s: string): string {
     .trim();
 }
 
-function matchesAliasList(candidateNorm: string, targetNorm: string, aliases: string[]): boolean {
-  if (targetNorm === 'van phong dang uy') {
-    if (candidateNorm === 'van phong') return true;
+function stripUnitPrefix(normText: string): string {
+  return normText
+    .replace(/^(?:\d+\s*)+/, '')
+    .replace(/^(?:chi bo|dang bo)\s+/, '')
+    .trim();
+}
+
+function passesMutualExclusionGuard(candidateNorm: string, targetNorm: string): boolean {
+  if (targetNorm === 'van phong dang uy' || targetNorm === 'chi bo van phong dang uy') {
     if (candidateNorm.includes('hdnd') || candidateNorm.includes('ubnd')) return false;
   }
+  if (targetNorm === 'chi bo hoi dong nhan dan xa') {
+    if (candidateNorm.includes('van phong') || candidateNorm.includes('ubnd')) return false;
+  }
+  if (targetNorm === 'chi bo truong mam non huong lap') {
+    if (
+      candidateNorm.includes('tieu hoc') ||
+      candidateNorm.includes('thcs') ||
+      candidateNorm.includes('ptdt')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchesAliasList(candidateNorm: string, targetNorm: string, aliases: string[]): boolean {
+  if (!passesMutualExclusionGuard(candidateNorm, targetNorm)) return false;
+  if (targetNorm === 'van phong dang uy' || targetNorm === 'chi bo van phong dang uy') {
+    if (candidateNorm === 'van phong') return true;
+  }
   return aliases.some((alias) => candidateNorm === alias || candidateNorm.includes(alias));
+}
+
+function scoreUnitFolderMatch(candidateName: string, targetUnitName: string): number {
+  const fn = normUnitText(candidateName);
+  const tn = normUnitText(targetUnitName);
+  if (!fn || !tn || !passesMutualExclusionGuard(fn, tn)) return 0;
+
+  if (fn === tn) return 100;
+
+  const fnCore = stripUnitPrefix(fn);
+  const tnCore = stripUnitPrefix(tn);
+  if (fnCore && tnCore && fnCore === tnCore) return 95;
+
+  const aliases = UNIT_ALIASES[tn] || [];
+  if (aliases.some((a) => fn === a || fnCore === a)) return 90;
+
+  if (fn.includes(tn) || (tn.length >= 8 && tn.includes(fn) && fn.length >= 6)) {
+    return 80;
+  }
+
+  if (
+    fnCore &&
+    tnCore &&
+    ((tnCore.length >= 5 && fnCore.includes(tnCore)) ||
+      (fnCore.length >= 6 && tnCore.includes(fnCore)))
+  ) {
+    return 70;
+  }
+
+  if (matchesAliasList(fn, tn, aliases)) {
+    return 60;
+  }
+
+  return 0;
 }
 
 export function matchUnitToFolder(
@@ -446,34 +706,81 @@ export function matchUnitToFolder(
   subfolders: DriveFolderInfo[],
   customOverrides: Record<string, string> = {}
 ): { folder: DriveFolderInfo | null; matchType: 'auto' | 'manual' | 'unlinked' } {
-  const manualId = customOverrides[unitName];
+  const manualId = parseDriveFolderOverride(customOverrides[unitName]);
   if (manualId) {
     const manualFolder = subfolders.find((f) => f.id === manualId);
     if (manualFolder) return { folder: manualFolder, matchType: 'manual' };
   }
 
-  const targetNorm = normUnitText(unitName);
-  if (!targetNorm) return { folder: null, matchType: 'unlinked' };
-
-  // 1. Exact normalized match
-  const exact = subfolders.find((f) => normUnitText(f.name) === targetNorm);
-  if (exact) return { folder: exact, matchType: 'auto' };
-
-  // 2. Contains / contained match
-  const contains = subfolders.find((f) => {
-    const fn = normUnitText(f.name);
-    return fn.includes(targetNorm) || targetNorm.includes(fn);
-  });
-  if (contains) return { folder: contains, matchType: 'auto' };
-
-  // 3. Alias match
-  const aliases = UNIT_ALIASES[targetNorm] || [];
-  const matchedAlias = subfolders.find((f) =>
-    matchesAliasList(normUnitText(f.name), targetNorm, aliases)
-  );
-  if (matchedAlias) return { folder: matchedAlias, matchType: 'auto' };
+  let bestFolder: DriveFolderInfo | null = null;
+  let bestScore = 0;
+  for (const folder of subfolders) {
+    const score = scoreUnitFolderMatch(folder.name, unitName);
+    if (score > bestScore) {
+      bestScore = score;
+      bestFolder = folder;
+    }
+  }
+  if (bestFolder && bestScore > 0) {
+    return { folder: bestFolder, matchType: 'auto' };
+  }
 
   return { folder: null, matchType: 'unlinked' };
+}
+
+export function buildEffectiveUnitMappings(
+  unitNames: string[],
+  savedMappings: UnitDriveMapping[] = [],
+  customOverrides: Record<string, string> = {},
+  discoveredFolders: DriveFolderInfo[] = []
+): UnitDriveMapping[] {
+  const savedByUnit = new Map<string, UnitDriveMapping>();
+  for (const m of savedMappings) {
+    if (m.unitName) savedByUnit.set(m.unitName, m);
+  }
+  const folderById = new Map<string, DriveFolderInfo>();
+  for (const f of discoveredFolders) {
+    if (f.id) folderById.set(f.id, f);
+  }
+
+  return unitNames.map((unitName) => {
+    const overrideId = parseDriveFolderOverride(customOverrides[unitName]);
+    const saved = savedByUnit.get(unitName);
+
+    if (overrideId) {
+      if (saved && saved.folderId === overrideId) {
+        return {
+          ...saved,
+          matchType: 'manual',
+          folderUrl: saved.folderUrl || buildDriveFolderUrl(overrideId),
+        };
+      }
+      const discovered = folderById.get(overrideId);
+      return {
+        unitName,
+        folderId: overrideId,
+        folderName: discovered?.name || `Thư mục Drive (${unitName})`,
+        folderUrl: discovered?.webViewLink || buildDriveFolderUrl(overrideId),
+        fileCount: 0,
+        matchedCount: 0,
+        matchType: 'manual',
+      };
+    }
+
+    if (saved) {
+      return saved;
+    }
+
+    return {
+      unitName,
+      folderId: '',
+      folderName: '',
+      folderUrl: '',
+      fileCount: 0,
+      matchedCount: 0,
+      matchType: 'unlinked',
+    };
+  });
 }
 
 function normCode(s: string): string {
@@ -646,14 +953,13 @@ export function applyDriveSync({
     if (normalizedCode) {
       const codeMatches = nextTasks.filter((t) => normCode(t.ma) === normalizedCode);
       if (codeMatches.length > 0) {
-        const unitNorm = normUnitText(unitName);
         matchedTask =
           codeMatches.find(
             (t) =>
-              unitNorm &&
-              (normUnitText(t.donVi || '').includes(unitNorm) ||
-                normUnitText(t.phoiHop || '').includes(unitNorm) ||
-                unitNorm.includes(normUnitText(t.donVi || '')))
+              unitName &&
+              [...tachDV(t.donVi), ...tachDV(t.phoiHop)].some((o) =>
+                unitMatchesTaskOwner(o, unitName)
+              )
           ) || codeMatches[0];
       } else if (autoCreateMissingTasks && unitName) {
         const newDeadline =
@@ -957,13 +1263,48 @@ export function applyDriveSync({
   };
 }
 
-function unitNamesMatch(ownerName: string, unitName: string): boolean {
+export function unitNamesMatch(ownerName: string, unitName: string): boolean {
+  const on = normUnitText(ownerName);
+  const un = normUnitText(unitName);
+  if (!on || !un || !passesMutualExclusionGuard(on, un)) return false;
+  if (on === un) return true;
+  const onCore = stripUnitPrefix(on);
+  const unCore = stripUnitPrefix(un);
+  if (onCore && unCore && onCore === unCore) return true;
+  if (on.includes(un) || (un.length >= 8 && un.includes(on) && on.length >= 6)) return true;
+  const aliases = UNIT_ALIASES[un] || [];
+  return matchesAliasList(on, un, aliases);
+}
+
+export function unitMatchesTaskOwner(ownerName: string, unitName: string): boolean {
   const on = normUnitText(ownerName);
   const un = normUnitText(unitName);
   if (!on || !un) return false;
-  if (on === un || on.includes(un) || un.includes(on)) return true;
-  const aliases = UNIT_ALIASES[un] || [];
-  return matchesAliasList(on, un, aliases);
+
+  if (
+    on === normUnitText(COLLECTIVE_PARTY_ORG_UNIT) ||
+    on === 'cac to chuc co so dang'
+  ) {
+    return PARTY_ORG_NAMES.some((p) => normUnitText(p) === un);
+  }
+
+  if (
+    on === normUnitText(COLLECTIVE_PARTY_ADVISORY_UNIT) ||
+    on === 'co quan tham muu giup viec dang uy' ||
+    on === 'co quan tham muu giup viec dang uy xa'
+  ) {
+    return PARTY_ADVISORY_UNIT_NAMES.some((p) => normUnitText(p) === un);
+  }
+
+  if (
+    on === normUnitText(COLLECTIVE_FRONT_MASS_ORG_UNIT) ||
+    on === 'uy ban mttq viet nam va cac to chuc chinh tri xa hoi' ||
+    on === 'mttq va cac to chuc chinh tri xa hoi xa'
+  ) {
+    return FRONT_MASS_ORG_UNIT_NAMES.some((p) => normUnitText(p) === un);
+  }
+
+  return unitNamesMatch(ownerName, unitName);
 }
 
 /**
@@ -991,7 +1332,7 @@ export function computeLiveCommuneDataset(
   const computedRows: CommuneRow[] = baseData.rows.map((baseRow) => {
     const unitTasks = tasks.filter((t) => {
       const owners = [...tachDV(t.donVi), ...tachDV(t.phoiHop)];
-      return owners.some((o) => unitNamesMatch(o, baseRow.xa));
+      return owners.some((o) => unitMatchesTaskOwner(o, baseRow.xa));
     });
 
     if (!unitTasks.length) {

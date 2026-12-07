@@ -653,7 +653,9 @@ export function TaskListTab({
               <div className="xuat-ds">
                 <button type="button" onClick={handleExportWord}>
                   <b>Báo cáo lãnh đạo</b>
-                  <small>Mẫu như hiện nay, dùng để báo cáo đồng chí Bí thư Tỉnh ủy</small>
+                  <small>
+                    Thể thức Đảng bộ xã Hướng Lập (Ban Thường vụ Tỉnh ủy, Bí thư, Phó Bí thư Đảng ủy giao)
+                  </small>
                 </button>
               </div>
             </details>

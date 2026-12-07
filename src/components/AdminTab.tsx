@@ -15,6 +15,7 @@ interface AdminTabProps {
   pendingEmail: string | null;
   currentUser: AdminAccount | null;
   unitNames: string[];
+  partyUnitNames?: string[];
   onGoogleLogin: () => Promise<void>;
   onPhoneAccess: (phone: string) => Promise<void>;
   onLogout: () => Promise<void> | void;
@@ -27,6 +28,7 @@ export function AdminTab({
   pendingEmail,
   currentUser,
   unitNames,
+  partyUnitNames = [],
   onGoogleLogin,
   onPhoneAccess,
   onLogout,
@@ -543,11 +545,22 @@ export function AdminTab({
                     <span>Đơn vị công tác (thông tin hồ sơ)</span>
                     <select value={newUnit} onChange={(e) => setNewUnit(e.target.value)}>
                       <option value="Đảng ủy xã Hướng Lập">Đảng ủy xã Hướng Lập</option>
-                      {unitNames.map((u) => (
-                        <option key={u} value={u}>
-                          {u}
-                        </option>
-                      ))}
+                      <optgroup label="Cơ quan, đơn vị cấp xã">
+                        {unitNames.map((u) => (
+                          <option key={u} value={u}>
+                            {u}
+                          </option>
+                        ))}
+                      </optgroup>
+                      {partyUnitNames.length > 0 ? (
+                        <optgroup label="Tổ chức cơ sở Đảng">
+                          {partyUnitNames.map((p) => (
+                            <option key={p} value={p}>
+                              {p}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ) : null}
                     </select>
                   </label>
 

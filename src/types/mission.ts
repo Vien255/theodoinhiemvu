@@ -206,6 +206,7 @@ export type TabId =
   | 'tong-quan'
   | 'danh-sach'
   | 'xep-hang'
+  | 'to-chuc-dang'
   | 'chi-tieu-ktxh'
   | 'lien-ket-drive'
   | 'quan-tri'

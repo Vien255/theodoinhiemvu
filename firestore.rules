@@ -343,14 +343,25 @@ service cloud.firestore {
 
     match /workspace/socioEconomic {
       allow get: if isAuthorizedMember();
+      allow create, update: if isValidWorkspaceSocioEconomic(incoming()) &&
+        incoming().updatedAt == request.time &&
+        (
+          (isTaskEditorMember() && incoming().updatedByUid == request.auth.uid) ||
+          isPhoneTaskEditorWrite(incoming().updatedByUid)
+        );
+      allow delete: if false;
+    }
+
+    match /workspace/drive {
+      allow get: if isAuthorizedMember();
       allow create, update: if isAdmin() &&
-        isValidWorkspaceSocioEconomic(incoming()) &&
+        isValidWorkspaceDrive(incoming()) &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
       allow delete: if false;
     }
 
-    match /workspace/drive {
+    match /workspace/partyDrive {
       allow get: if isAuthorizedMember();
       allow create, update: if isAdmin() &&
         isValidWorkspaceDrive(incoming()) &&
@@ -392,15 +403,27 @@ service cloud.firestore {
 
     match /viewerSpaces/{viewerKey}/docs/socioEconomic {
       allow get: if isValidViewerSpace(viewerKey);
+      allow create, update: if isValidViewerSpace(viewerKey) &&
+        isValidWorkspaceSocioEconomic(incoming()) &&
+        incoming().updatedAt == request.time &&
+        (
+          (isTaskEditorMember() && incoming().updatedByUid == request.auth.uid) ||
+          isPhoneTaskEditorWrite(incoming().updatedByUid)
+        );
+      allow delete: if false;
+    }
+
+    match /viewerSpaces/{viewerKey}/docs/drive {
+      allow get: if isValidViewerSpace(viewerKey);
       allow create, update: if isAdmin() &&
         isValidId(viewerKey) &&
-        isValidWorkspaceSocioEconomic(incoming()) &&
+        isValidWorkspaceDrive(incoming()) &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
       allow delete: if false;
     }
 
-    match /viewerSpaces/{viewerKey}/docs/drive {
+    match /viewerSpaces/{viewerKey}/docs/partyDrive {
       allow get: if isValidViewerSpace(viewerKey);
       allow create, update: if isAdmin() &&
         isValidId(viewerKey) &&

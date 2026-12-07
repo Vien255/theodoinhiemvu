@@ -1,12 +1,29 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import type { CommuneDataset, CommuneRow, Task, UnitDriveMapping } from '../types/mission';
-import { boDau } from '../utils/missionHelpers';
+import { unitNamesMatch } from '../services/googleDrive';
+import type {
+  CommuneDataset,
+  CommuneRow,
+  DriveScannedFile,
+  Task,
+  UnitDriveMapping,
+} from '../types/mission';
+import { boDau, gioVN, ngayVN } from '../utils/missionHelpers';
 
 interface CommuneRankingTabProps {
   data: CommuneDataset | null;
   deepLinkXa?: string;
   driveMappings?: UnitDriveMapping[];
+  scannedFiles?: DriveScannedFile[];
   tasks?: Task[];
+  sectionId?: string;
+  title?: string;
+  unitColumnLabel?: string;
+  searchPlaceholder?: string;
+  emptyMessage?: string;
+  driveRootUrl?: string;
+  canSyncDrive?: boolean;
+  isSyncingDrive?: boolean;
+  onSyncDriveNow?: () => void;
 }
 
 const MAU = (r: CommuneRow) =>
@@ -37,7 +54,17 @@ export function CommuneRankingTab({
   data,
   deepLinkXa,
   driveMappings = [],
+  scannedFiles = [],
   tasks = [],
+  sectionId = 'tab-xep-hang',
+  title = 'Chỉ số hoàn thành nhiệm vụ được giao của các đơn vị cấp xã',
+  unitColumnLabel = 'Đơn vị',
+  searchPlaceholder = 'Tìm đơn vị được giao nhiệm vụ',
+  emptyMessage = 'Chưa có dữ liệu xếp hạng cấp xã.',
+  driveRootUrl,
+  canSyncDrive = false,
+  isSyncingDrive = false,
+  onSyncDriveNow,
 }: CommuneRankingTabProps) {
   const [query, setQuery] = useState('');
   const [loai, setLoai] = useState('');
@@ -72,12 +99,16 @@ export function CommuneRankingTab({
     );
   }, [data, query, loai]);
 
-  const mappingByUnit = useMemo(() => {
-    const map = new Map<string, UnitDriveMapping>();
+  const findMappingForUnit = useMemo(() => {
+    const exactMap = new Map<string, UnitDriveMapping>();
     for (const m of driveMappings) {
-      map.set(m.unitName, m);
+      exactMap.set(m.unitName, m);
     }
-    return map;
+    return (unitName: string): UnitDriveMapping | undefined => {
+      const direct = exactMap.get(unitName);
+      if (direct) return direct;
+      return driveMappings.find((m) => unitNamesMatch(m.unitName, unitName));
+    };
   }, [driveMappings]);
 
   const evidenceByCode = useMemo(() => {
@@ -191,7 +222,12 @@ export function CommuneRankingTab({
     const chua = d.dth.length + d.qh.length;
     const treKhac = Math.max(0, r.ht_tre - d.tre.length);
 
-    const mapping = mappingByUnit.get(r.xa);
+    const mapping = findMappingForUnit(r.xa);
+    const unitDriveFiles = scannedFiles.filter(
+      (f) =>
+        (mapping?.folderId && f.folderId === mapping.folderId) ||
+        (f.unitName && unitNamesMatch(f.unitName, r.xa))
+    );
 
     return (
       <tr className="xh-mo">
@@ -234,11 +270,40 @@ export function CommuneRankingTab({
                 rel="noopener noreferrer"
                 className="lienket"
               >
-                {mapping.folderName}
+                {mapping.folderName || `Thư mục Drive (${r.xa})`}
               </a>{' '}
               <span className="ghi">
-                ({mapping.fileCount} tệp · {mapping.matchedCount} khớp nhiệm vụ)
+                {mapping.fileCount > 0
+                  ? `(${mapping.fileCount} tệp · ${mapping.matchedCount} khớp nhiệm vụ)`
+                  : '(Đã liên kết · bấm Đồng bộ Drive để quét tệp)'}
               </span>
+              {unitDriveFiles.length > 0 && (
+                <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+                  {unitDriveFiles.slice(0, 10).map((f) => (
+                    <li key={f.fileId} style={{ marginBottom: '2px' }}>
+                      <a
+                        href={f.webViewLink}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="lienket"
+                      >
+                        {f.name}
+                      </a>
+                      <span className="ghi">
+                        {f.docDate
+                          ? ` · ban hành ${ngayVN(f.docDate)}`
+                          : f.modifiedTime
+                            ? ` · cập nhật ${gioVN(f.modifiedTime)}`
+                            : ''}
+                        {f.matchedTaskMa ? ` · khớp ${f.matchedTaskMa}` : ''}
+                      </span>
+                    </li>
+                  ))}
+                  {unitDriveFiles.length > 10 ? (
+                    <li className="ghi">… và {unitDriveFiles.length - 10} tệp khác trong thư mục</li>
+                  ) : null}
+                </ul>
+              )}
             </div>
           ) : null}
 
@@ -323,23 +388,46 @@ export function CommuneRankingTab({
   };
 
   return (
-    <section id="tab-xep-hang">
+    <section id={sectionId}>
       <div className="panel">
         <header>
-          <h2>Chỉ số hoàn thành nhiệm vụ được giao của các đơn vị cấp xã</h2>
-          <span className="chuthich" id="xh-moc">
-            {data
-              ? `${data.moc ? `Số liệu đến ${data.moc} · ` : ''}${filteredRows.length}/${data.rows.length} đơn vị`
-              : 'Đang tải…'}
-          </span>
+          <h2>{title}</h2>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+            {driveRootUrl ? (
+              <a
+                href={driveRootUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn nho"
+                style={{ textDecoration: 'none' }}
+              >
+                Mở Drive minh chứng
+              </a>
+            ) : null}
+            {canSyncDrive && onSyncDriveNow ? (
+              <button
+                type="button"
+                className="btn nho chinh"
+                disabled={isSyncingDrive}
+                onClick={onSyncDriveNow}
+              >
+                {isSyncingDrive ? 'Đang đồng bộ…' : 'Đồng bộ Drive'}
+              </button>
+            ) : null}
+            <span className="chuthich" id="xh-moc">
+              {data
+                ? `${data.moc ? `Số liệu đến ${data.moc} · ` : ''}${filteredRows.length}/${data.rows.length} đơn vị`
+                : 'Đang tải…'}
+            </span>
+          </div>
         </header>
         <div className="than">
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
             <input
               type="search"
               id="xh-q"
-              placeholder="Tìm đơn vị được giao nhiệm vụ"
-              aria-label="Tìm đơn vị được giao nhiệm vụ"
+              placeholder={searchPlaceholder}
+              aria-label={searchPlaceholder}
               style={{ flex: '1 1 220px', minWidth: 0, width: 'auto' }}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -365,7 +453,7 @@ export function CommuneRankingTab({
               <thead>
                 <tr>
                   <th>Hạng</th>
-                  <th style={{ textAlign: 'left' }}>Đơn vị</th>
+                  <th style={{ textAlign: 'left' }}>{unitColumnLabel}</th>
                   <th>Được giao</th>
                   <th>Đã hoàn thành</th>
                   <th>Trong đó trễ hạn</th>
@@ -382,7 +470,7 @@ export function CommuneRankingTab({
                 {filteredRows.length === 0 ? (
                   <tr>
                     <td colSpan={10} style={{ textAlign: 'left', color: 'var(--ink-2)' }}>
-                      {data ? 'Chưa có dữ liệu xếp hạng cấp xã.' : 'Đang tải…'}
+                      {data ? emptyMessage : 'Đang tải…'}
                     </td>
                   </tr>
                 ) : (
@@ -401,7 +489,7 @@ export function CommuneRankingTab({
                             />
                             {r.xa}
                             {(() => {
-                              const mp = mappingByUnit.get(r.xa);
+                              const mp = findMappingForUnit(r.xa);
                               if (!mp || !mp.folderUrl) return null;
                               return (
                                 <a
@@ -410,9 +498,9 @@ export function CommuneRankingTab({
                                   rel="noopener noreferrer"
                                   className="lienket"
                                   style={{ marginLeft: '8px', fontSize: '12px', fontWeight: 500 }}
-                                  title={`Mở thư mục Drive: ${mp.folderName}`}
+                                  title={`Mở thư mục Drive: ${mp.folderName || r.xa}`}
                                 >
-                                  Drive ({mp.fileCount})
+                                  {mp.fileCount > 0 ? `Drive (${mp.fileCount})` : 'Link Drive'}
                                 </a>
                               );
                             })()}

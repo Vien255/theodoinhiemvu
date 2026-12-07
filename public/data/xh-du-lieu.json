@@ -33,6 +33,66 @@
     },
     {
       "hang": 3,
+      "xa": "Đoàn TNCS Hồ Chí Minh xã",
+      "loai": "Mặt trận - Đoàn thể",
+      "giao": 0,
+      "ht": 0,
+      "ht_tre": 0,
+      "dth": 0,
+      "qh": 0,
+      "tl": 0,
+      "diem": 0,
+      "qh_ngay": 0,
+      "tre_ngay": 0,
+      "xep_loai": ""
+    },
+    {
+      "hang": 4,
+      "xa": "Hội Phụ nữ",
+      "loai": "Mặt trận - Đoàn thể",
+      "giao": 0,
+      "ht": 0,
+      "ht_tre": 0,
+      "dth": 0,
+      "qh": 0,
+      "tl": 0,
+      "diem": 0,
+      "qh_ngay": 0,
+      "tre_ngay": 0,
+      "xep_loai": ""
+    },
+    {
+      "hang": 5,
+      "xa": "Hội Cựu chiến binh",
+      "loai": "Mặt trận - Đoàn thể",
+      "giao": 0,
+      "ht": 0,
+      "ht_tre": 0,
+      "dth": 0,
+      "qh": 0,
+      "tl": 0,
+      "diem": 0,
+      "qh_ngay": 0,
+      "tre_ngay": 0,
+      "xep_loai": ""
+    },
+    {
+      "hang": 6,
+      "xa": "Hội Nông dân",
+      "loai": "Mặt trận - Đoàn thể",
+      "giao": 0,
+      "ht": 0,
+      "ht_tre": 0,
+      "dth": 0,
+      "qh": 0,
+      "tl": 0,
+      "diem": 0,
+      "qh_ngay": 0,
+      "tre_ngay": 0,
+      "xep_loai": ""
+    },
+    {
+      "hang": 7,
       "xa": "Văn phòng Đảng ủy",
       "loai": "Cơ quan tham mưu, giúp việc Đảng ủy",
       "giao": 0,
@@ -47,7 +107,7 @@
       "xep_loai": ""
     },
     {
-      "hang": 4,
+      "hang": 8,
       "xa": "Ban Xây dựng Đảng",
       "loai": "Cơ quan tham mưu, giúp việc Đảng ủy",
       "giao": 0,
@@ -62,7 +122,7 @@
       "xep_loai": ""
     },
     {
-      "hang": 5,
+      "hang": 9,
       "xa": "Ủy ban kiểm tra Đảng ủy",
       "loai": "Cơ quan tham mưu, giúp việc Đảng ủy",
       "giao": 0,
@@ -81,6 +141,10 @@
   "ds": {
     "Ủy ban nhân dân xã": { "ht": [], "tre": [], "dth": [], "qh": [] },
     "Ủy ban MTTQ Việt Nam xã": { "ht": [], "tre": [], "dth": [], "qh": [] },
+    "Đoàn TNCS Hồ Chí Minh xã": { "ht": [], "tre": [], "dth": [], "qh": [] },
+    "Hội Phụ nữ": { "ht": [], "tre": [], "dth": [], "qh": [] },
+    "Hội Cựu chiến binh": { "ht": [], "tre": [], "dth": [], "qh": [] },
+    "Hội Nông dân": { "ht": [], "tre": [], "dth": [], "qh": [] },
     "Văn phòng Đảng ủy": { "ht": [], "tre": [], "dth": [], "qh": [] },
     "Ban Xây dựng Đảng": { "ht": [], "tre": [], "dth": [], "qh": [] },
     "Ủy ban kiểm tra Đảng ủy": { "ht": [], "tre": [], "dth": [], "qh": [] }

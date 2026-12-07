@@ -489,6 +489,10 @@
       "schema": { "$ref": "#/entities/WorkspaceDriveDoc" },
       "description": "Shared Google Drive folder mapping and scan state"
     },
+    "/workspace/partyDrive": {
+      "schema": { "$ref": "#/entities/WorkspaceDriveDoc" },
+      "description": "Shared Google Drive folder mapping and scan state for Party base organizations"
+    },
     "/workspace/roster": {
       "schema": { "$ref": "#/entities/WorkspaceRosterDoc" },
       "description": "Admin-only roster of managed accounts"
@@ -520,6 +524,10 @@
     "/viewerSpaces/{viewerKey}/docs/drive": {
       "schema": { "$ref": "#/entities/WorkspaceDriveDoc" },
       "description": "Read-only Drive summary mirror for authorized phone viewers"
+    },
+    "/viewerSpaces/{viewerKey}/docs/partyDrive": {
+      "schema": { "$ref": "#/entities/WorkspaceDriveDoc" },
+      "description": "Read-only Party Drive summary mirror for authorized phone viewers"
     },
     "/viewerSpaces/{viewerKey}/taskFiles/{fileId}": {
       "schema": { "$ref": "#/entities/TaskAssignmentFileDoc" },

@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
-import type { DriveEvidenceItem, Task, TaskHistoryItem } from '../types/mission';
+import type {
+  DriveEvidenceItem,
+  Task,
+  TaskHistoryItem,
+  UnitDriveMapping,
+  VanBanDoc,
+} from '../types/mission';
 import {
   deleteTaskAssignmentFile,
   formatFileSize,
@@ -7,13 +13,16 @@ import {
   uploadTaskAssignmentFile,
   type TaskWriterContext,
 } from '../services/firestoreSync';
-import { isDriveFileAnalyzable } from '../services/googleDrive';
+import { isDriveFileAnalyzable, unitMatchesTaskOwner } from '../services/googleDrive';
 import {
+  COLLECTIVE_UNIT_OPTIONS,
   CO_QUAN_DAU_MOI,
   LINH_VUC,
   NGUON,
   canonicalNguon,
   formatHistoryLabel,
+  formatTaskHeaderTitle,
+  formatTaskVanBanWithDate,
   gioVN,
   hopLeISO,
   ngayBanHanhCua,
@@ -40,12 +49,16 @@ export interface ExternalKetQuaDraft {
 
 interface TaskDetailModalProps {
   task: Task | null;
+  vanbanMap?: Record<string, VanBanDoc>;
   adminUid?: string;
   writer?: TaskWriterContext;
   canEdit?: boolean;
   canDelete?: boolean;
   hasDriveToken?: boolean;
   unitNames?: string[];
+  partyUnitNames?: string[];
+  driveMappings?: UnitDriveMapping[];
+  partyDriveMappings?: UnitDriveMapping[];
   externalKetQuaDraft?: ExternalKetQuaDraft | null;
   onClose: () => void;
   onUpdateTask?: (updated: Task) => void;
@@ -69,12 +82,16 @@ interface TaskDetailModalProps {
 
 export function TaskDetailModal({
   task,
+  vanbanMap,
   adminUid = '',
   writer,
   canEdit = false,
   canDelete,
   hasDriveToken = false,
   unitNames = [],
+  partyUnitNames = [],
+  driveMappings = [],
+  partyDriveMappings = [],
   externalKetQuaDraft = null,
   onClose,
   onUpdateTask,
@@ -509,9 +526,7 @@ export function TaskDetailModal({
     >
       <form id="d-form" onSubmit={(e) => e.preventDefault()}>
         <div className="dlg-dau">
-          <h2 id="d-tieude">
-            {task.ma} · {task.vanBan || 'Nhiệm vụ'}
-          </h2>
+          <h2 id="d-tieude">{formatTaskHeaderTitle(task, vanbanMap)}</h2>
           <span id="d-pill">
             <StatusPill status={tt} />
           </span>
@@ -598,7 +613,7 @@ export function TaskDetailModal({
             <input
               type="text"
               id="d-vanBan"
-              value={editing ? vanBan : task.vanBan || ''}
+              value={editing ? vanBan : formatTaskVanBanWithDate(task.vanBan, vanbanMap)}
               onChange={(e) => setVanBan(e.target.value)}
               readOnly={!editing}
               disabled={!editing}
@@ -758,18 +773,65 @@ export function TaskDetailModal({
 
           <label className="o">
             <span>Đơn vị chủ trì</span>
-            {editing && unitNames.length > 0 ? (
+            {editing && (unitNames.length > 0 || partyUnitNames.length > 0) ? (
               <select
                 id="d-donVi"
                 value={donVi}
                 onChange={(e) => setDonVi(e.target.value)}
               >
                 <option value="">-- Chọn đơn vị --</option>
-                {[...new Set(donVi ? [...unitNames, donVi] : unitNames)].map((u) => (
-                  <option key={u} value={u}>
-                    {u}
-                  </option>
-                ))}
+                <optgroup label="Giao chung theo khối">
+                  {COLLECTIVE_UNIT_OPTIONS.map((u) => (
+                    <option key={u} value={u}>
+                      {u}
+                    </option>
+                  ))}
+                </optgroup>
+                {partyUnitNames.length > 0 ? (
+                  <>
+                    <optgroup label="Cơ quan, đơn vị cấp xã">
+                      {unitNames.map((u) => (
+                        <option key={u} value={u}>
+                          {u}
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="Tổ chức cơ sở Đảng">
+                      {partyUnitNames
+                        .filter((p) => !unitNames.includes(p))
+                        .map((p) => (
+                          <option key={p} value={p}>
+                            {p}
+                          </option>
+                        ))}
+                    </optgroup>
+                    {donVi &&
+                    !COLLECTIVE_UNIT_OPTIONS.includes(
+                      donVi as (typeof COLLECTIVE_UNIT_OPTIONS)[number]
+                    ) &&
+                    !unitNames.includes(donVi) &&
+                    !partyUnitNames.includes(donVi) ? (
+                      <option value={donVi}>{donVi}</option>
+                    ) : null}
+                  </>
+                ) : (
+                  <>
+                    <optgroup label="Cơ quan, đơn vị cấp xã">
+                      {unitNames.map((u) => (
+                        <option key={u} value={u}>
+                          {u}
+                        </option>
+                      ))}
+                    </optgroup>
+                    {donVi &&
+                    !COLLECTIVE_UNIT_OPTIONS.includes(
+                      donVi as (typeof COLLECTIVE_UNIT_OPTIONS)[number]
+                    ) &&
+                    !unitNames.includes(donVi) ? (
+                      <option value={donVi}>{donVi}</option>
+                    ) : null}
+                  </>
+                )}
               </select>
             ) : (
               <input type="text" id="d-donVi" value={task.donVi || ''} readOnly disabled />
@@ -1102,6 +1164,54 @@ export function TaskDetailModal({
               disabled={!editing}
             />
           </label>
+
+          {(() => {
+            const allMappings = [...driveMappings, ...partyDriveMappings];
+            const matchedMappings = task.donVi
+              ? allMappings.filter(
+                  (m) => m.folderUrl && unitMatchesTaskOwner(task.donVi, m.unitName)
+                )
+              : [];
+            if (matchedMappings.length === 0) return null;
+            if (matchedMappings.length === 1) {
+              const unitDriveMapping = matchedMappings[0];
+              return (
+                <div className="vb-read-status" style={{ marginTop: '6px' }}>
+                  <span>
+                    Thư mục Drive minh chứng (<b>{unitDriveMapping.unitName}</b>):{' '}
+                    <a
+                      href={unitDriveMapping.folderUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="lienket"
+                    >
+                      {unitDriveMapping.folderName || 'Mở thư mục Drive'}
+                    </a>
+                  </span>
+                </div>
+              );
+            }
+            return (
+              <div className="vb-read-status" style={{ marginTop: '6px' }}>
+                <span>
+                  Thư mục Drive minh chứng (<b>{task.donVi}</b> · {matchedMappings.length} đơn vị):{' '}
+                  {matchedMappings.map((m, idx) => (
+                    <span key={`${m.unitName}-${m.folderId}`}>
+                      {idx > 0 ? ', ' : ''}
+                      <a
+                        href={m.folderUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="lienket"
+                      >
+                        {m.unitName}
+                      </a>
+                    </span>
+                  ))}
+                </span>
+              </div>
+            );
+          })()}
 
           {Array.isArray(task.minhChung) && task.minhChung.length > 0 && (
             <div className="ls" id="d-mc">

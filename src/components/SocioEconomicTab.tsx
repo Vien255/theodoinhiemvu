@@ -1,10 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { FileDown, FileUp, Plus, RotateCcw, Save, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { FileDown, FileUp, Plus, Save, Trash2, X } from 'lucide-react';
 import type { SocioEconomicDataset, SocioEconomicIndicator } from '../types/mission';
 import { boDau, gioVN } from '../utils/missionHelpers';
 import {
   computeRateFromValues,
-  createDefaultSocioEconomicDataset,
   exportSocioEconomicWord,
   isRateAchieved100,
   parseRatePercentage,
@@ -36,7 +35,18 @@ export function SocioEconomicTab({
   const [dragOver, setDragOver] = useState(false);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
-  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+
+  // Quick-add indicator form state
+  const [addFormOpen, setAddFormOpen] = useState(false);
+  const [newStt, setNewStt] = useState('');
+  const [newChiTieu, setNewChiTieu] = useState('');
+  const [newKeHoach, setNewKeHoach] = useState('');
+  const [newHoanThanh, setNewHoanThanh] = useState('');
+  const [newTyLe, setNewTyLe] = useState('');
+  const [newGhiChu, setNewGhiChu] = useState('');
+  const [addError, setAddError] = useState('');
+
   const [importNotice, setImportNotice] = useState<{
     fileName: string;
     totalParsed: number;
@@ -46,6 +56,7 @@ export function SocioEconomicTab({
   } | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const newChiTieuInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!dirty) {
@@ -131,26 +142,82 @@ export function SocioEconomicTab({
     setDirty(true);
   };
 
-  const handleAddRow = () => {
-    const nextIdx = draft.rows.length + 1;
-    setDraft((prev) => ({
-      ...prev,
-      rows: [
-        ...prev.rows,
-        {
-          id: `ktxh-custom-${Date.now()}`,
-          stt: String(nextIdx),
-          chiTieu: '',
-          chiTieuKeHoach: '',
-          chiTieuHoanThanh: '',
-          tyLeDat: '',
-          ghiChu: '',
-        },
-      ],
-    }));
-    setDirty(true);
-    setQuery('');
-    setStatusFilter('all');
+  const openQuickAdd = () => {
+    setAddError('');
+    setNewStt(String(draft.rows.length + 1));
+    setAddFormOpen(true);
+    setTimeout(() => newChiTieuInputRef.current?.focus(), 30);
+  };
+
+  const handleNewValueChange = (field: 'kehoach' | 'hoanthanh', value: string) => {
+    const nextKh = field === 'kehoach' ? value : newKeHoach;
+    const nextHt = field === 'hoanthanh' ? value : newHoanThanh;
+    const prevAuto = computeRateFromValues(newKeHoach, newHoanThanh);
+    if (field === 'kehoach') setNewKeHoach(value);
+    else setNewHoanThanh(value);
+    if (!newTyLe.trim() || newTyLe === prevAuto) {
+      setNewTyLe(computeRateFromValues(nextKh, nextHt));
+    }
+  };
+
+  const handleAddIndicatorSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!canEdit || saving) return;
+    const ten = newChiTieu.trim();
+    if (!ten) {
+      setAddError('Vui lòng nhập tên chỉ tiêu trước khi thêm.');
+      newChiTieuInputRef.current?.focus();
+      return;
+    }
+    setAddError('');
+
+    const kh = newKeHoach.trim();
+    const ht = newHoanThanh.trim();
+    const tl = newTyLe.trim() || computeRateFromValues(kh, ht);
+    const nextRow: SocioEconomicIndicator = {
+      id: `ktxh-custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      stt: newStt.trim() || String(draft.rows.length + 1),
+      chiTieu: ten,
+      chiTieuKeHoach: kh,
+      chiTieuHoanThanh: ht,
+      tyLeDat: tl,
+      ghiChu: newGhiChu.trim(),
+    };
+
+    const nextRows = [...draft.rows, nextRow].filter(
+      (r) =>
+        r.chiTieu.trim() ||
+        r.chiTieuKeHoach.trim() ||
+        r.chiTieuHoanThanh.trim() ||
+        r.tyLeDat.trim() ||
+        r.ghiChu.trim()
+    );
+    const payload: SocioEconomicDataset = {
+      ...draft,
+      capNhatLuc: new Date().toISOString(),
+      rows: nextRows,
+    };
+
+    setSaving(true);
+    try {
+      await onSaveDataset(payload);
+      setDraft(payload);
+      setDirty(false);
+      setQuery('');
+      setStatusFilter('all');
+      setNewStt(String(nextRows.length + 1));
+      setNewChiTieu('');
+      setNewKeHoach('');
+      setNewHoanThanh('');
+      setNewTyLe('');
+      setNewGhiChu('');
+      onNotify(`Đã thêm và lưu chỉ tiêu "${ten}".`);
+      setTimeout(() => newChiTieuInputRef.current?.focus(), 30);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Không thêm được chỉ tiêu mới.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleRemoveRow = (rowId: string) => {
@@ -191,21 +258,27 @@ export function SocioEconomicTab({
     }
   };
 
-  const handleResetTemplate = async () => {
+  const handleClearAllRows = async () => {
     if (!canEdit || saving) return;
-    const fresh = createDefaultSocioEconomicDataset(draft.nam);
-    fresh.capNhatLuc = new Date().toISOString();
+    const payload: SocioEconomicDataset = {
+      ...draft,
+      capNhatLuc: new Date().toISOString(),
+      tepNguon: undefined,
+      rows: [],
+    };
     setSaving(true);
     try {
-      await onSaveDataset(fresh);
-      setDraft(fresh);
+      await onSaveDataset(payload);
+      setDraft(payload);
       setDirty(false);
-      setConfirmResetOpen(false);
+      setConfirmClearOpen(false);
       setImportNotice(null);
       setImportError(null);
-      onNotify('Đã khôi phục 21 chỉ tiêu theo mẫu chuẩn.');
+      setQuery('');
+      setStatusFilter('all');
+      onNotify('Đã xóa toàn bộ danh sách chỉ tiêu để nhập mới.');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Không khôi phục được mẫu chỉ tiêu.');
+      onNotify(err instanceof Error ? err.message : 'Không xóa được danh sách chỉ tiêu.');
     } finally {
       setSaving(false);
     }
@@ -294,15 +367,26 @@ export function SocioEconomicTab({
           <p className="tq-phu">
             {!loaded
               ? 'Đang tải dữ liệu…'
-              : `${stats.total} chỉ tiêu · ${stats.withTarget}/${stats.total} đã có chỉ tiêu năm ${draft.nam} · ${stats.withAchieved}/${stats.total} đã cập nhật hoàn thành · ${stats.met100} chỉ tiêu đạt ≥ 100%${
-                  formattedUpdatedAt ? ` · Cập nhật ${formattedUpdatedAt}` : ''
-                }${draft.tepNguon ? ` · Nguồn: ${draft.tepNguon}` : ''}`}
+              : stats.total === 0
+                ? `Chưa có chỉ tiêu nào cho năm ${draft.nam} · bấm "Thêm chỉ tiêu mới" hoặc tải tệp Word để tạo danh mục`
+                : `${stats.total} chỉ tiêu · ${stats.withTarget}/${stats.total} đã có chỉ tiêu năm ${draft.nam} · ${stats.withAchieved}/${stats.total} đã cập nhật hoàn thành · ${stats.met100} chỉ tiêu đạt ≥ 100%${
+                    formattedUpdatedAt ? ` · Cập nhật ${formattedUpdatedAt}` : ''
+                  }${draft.tepNguon ? ` · Nguồn: ${draft.tepNguon}` : ''}`}
           </p>
         </div>
 
         <div className="ktxh-actions">
           {canEdit && (
             <>
+              <button
+                type="button"
+                className="btn chinh ktxh-btn-icon"
+                disabled={saving}
+                onClick={openQuickAdd}
+              >
+                <Plus size={15} aria-hidden="true" />
+                <span>Thêm chỉ tiêu mới</span>
+              </button>
               <input
                 ref={fileInputRef}
                 type="file"
@@ -315,7 +399,7 @@ export function SocioEconomicTab({
               />
               <button
                 type="button"
-                className="btn chinh ktxh-btn-icon"
+                className="btn ktxh-btn-icon"
                 disabled={importing || saving}
                 onClick={() => fileInputRef.current?.click()}
               >
@@ -323,7 +407,7 @@ export function SocioEconomicTab({
                 <span>
                   {importing
                     ? 'Đang đọc tệp Word…'
-                    : 'Tải file Word cập nhật trực tiếp'}
+                    : 'Tải file Word cập nhật'}
                 </span>
               </button>
             </>
@@ -340,7 +424,7 @@ export function SocioEconomicTab({
           <button
             type="button"
             className="btn ktxh-btn-icon"
-            disabled={exporting}
+            disabled={exporting || draft.rows.length === 0}
             onClick={() => void handleExport('report')}
           >
             <FileDown size={15} aria-hidden="true" />
@@ -367,10 +451,10 @@ export function SocioEconomicTab({
           <div className="than ktxh-upload-body">
             <div style={{ minWidth: 0, flex: '1 1 360px' }}>
               <h3 style={{ fontSize: '14px', margin: '0 0 3px' }}>
-                Nhập liệu nhanh bằng tệp Word theo mẫu (.docx)
+                Nhập liệu nhanh bằng tệp Word (.docx) hoặc chỉnh sửa trực tiếp bên dưới
               </h3>
               <p className="chuthich" style={{ margin: 0 }}>
-                Tải tệp mẫu về để điền số liệu trên Word hoặc kéo thả trực tiếp tệp Word bảng tổng hợp chỉ tiêu vào đây. Hệ thống tự nhận diện 6 cột (STT, Chỉ tiêu, Chỉ tiêu năm, Chỉ tiêu hoàn thành, Tỷ lệ đạt, Ghi chú) và cập nhật thẳng vào bảng.
+                Có thể thêm mới, đổi tên, chỉnh sửa số lượng chỉ tiêu tùy ý trực tiếp trên bảng hoặc kéo thả tệp Word bảng tổng hợp chỉ tiêu vào đây (hỗ trợ 6 cột: STT, Chỉ tiêu, Chỉ tiêu năm, Chỉ tiêu hoàn thành, Tỷ lệ đạt, Ghi chú).
               </p>
             </div>
             <div className="ktxh-upload-controls">
@@ -400,6 +484,113 @@ export function SocioEconomicTab({
         </div>
       )}
 
+      {canEdit && (addFormOpen || (loaded && draft.rows.length === 0)) && (
+        <form className="panel ktxh-add-panel" onSubmit={handleAddIndicatorSubmit}>
+          <header style={{ alignItems: 'center', justifyContent: 'space-between' }}>
+            <div>
+              <h2>Thêm chỉ tiêu mới (Năm {draft.nam})</h2>
+            </div>
+            {draft.rows.length > 0 && (
+              <button
+                type="button"
+                className="btn nho"
+                onClick={() => {
+                  setAddFormOpen(false);
+                  setAddError('');
+                }}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            )}
+          </header>
+          <div className="than">
+            <div className="ktxh-add-grid">
+              <label className="o">
+                <span>STT</span>
+                <input
+                  type="text"
+                  value={newStt}
+                  placeholder={String(draft.rows.length + 1)}
+                  onChange={(e) => setNewStt(e.target.value)}
+                />
+              </label>
+              <label className="o ktxh-add-name">
+                <span>Tên chỉ tiêu *</span>
+                <input
+                  ref={newChiTieuInputRef}
+                  type="text"
+                  value={newChiTieu}
+                  placeholder="Ví dụ: Tổng thu ngân sách trên địa bàn, Tỷ lệ hộ nghèo giảm…"
+                  onChange={(e) => {
+                    setNewChiTieu(e.target.value);
+                    if (addError) setAddError('');
+                  }}
+                />
+              </label>
+              <label className="o">
+                <span>Chỉ tiêu năm {draft.nam}</span>
+                <input
+                  type="text"
+                  value={newKeHoach}
+                  placeholder="Ví dụ: 95%"
+                  onChange={(e) => handleNewValueChange('kehoach', e.target.value)}
+                />
+              </label>
+              <label className="o">
+                <span>Chỉ tiêu hoàn thành</span>
+                <input
+                  type="text"
+                  value={newHoanThanh}
+                  placeholder="Ví dụ: 96,5%"
+                  onChange={(e) => handleNewValueChange('hoanthanh', e.target.value)}
+                />
+              </label>
+              <label className="o">
+                <span>Tỷ lệ đạt</span>
+                <input
+                  type="text"
+                  value={newTyLe}
+                  placeholder="Tự tính hoặc nhập"
+                  onChange={(e) => setNewTyLe(e.target.value)}
+                />
+              </label>
+              <label className="o">
+                <span>Ghi chú</span>
+                <input
+                  type="text"
+                  value={newGhiChu}
+                  placeholder="Tùy chọn"
+                  onChange={(e) => setNewGhiChu(e.target.value)}
+                />
+              </label>
+            </div>
+            {addError && (
+              <p style={{ color: 'var(--st-crit)', fontSize: '13px', margin: '8px 0 0' }}>
+                {addError}
+              </p>
+            )}
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '12px' }}>
+              <button type="submit" className="btn chinh nho ktxh-btn-icon" disabled={saving}>
+                <Plus size={14} aria-hidden="true" />
+                <span>{saving ? 'Đang lưu…' : 'Thêm vào bảng & Lưu'}</span>
+              </button>
+              {addFormOpen && draft.rows.length > 0 && (
+                <button
+                  type="button"
+                  className="btn nho"
+                  onClick={() => {
+                    setAddFormOpen(false);
+                    setAddError('');
+                  }}
+                >
+                  Đóng khung thêm
+                </button>
+              )}
+            </div>
+          </div>
+        </form>
+      )}
+
       {importNotice && (
         <div className="admin-inline-confirm" role="status">
           <div
@@ -418,7 +609,7 @@ export function SocioEconomicTab({
               <p style={{ marginBottom: importNotice.warnings.length ? '6px' : 0 }}>
                 Đã đọc {importNotice.totalParsed} dòng chỉ tiêu
                 {importNotice.matchedRows > 0
-                  ? ` (khớp ${importNotice.matchedRows} chỉ tiêu theo mẫu)`
+                  ? ` (khớp ${importNotice.matchedRows} chỉ tiêu hiện có)`
                   : ''}
                 {importNotice.warnings.length > 0
                   ? ` · ${importNotice.warnings.join(' ')}`
@@ -453,25 +644,25 @@ export function SocioEconomicTab({
         </div>
       )}
 
-      {confirmResetOpen && canEdit && (
-        <div className="admin-inline-confirm" role="alertdialog" aria-label="Xác nhận khôi phục mẫu">
-          <h3>Khôi phục 21 chỉ tiêu theo mẫu chuẩn?</h3>
+      {confirmClearOpen && canEdit && (
+        <div className="admin-inline-confirm" role="alertdialog" aria-label="Xác nhận xóa toàn bộ chỉ tiêu">
+          <h3>Xóa toàn bộ {draft.rows.length} chỉ tiêu hiện có?</h3>
           <p>
-            Thao tác này sẽ đưa bảng về 21 dòng chỉ tiêu mặc định của năm {draft.nam} và xóa các số liệu đã nhập.
+            Thao tác này sẽ làm trống bảng chỉ tiêu năm {draft.nam} để bạn tự thêm mới hoặc tải lên bảng chỉ tiêu khác.
           </p>
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
             <button
               type="button"
               className="btn chinh nho"
               disabled={saving}
-              onClick={() => void handleResetTemplate()}
+              onClick={() => void handleClearAllRows()}
             >
-              Xác nhận khôi phục
+              Xác nhận xóa tất cả
             </button>
             <button
               type="button"
               className="btn nho"
-              onClick={() => setConfirmResetOpen(false)}
+              onClick={() => setConfirmClearOpen(false)}
             >
               Hủy
             </button>
@@ -521,7 +712,7 @@ export function SocioEconomicTab({
 
         <div className="than">
           <div className="congcu" style={{ marginTop: 0, marginBottom: '12px' }}>
-            <label className="o" style={{ flex: '1 1 260px', maxWidth: '380px' }}>
+            <label className="o" style={{ flex: '1 1 240px', maxWidth: '360px' }}>
               <input
                 type="search"
                 placeholder="Tìm theo tên chỉ tiêu, số liệu, ghi chú…"
@@ -539,19 +730,22 @@ export function SocioEconomicTab({
                 <button
                   type="button"
                   className="btn nho ktxh-btn-icon"
-                  onClick={handleAddRow}
+                  onClick={openQuickAdd}
                 >
                   <Plus size={14} aria-hidden="true" />
                   <span>Thêm chỉ tiêu</span>
                 </button>
-                <button
-                  type="button"
-                  className="btn nho ktxh-btn-icon"
-                  onClick={() => setConfirmResetOpen(true)}
-                >
-                  <RotateCcw size={14} aria-hidden="true" />
-                  <span>Khôi phục mẫu</span>
-                </button>
+                {draft.rows.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn nho ktxh-btn-icon"
+                    style={{ color: 'var(--st-crit)' }}
+                    onClick={() => setConfirmClearOpen(true)}
+                  >
+                    <Trash2 size={14} aria-hidden="true" />
+                    <span>Xóa tất cả</span>
+                  </button>
+                )}
                 {dirty && (
                   <button
                     type="button"
@@ -612,7 +806,7 @@ export function SocioEconomicTab({
                           {canEdit ? (
                             <input
                               type="text"
-                              className="ktxh-cell-input is-center num"
+                              className="ktxh-cell-input is-editable is-center num"
                               aria-label="STT"
                               value={row.stt}
                               onChange={(e) =>
@@ -627,7 +821,7 @@ export function SocioEconomicTab({
                           {canEdit ? (
                             <input
                               type="text"
-                              className="ktxh-cell-input"
+                              className="ktxh-cell-input is-editable"
                               aria-label="Tên chỉ tiêu"
                               value={row.chiTieu}
                               placeholder="Nhập tên chỉ tiêu…"
@@ -643,7 +837,7 @@ export function SocioEconomicTab({
                           {canEdit ? (
                             <input
                               type="text"
-                              className="ktxh-cell-input is-right num"
+                              className="ktxh-cell-input is-editable is-right num"
                               aria-label={`Chỉ tiêu năm ${draft.nam}`}
                               value={row.chiTieuKeHoach}
                               placeholder="—"
@@ -665,7 +859,7 @@ export function SocioEconomicTab({
                           {canEdit ? (
                             <input
                               type="text"
-                              className="ktxh-cell-input is-right num"
+                              className="ktxh-cell-input is-editable is-right num"
                               aria-label="Chỉ tiêu hoàn thành"
                               value={row.chiTieuHoanThanh}
                               placeholder="—"
@@ -687,7 +881,7 @@ export function SocioEconomicTab({
                           {canEdit ? (
                             <input
                               type="text"
-                              className={`ktxh-cell-input is-right num ${rateTone}`}
+                              className={`ktxh-cell-input is-editable is-right num ${rateTone}`}
                               aria-label="Tỷ lệ đạt"
                               value={row.tyLeDat}
                               placeholder="—"
@@ -705,7 +899,7 @@ export function SocioEconomicTab({
                           {canEdit ? (
                             <input
                               type="text"
-                              className="ktxh-cell-input"
+                              className="ktxh-cell-input is-editable"
                               aria-label="Ghi chú"
                               value={row.ghiChu}
                               placeholder=""
@@ -741,7 +935,11 @@ export function SocioEconomicTab({
                       colSpan={canEdit ? 7 : 6}
                       style={{ textAlign: 'left', color: 'var(--ink-2)', padding: '16px 8px' }}
                     >
-                      Không có chỉ tiêu nào khớp với điều kiện đang lọc.
+                      {draft.rows.length === 0
+                        ? canEdit
+                          ? 'Chưa có chỉ tiêu KT-XH nào. Hãy nhập vào khung "Thêm chỉ tiêu mới" ở trên hoặc chọn tệp Word (.docx) để tải lên.'
+                          : 'Chưa có chỉ tiêu KT-XH nào được cập nhật.'
+                        : 'Không có chỉ tiêu nào khớp với điều kiện đang lọc.'}
                     </td>
                   </tr>
                 )}

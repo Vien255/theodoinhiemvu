@@ -59,13 +59,31 @@ export function buildDefaultSocioEconomicRows(): SocioEconomicIndicator[] {
   }));
 }
 
+function isUntouchedLegacyTemplateRows(
+  rows: SocioEconomicIndicator[],
+  tepNguon?: string
+): boolean {
+  if (tepNguon && tepNguon.trim()) return false;
+  if (rows.length !== TEMPLATE_INDICATORS.length) return false;
+  return rows.every((r, idx) => {
+    const tpl = TEMPLATE_INDICATORS[idx];
+    return (
+      r.chiTieu.trim() === tpl.chiTieu.trim() &&
+      !r.chiTieuKeHoach.trim() &&
+      !r.chiTieuHoanThanh.trim() &&
+      !r.tyLeDat.trim() &&
+      !r.ghiChu.trim()
+    );
+  });
+}
+
 export function createDefaultSocioEconomicDataset(
   nam = DEFAULT_SOCIO_ECONOMIC_YEAR
 ): SocioEconomicDataset {
   return {
     nam,
     tieuDe: `TỔNG HỢP CÁC CHỈ TIÊU PHÁT TRIỂN KINH TẾ - XÃ HỘI NĂM ${nam}`,
-    rows: buildDefaultSocioEconomicRows(),
+    rows: [],
   };
 }
 
@@ -82,29 +100,29 @@ export function normalizeSocioEconomicDataset(raw: unknown): SocioEconomicDatase
     typeof obj.tieuDe === 'string' && obj.tieuDe.trim()
       ? obj.tieuDe.trim()
       : `TỔNG HỢP CÁC CHỈ TIÊU PHÁT TRIỂN KINH TẾ - XÃ HỘI NĂM ${nam}`;
+  const tepNguon = typeof obj.tepNguon === 'string' ? obj.tepNguon : undefined;
   const rawRows: unknown[] = Array.isArray(obj.rows) ? obj.rows : [];
-  const rows: SocioEconomicIndicator[] =
-    rawRows.length > 0
-      ? rawRows
-          .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
-          .map((r, idx) => ({
-            id: typeof r.id === 'string' && r.id.trim() ? r.id.trim() : `ktxh-${idx + 1}`,
-            stt: String(r.stt ?? idx + 1).trim(),
-            chiTieu: String(r.chiTieu ?? '').trim(),
-            chiTieuKeHoach: String(r.chiTieuKeHoach ?? '').trim(),
-            chiTieuHoanThanh: String(r.chiTieuHoanThanh ?? '').trim(),
-            tyLeDat: String(r.tyLeDat ?? '').trim(),
-            ghiChu: String(r.ghiChu ?? '').trim(),
-          }))
-          .filter((r) => r.chiTieu || r.chiTieuKeHoach || r.chiTieuHoanThanh || r.tyLeDat || r.ghiChu)
-      : buildDefaultSocioEconomicRows();
+  const parsedRows: SocioEconomicIndicator[] = rawRows
+    .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+    .map((r, idx) => ({
+      id: typeof r.id === 'string' && r.id.trim() ? r.id.trim() : `ktxh-${idx + 1}`,
+      stt: String(r.stt ?? idx + 1).trim(),
+      chiTieu: String(r.chiTieu ?? '').trim(),
+      chiTieuKeHoach: String(r.chiTieuKeHoach ?? '').trim(),
+      chiTieuHoanThanh: String(r.chiTieuHoanThanh ?? '').trim(),
+      tyLeDat: String(r.tyLeDat ?? '').trim(),
+      ghiChu: String(r.ghiChu ?? '').trim(),
+    }))
+    .filter((r) => r.chiTieu || r.chiTieuKeHoach || r.chiTieuHoanThanh || r.tyLeDat || r.ghiChu);
+
+  const rows = isUntouchedLegacyTemplateRows(parsedRows, tepNguon) ? [] : parsedRows;
 
   return {
     nam,
     tieuDe,
     capNhatLuc: typeof obj.capNhatLuc === 'string' ? obj.capNhatLuc : undefined,
-    tepNguon: typeof obj.tepNguon === 'string' ? obj.tepNguon : undefined,
-    rows: rows.length > 0 ? rows : buildDefaultSocioEconomicRows(),
+    tepNguon,
+    rows,
   };
 }
 
@@ -728,6 +746,21 @@ export async function exportSocioEconomicWord(
     'Ghi chú',
   ];
 
+  const exportRows: SocioEconomicIndicator[] =
+    dataset.rows.length > 0
+      ? dataset.rows
+      : mode === 'template'
+        ? [1, 2, 3, 4, 5].map((n) => ({
+            id: `blank-${n}`,
+            stt: String(n),
+            chiTieu: '',
+            chiTieuKeHoach: '',
+            chiTieuHoanThanh: '',
+            tyLeDat: '',
+            ghiChu: '',
+          }))
+        : [];
+
   const table = new Table({
     width: { size: rongCot.reduce((a, b) => a + b, 0), type: WidthType.DXA },
     columnWidths: rongCot,
@@ -737,7 +770,7 @@ export async function exportSocioEconomicWord(
         tableHeader: true,
         children: headers.map((h, i) => cell(h, rongCot[i], { dau: true })),
       }),
-      ...dataset.rows.map(
+      ...exportRows.map(
         (r) =>
           new TableRow({
             children: [

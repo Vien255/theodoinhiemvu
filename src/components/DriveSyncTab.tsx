@@ -1,6 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { isDriveFileAnalyzable } from '../services/googleDrive';
+import {
+  buildEffectiveUnitMappings,
+  isDriveFileAnalyzable,
+  parseDriveFolderOverride,
+} from '../services/googleDrive';
 import type {
   DriveFolderInfo,
   DriveScannedFile,
@@ -20,6 +24,10 @@ import { GoogleSignInButton } from './GoogleSignInButton';
 import { StatusPill } from './StatusPill';
 
 interface DriveSyncTabProps {
+  scope?: 'commune' | 'party';
+  onChangeScope?: (scope: 'commune' | 'party') => void;
+  communeUnitCount?: number;
+  partyUnitCount?: number;
   driveUrl: string;
   onChangeDriveUrl: (url: string) => void;
   onResetDriveUrl: () => void;
@@ -54,6 +62,10 @@ interface DriveSyncTabProps {
 }
 
 export function DriveSyncTab({
+  scope = 'commune',
+  onChangeScope,
+  communeUnitCount,
+  partyUnitCount,
   driveUrl,
   onChangeDriveUrl,
   onResetDriveUrl,
@@ -90,24 +102,29 @@ export function DriveSyncTab({
   const [unitFilter, setUnitFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'matched' | 'unmatched'>('all');
 
+  useEffect(() => {
+    setFileQuery('');
+    setUnitFilter('');
+    setStatusFilter('all');
+  }, [scope]);
+
+  const isPartyScope = scope === 'party';
+
   const taskById = useMemo(() => {
     const map = new Map<string, Task>();
     for (const t of tasks) map.set(t.id, t);
     return map;
   }, [tasks]);
 
-  const displayMappings: UnitDriveMapping[] = useMemo(() => {
-    if (mappings.length > 0) return mappings;
-    return unitNames.map((unitName) => ({
-      unitName,
-      folderId: '',
-      folderName: '',
-      folderUrl: '',
-      fileCount: 0,
-      matchedCount: 0,
-      matchType: 'unlinked',
-    }));
-  }, [mappings, unitNames]);
+  const displayMappings: UnitDriveMapping[] = useMemo(
+    () => buildEffectiveUnitMappings(unitNames, mappings, customOverrides, discoveredFolders),
+    [unitNames, mappings, customOverrides, discoveredFolders]
+  );
+
+  const linkedUnitsCount = useMemo(
+    () => displayMappings.filter((m) => m.matchType !== 'unlinked').length,
+    [displayMappings]
+  );
 
   const filteredFiles = useMemo(() => {
     const q = boDau(fileQuery.trim());
@@ -197,7 +214,11 @@ export function DriveSyncTab({
       {/* Panel 1: Kết nối & đồng bộ Google Drive */}
       <div className="panel">
         <header>
-          <h2>Liên kết Google Drive tự động cập nhật minh chứng</h2>
+          <h2>
+            {isPartyScope
+              ? 'Liên kết Google Drive minh chứng Tổ chức cơ sở Đảng'
+              : 'Liên kết Google Drive tự động cập nhật minh chứng'}
+          </h2>
           <span className="chuthich">
             {summary
               ? `Đồng bộ gần nhất lúc ${gioVN(summary.lastSyncedAt)}`
@@ -207,9 +228,32 @@ export function DriveSyncTab({
 
         <div className="than">
           <div className="drive-config">
+            {onChangeScope ? (
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '4px' }}>
+                <button
+                  type="button"
+                  className={!isPartyScope ? 'btn nho chinh' : 'btn nho'}
+                  onClick={() => onChangeScope('commune')}
+                >
+                  Đơn vị cấp xã ({communeUnitCount ?? unitNames.length})
+                </button>
+                <button
+                  type="button"
+                  className={isPartyScope ? 'btn nho chinh' : 'btn nho'}
+                  onClick={() => onChangeScope('party')}
+                >
+                  Tổ chức cơ sở Đảng ({partyUnitCount ?? 18})
+                </button>
+              </div>
+            ) : null}
+
             <div className="drive-url-row">
               <label className="o" style={{ flex: '1 1 360px' }}>
-                <span>Đường dẫn thư mục Google Drive gốc (chứa thư mục của các đơn vị)</span>
+                <span>
+                  {isPartyScope
+                    ? 'Đường dẫn thư mục Google Drive gốc (chứa thư mục của các chi bộ, đảng bộ trực thuộc)'
+                    : 'Đường dẫn thư mục Google Drive gốc (chứa thư mục của các đơn vị)'}
+                </span>
                 <input
                   type="url"
                   id="drive-url"
@@ -357,7 +401,7 @@ export function DriveSyncTab({
                 <div>
                   <span className="chuthich">Thư mục đơn vị tìm thấy</span>
                   <b className="num">
-                    {summary.linkedUnits}/{unitNames.length} đơn vị
+                    {linkedUnitsCount}/{unitNames.length} đơn vị
                   </b>
                   <small className="chuthich">({summary.totalSubfolders} thư mục con)</small>
                 </div>
@@ -392,10 +436,15 @@ export function DriveSyncTab({
       {/* Panel 2: Liên kết từng đơn vị với thư mục Drive */}
       <div className="panel">
         <header>
-          <h2>Liên kết thư mục Drive theo từng cơ quan, đơn vị</h2>
+          <h2>
+            {isPartyScope
+              ? 'Liên kết thư mục Drive theo từng tổ chức cơ sở Đảng'
+              : 'Liên kết thư mục Drive theo từng cơ quan, đơn vị'}
+          </h2>
           <span className="chuthich">
-            Đặt tên thư mục con trùng tên đơn vị (ví dụ: &ldquo;Ủy ban kiểm tra Đảng ủy&rdquo;) hoặc
-            chọn thư mục tương ứng
+            {isPartyScope
+              ? 'Hệ thống tự động khớp theo tên chi bộ / đảng bộ trong thư mục Drive (ví dụ: "Chi bộ Thôn A Xóc - Cha Lỳ") hoặc chọn / dán link thủ công'
+              : 'Đặt tên thư mục con trùng tên đơn vị (ví dụ: "Ủy ban kiểm tra Đảng ủy") hoặc chọn thư mục tương ứng'}
           </span>
         </header>
         <div className="than">
@@ -403,7 +452,11 @@ export function DriveSyncTab({
             <table className="tk">
               <thead>
                 <tr>
-                  <th style={{ textAlign: 'left' }}>Cơ quan, đơn vị trong ứng dụng</th>
+                  <th style={{ textAlign: 'left' }}>
+                    {isPartyScope
+                      ? 'Tổ chức cơ sở Đảng trong ứng dụng'
+                      : 'Cơ quan, đơn vị trong ứng dụng'}
+                  </th>
                   <th style={{ textAlign: 'left' }}>Thư mục Google Drive liên kết</th>
                   <th style={{ textAlign: 'left' }}>Trạng thái liên kết</th>
                   <th>Số tệp</th>
@@ -413,68 +466,13 @@ export function DriveSyncTab({
               </thead>
               <tbody>
                 {displayMappings.map((m) => (
-                  <tr key={m.unitName}>
-                    <td style={{ textAlign: 'left', fontWeight: 600 }}>{m.unitName}</td>
-                    <td style={{ textAlign: 'left' }}>
-                      {discoveredFolders.length > 0 ? (
-                        <select
-                          aria-label={`Chọn thư mục Drive cho ${m.unitName}`}
-                          value={customOverrides[m.unitName] ?? m.folderId}
-                          onChange={(e) => onChangeUnitOverride(m.unitName, e.target.value)}
-                          style={{ maxWidth: '300px' }}
-                        >
-                          <option value="">-- Tự động khớp theo tên --</option>
-                          {discoveredFolders.map((f) => (
-                            <option key={f.id} value={f.id}>
-                              {f.name}
-                            </option>
-                          ))}
-                        </select>
-                      ) : m.folderName ? (
-                        <span>{m.folderName}</span>
-                      ) : (
-                        <span style={{ color: 'var(--ink-3)' }}>
-                          Chưa quét (bấm Đồng bộ để tải thư mục)
-                        </span>
-                      )}
-                    </td>
-                    <td style={{ textAlign: 'left' }}>
-                      {m.matchType === 'auto' ? (
-                        <span className="pill xong">
-                          <i className="cham good" />
-                          Tự động liên kết
-                        </span>
-                      ) : m.matchType === 'manual' ? (
-                        <span className="pill dang">
-                          <i className="cham neutral" />
-                          Liên kết thủ công
-                        </span>
-                      ) : (
-                        <span className="pill saphan">
-                          <i className="cham warn" />
-                          Chưa liên kết thư mục
-                        </span>
-                      )}
-                    </td>
-                    <td className="num">{m.fileCount}</td>
-                    <td className="num" style={{ fontWeight: m.matchedCount ? 700 : 400 }}>
-                      {m.matchedCount}
-                    </td>
-                    <td>
-                      {m.folderUrl ? (
-                        <a
-                          href={m.folderUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="lienket"
-                        >
-                          Mở thư mục
-                        </a>
-                      ) : (
-                        <span style={{ color: 'var(--ink-3)' }}>—</span>
-                      )}
-                    </td>
-                  </tr>
+                  <UnitMappingRow
+                    key={m.unitName}
+                    mapping={m}
+                    discoveredFolders={discoveredFolders}
+                    rawOverride={customOverrides[m.unitName] || ''}
+                    onChangeUnitOverride={onChangeUnitOverride}
+                  />
                 ))}
               </tbody>
             </table>
@@ -688,6 +686,182 @@ export function DriveSyncTab({
         </div>
       </div>
     </section>
+  );
+}
+
+interface UnitMappingRowProps {
+  mapping: UnitDriveMapping;
+  discoveredFolders: DriveFolderInfo[];
+  rawOverride: string;
+  onChangeUnitOverride: (unitName: string, folderId: string) => void;
+}
+
+function UnitMappingRow({
+  mapping: m,
+  discoveredFolders,
+  rawOverride,
+  onChangeUnitOverride,
+}: UnitMappingRowProps) {
+  const overrideId = parseDriveFolderOverride(rawOverride);
+  const isCustomExternal =
+    Boolean(overrideId) && !discoveredFolders.some((f) => f.id === overrideId);
+  const [editingLink, setEditingLink] = useState(false);
+  const [linkDraft, setLinkDraft] = useState(
+    overrideId ? m.folderUrl || rawOverride : ''
+  );
+  const [linkErr, setLinkErr] = useState('');
+
+  useEffect(() => {
+    setLinkDraft(overrideId ? m.folderUrl || rawOverride : '');
+    setLinkErr('');
+  }, [overrideId, m.folderUrl, rawOverride]);
+
+  const applyCustomLink = () => {
+    const trimmed = linkDraft.trim();
+    if (!trimmed) {
+      setLinkErr('');
+      setEditingLink(false);
+      onChangeUnitOverride(m.unitName, '');
+      return;
+    }
+    const parsedId = parseDriveFolderOverride(trimmed);
+    if (!parsedId) {
+      setLinkErr('Link hoặc ID thư mục Google Drive chưa hợp lệ.');
+      return;
+    }
+    setLinkErr('');
+    setEditingLink(false);
+    onChangeUnitOverride(m.unitName, parsedId);
+  };
+
+  return (
+    <tr>
+      <td style={{ textAlign: 'left', fontWeight: 600 }}>{m.unitName}</td>
+      <td style={{ textAlign: 'left' }}>
+        {discoveredFolders.length > 0 && !editingLink ? (
+          <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+            <select
+              aria-label={`Chọn thư mục Drive cho ${m.unitName}`}
+              value={overrideId || m.folderId}
+              onChange={(e) => onChangeUnitOverride(m.unitName, e.target.value)}
+              style={{ maxWidth: '250px' }}
+            >
+              <option value="">-- Tự động khớp theo tên --</option>
+              {isCustomExternal ? (
+                <option value={overrideId}>
+                  {m.folderName || `Link Drive riêng (${overrideId.slice(0, 10)}…)`}
+                </option>
+              ) : null}
+              {discoveredFolders.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="btn nho"
+              onClick={() => setEditingLink(true)}
+              title="Dán đường dẫn thư mục Drive riêng cho đơn vị này"
+            >
+              Dán link
+            </button>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            {m.folderName && !overrideId && !editingLink ? (
+              <small style={{ color: 'var(--ink-2)' }}>Tự động: {m.folderName}</small>
+            ) : null}
+            <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+              <input
+                type="url"
+                aria-label={`Đường dẫn Google Drive cho ${m.unitName}`}
+                value={linkDraft}
+                onChange={(e) => {
+                  setLinkDraft(e.target.value);
+                  if (linkErr) setLinkErr('');
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    applyCustomLink();
+                  }
+                }}
+                placeholder="Dán link hoặc ID thư mục Drive..."
+                style={{ minWidth: '210px', maxWidth: '280px', fontSize: '12.5px' }}
+              />
+              <button type="button" className="btn nho chinh" onClick={applyCustomLink}>
+                Lưu
+              </button>
+              {overrideId ? (
+                <button
+                  type="button"
+                  className="btn nho"
+                  onClick={() => {
+                    setLinkDraft('');
+                    setLinkErr('');
+                    setEditingLink(false);
+                    onChangeUnitOverride(m.unitName, '');
+                  }}
+                >
+                  Xóa
+                </button>
+              ) : editingLink ? (
+                <button
+                  type="button"
+                  className="btn nho"
+                  onClick={() => {
+                    setLinkErr('');
+                    setEditingLink(false);
+                  }}
+                >
+                  Hủy
+                </button>
+              ) : null}
+            </div>
+            {linkErr ? (
+              <small style={{ color: 'var(--st-crit)' }}>{linkErr}</small>
+            ) : null}
+          </div>
+        )}
+      </td>
+      <td style={{ textAlign: 'left' }}>
+        {m.matchType === 'auto' ? (
+          <span className="pill xong">
+            <i className="cham good" />
+            Tự động liên kết
+          </span>
+        ) : m.matchType === 'manual' ? (
+          <span className="pill dang">
+            <i className="cham neutral" />
+            Liên kết thủ công
+          </span>
+        ) : (
+          <span className="pill saphan">
+            <i className="cham warn" />
+            Chưa liên kết thư mục
+          </span>
+        )}
+      </td>
+      <td className="num">{m.fileCount}</td>
+      <td className="num" style={{ fontWeight: m.matchedCount ? 700 : 400 }}>
+        {m.matchedCount}
+      </td>
+      <td>
+        {m.folderUrl ? (
+          <a
+            href={m.folderUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="lienket"
+          >
+            Mở thư mục
+          </a>
+        ) : (
+          <span style={{ color: 'var(--ink-3)' }}>—</span>
+        )}
+      </td>
+    </tr>
   );
 }
 

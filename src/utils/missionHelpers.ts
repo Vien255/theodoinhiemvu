@@ -84,20 +84,111 @@ export const CO_QUAN_DAU_MOI = [
   'Ủy ban kiểm tra',
 ];
 
+export const DEFAULT_COMMUNE_UNIT_DEFS: Array<{ xa: string; loai: string }> = [
+  { xa: 'Ủy ban nhân dân xã', loai: 'Khối chính quyền' },
+  { xa: 'Ủy ban MTTQ Việt Nam xã', loai: 'Mặt trận - Đoàn thể' },
+  { xa: 'Đoàn TNCS Hồ Chí Minh xã', loai: 'Mặt trận - Đoàn thể' },
+  { xa: 'Hội Phụ nữ', loai: 'Mặt trận - Đoàn thể' },
+  { xa: 'Hội Cựu chiến binh', loai: 'Mặt trận - Đoàn thể' },
+  { xa: 'Hội Nông dân', loai: 'Mặt trận - Đoàn thể' },
+  { xa: 'Văn phòng Đảng ủy', loai: 'Cơ quan tham mưu, giúp việc Đảng ủy' },
+  { xa: 'Ban Xây dựng Đảng', loai: 'Cơ quan tham mưu, giúp việc Đảng ủy' },
+  { xa: 'Ủy ban kiểm tra Đảng ủy', loai: 'Cơ quan tham mưu, giúp việc Đảng ủy' },
+];
+
+export const DEFAULT_COMMUNE_UNIT_NAMES = DEFAULT_COMMUNE_UNIT_DEFS.map((u) => u.xa);
+
+export const PARTY_ORG_DEFS: Array<{ xa: string; loai: string }> = [
+  { xa: 'Chi bộ Thôn A Xóc - Cha Lỳ', loai: 'Chi bộ thôn' },
+  { xa: 'Chi bộ Thôn Cuôi - Tri', loai: 'Chi bộ thôn' },
+  { xa: 'Chi bộ Thôn Tà Rùng', loai: 'Chi bộ thôn' },
+  { xa: 'Chi bộ Thôn Cù Bai', loai: 'Chi bộ thôn' },
+  { xa: 'Chi bộ Trường Mầm non Hướng Lập', loai: 'Chi bộ trường học' },
+  { xa: 'Chi bộ Trường Tiểu học và THCS Hướng Việt', loai: 'Chi bộ trường học' },
+  { xa: 'Chi bộ Trường PTDT bán trú, Tiểu học và THCS Hướng Lập', loai: 'Chi bộ trường học' },
+  { xa: 'Chi bộ Văn phòng Đảng ủy', loai: 'Chi bộ cơ quan Đảng, đoàn thể' },
+  { xa: 'Chi bộ Ban Xây dựng Đảng', loai: 'Chi bộ cơ quan Đảng, đoàn thể' },
+  { xa: 'Chi bộ Ủy ban kiểm tra Đảng ủy', loai: 'Chi bộ cơ quan Đảng, đoàn thể' },
+  { xa: 'Chi bộ Ủy ban MTTQ Việt Nam xã', loai: 'Chi bộ cơ quan Đảng, đoàn thể' },
+  { xa: 'Chi bộ Hội đồng nhân dân xã', loai: 'Chi bộ cơ quan chính quyền, y tế' },
+  { xa: 'Chi bộ Văn phòng HĐND và UBND', loai: 'Chi bộ cơ quan chính quyền, y tế' },
+  { xa: 'Chi bộ Phòng Văn hóa - Xã hội', loai: 'Chi bộ cơ quan chính quyền, y tế' },
+  { xa: 'Chi bộ Phòng Kinh tế', loai: 'Chi bộ cơ quan chính quyền, y tế' },
+  { xa: 'Chi bộ Trạm Y tế', loai: 'Chi bộ cơ quan chính quyền, y tế' },
+  { xa: 'Chi bộ quân sự', loai: 'Chi bộ lực lượng vũ trang' },
+  { xa: 'Đảng bộ Công an xã', loai: 'Chi bộ lực lượng vũ trang' },
+];
+
+export const PARTY_ORG_NAMES = PARTY_ORG_DEFS.map((u) => u.xa);
+
+export const COLLECTIVE_PARTY_ORG_UNIT = 'Tổ chức cơ sở Đảng';
+export const COLLECTIVE_PARTY_ADVISORY_UNIT = 'Các cơ quan tham mưu, giúp việc Đảng ủy xã';
+export const COLLECTIVE_FRONT_MASS_ORG_UNIT =
+  'Ủy ban MTTQ Việt Nam và các tổ chức chính trị - xã hội xã';
+export const COLLECTIVE_UNIT_OPTIONS = [
+  COLLECTIVE_PARTY_ORG_UNIT,
+  COLLECTIVE_PARTY_ADVISORY_UNIT,
+  COLLECTIVE_FRONT_MASS_ORG_UNIT,
+] as const;
+
+export const PARTY_ADVISORY_UNIT_NAMES = DEFAULT_COMMUNE_UNIT_DEFS
+  .filter((u) => u.loai === 'Cơ quan tham mưu, giúp việc Đảng ủy')
+  .map((u) => u.xa);
+
+export const FRONT_MASS_ORG_UNIT_NAMES = DEFAULT_COMMUNE_UNIT_DEFS
+  .filter((u) => u.loai === 'Mặt trận - Đoàn thể')
+  .map((u) => u.xa);
+
 export const CANH_BAO_NGAY = 7;
 export const MOC_TUAN = 7;
 
 export const TIEN_TO_MA: Record<string, string> = {
-  'Bí thư Đảng ủy': 'NV-BTDU',
-  'Phó Bí thư Đảng ủy': 'NV-PBTDU',
-  'Thường trực Đảng ủy': 'NV-TTDU',
-  'Ban Thường vụ Đảng ủy': 'NV-BTVDU',
-  'Bí thư Tỉnh ủy': 'NV-BT',
-  'Phó Bí thư Tỉnh ủy': 'NV-PBT',
-  'Thường trực Tỉnh ủy': 'NV-TT',
-  'Ban Thường vụ Tỉnh ủy': 'NV-BTV',
-  'Ban Chấp hành Đảng bộ tỉnh': 'NV-BCH',
+  'Ban Thường vụ Tỉnh ủy': 'NV-TU',
+  'Ban Thường vụ Đảng ủy': 'NV-BTV',
+  'Bí thư Đảng ủy': 'NV-BT',
+  'Phó Bí thư Đảng ủy': 'NV-PBT',
+  'Thường trực Đảng ủy': 'NV-TT',
+  'Ban Chấp hành Đảng bộ tỉnh': 'NV-BCHTU',
+  'Bí thư Tỉnh ủy': 'NV-BTTU',
+  'Phó Bí thư Tỉnh ủy': 'NV-PBTTU',
+  'Thường trực Tỉnh ủy': 'NV-TTTU',
 };
+
+export function getTaskCodePrefix(nguon?: string): string {
+  const canonical = canonicalNguon(nguon);
+  return (canonical && TIEN_TO_MA[canonical]) || 'NV';
+}
+
+export function generateNextTaskCode(
+  nguon: string | undefined,
+  tasks: Array<Pick<Task, 'ma'>>
+): string {
+  const prefix = getTaskCodePrefix(nguon);
+  const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`^${escapedPrefix}-(\\d+)$`, 'i');
+  const usedCodes = new Set(
+    tasks.map((t) => String(t.ma || '').trim().toUpperCase()).filter(Boolean)
+  );
+
+  let maxNum = 0;
+  for (const code of usedCodes) {
+    const match = pattern.exec(code);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxNum) {
+        maxNum = n;
+      }
+    }
+  }
+
+  let nextNum = maxNum + 1;
+  let candidate = `${prefix}-${String(nextNum).padStart(2, '0')}`;
+  while (usedCodes.has(candidate.toUpperCase())) {
+    nextNum += 1;
+    candidate = `${prefix}-${String(nextNum).padStart(2, '0')}`;
+  }
+  return candidate;
+}
 
 export const TT_TEN: Record<StatusKey, string> = {
   quahan: 'Quá hạn',
@@ -300,7 +391,7 @@ export const tachMa = (ma?: string) => {
 export const soMa = (ma?: string): number => {
   const m = tachMa(ma);
   const thuTu = Object.values(TIEN_TO_MA);
-  if (m) return (thuTu.indexOf(m.tt) + 1 || 8) * 1e6 + m.so;
+  if (m) return (thuTu.indexOf(m.tt) + 1 || 10) * 1e6 + m.so;
   const c = /(\d+)\s*$/.exec(ma || '');
   return 9e6 + (c ? Number(c[1]) : 0);
 };
@@ -496,4 +587,27 @@ export function formatHistoryLabel(h: TaskHistoryItem): {
     xong,
     label: `${transition}${h.tt || ''}${progress}`,
   };
+}
+
+export function formatTaskVanBanWithDate(
+  vanBan?: string,
+  vanbanMap?: Record<string, VanBanDoc>
+): string {
+  const vb = chuanNgayChu(String(vanBan || '').trim());
+  if (!vb) return '';
+  if (/\d{1,2}\/\d{1,2}\/\d{4}/.test(vb)) return vb;
+  const doc = vanbanMap?.[khoaVB(vb)];
+  if (doc && hopLeISO(doc.ngay)) {
+    return `${vb} ${ngayVN(doc.ngay)}`;
+  }
+  return vb;
+}
+
+export function formatTaskHeaderTitle(
+  task: Pick<Task, 'ma' | 'vanBan'>,
+  vanbanMap?: Record<string, VanBanDoc>
+): string {
+  const ma = String(task.ma || '').trim();
+  const vb = formatTaskVanBanWithDate(task.vanBan, vanbanMap);
+  return [ma, vb].filter(Boolean).join(' · ') || 'Nhiệm vụ';
 }

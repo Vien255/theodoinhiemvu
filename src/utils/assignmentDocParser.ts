@@ -58,7 +58,7 @@ export function formatVanBanSymbolAndDate(docSymbol: string, docDate?: string): 
   const sym = docSymbol.trim();
   if (!sym) return '';
   if (docDate && hopLeISO(docDate)) {
-    return `${sym} ngày ${ngayVN(docDate)}`;
+    return `${sym} ${ngayVN(docDate)}`;
   }
   return sym;
 }

@@ -24,6 +24,7 @@ import type {
   UnitDriveMapping,
   VanBanDoc,
 } from '../types/mission';
+import { DEFAULT_COMMUNE_UNIT_DEFS, PARTY_ORG_DEFS } from '../utils/missionHelpers';
 import { createDefaultSocioEconomicDataset, normalizeSocioEconomicDataset } from '../utils/socioEconomic';
 import {
   db,
@@ -34,6 +35,8 @@ import {
 
 const DEFAULT_DRIVE_FOLDER =
   'https://drive.google.com/drive/folders/1smkgJn6tyCEofjvdfMqsdm7R31PlaU6a?usp=sharing';
+export const DEFAULT_PARTY_DRIVE_FOLDER =
+  'https://drive.google.com/drive/folders/1HWr8qSxxRLW1f9H26xJL7dX0FCeLWAHo?usp=sharing';
 
 function dataAssetUrl(filename: string): string {
   const base = import.meta.env.BASE_URL || './';
@@ -663,18 +666,22 @@ export async function ensureViewerMirrorSync(adminUid: string): Promise<void> {
       wsTasksSnap,
       wsSocioSnap,
       wsDriveSnap,
+      wsPartyDriveSnap,
       wsRosterSnap,
       vTasksSnap,
       vSocioSnap,
       vDriveSnap,
+      vPartyDriveSnap,
     ] = await Promise.all([
       getDoc(doc(db, 'workspace', 'tasks')),
       getDoc(doc(db, 'workspace', 'socioEconomic')),
       getDoc(doc(db, 'workspace', 'drive')),
+      getDoc(doc(db, 'workspace', 'partyDrive')),
       getDoc(doc(db, 'workspace', 'roster')),
       getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks')),
       getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'socioEconomic')),
       getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'drive')),
+      getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'partyDrive')),
     ]);
 
     const batch = writeBatch(db);
@@ -756,6 +763,44 @@ export async function ensureViewerMirrorSync(adminUid: string): Promise<void> {
             : {};
         batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'drive'), {
           driveUrl: String(d.driveUrl || DEFAULT_DRIVE_FOLDER).slice(0, 500),
+          customOverrides: sanitizeForFirestore(rawOverrides),
+          discoveredFolders: sanitizeForFirestore(
+            (Array.isArray(d.discoveredFolders) ? d.discoveredFolders : []).slice(0, 300)
+          ),
+          driveMappings: sanitizeForFirestore(
+            (Array.isArray(d.driveMappings) ? d.driveMappings : []).slice(0, 300)
+          ),
+          scannedFiles: sanitizeForFirestore(
+            (Array.isArray(d.scannedFiles) ? d.scannedFiles : []).slice(0, 1500)
+          ),
+          driveSummary: sanitizeForFirestore(d.driveSummary ?? null),
+          updatedByUid: adminUid,
+          updatedAt: serverTimestamp(),
+        });
+        hasWrites = true;
+      }
+    }
+
+    if (wsPartyDriveSnap.exists()) {
+      const d = wsPartyDriveSnap.data();
+      const vd = vPartyDriveSnap.exists() ? vPartyDriveSnap.data() : null;
+      const wsFilesCount = Array.isArray(d.scannedFiles) ? d.scannedFiles.length : 0;
+      const vFilesCount = vd && Array.isArray(vd.scannedFiles) ? vd.scannedFiles.length : 0;
+      const partyNeedSync =
+        !vPartyDriveSnap.exists() ||
+        String(d.driveUrl || '') !== String(vd?.driveUrl || '') ||
+        wsFilesCount !== vFilesCount ||
+        timestampSeconds(d.updatedAt) > timestampSeconds(vd?.updatedAt);
+
+      if (partyNeedSync) {
+        const rawOverrides =
+          d.customOverrides && typeof d.customOverrides === 'object'
+            ? Object.fromEntries(
+                Object.entries(d.customOverrides as Record<string, unknown>).slice(0, 100)
+              )
+            : {};
+        batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'partyDrive'), {
+          driveUrl: String(d.driveUrl || DEFAULT_PARTY_DRIVE_FOLDER).slice(0, 500),
           customOverrides: sanitizeForFirestore(rawOverrides),
           discoveredFolders: sanitizeForFirestore(
             (Array.isArray(d.discoveredFolders) ? d.discoveredFolders : []).slice(0, 300)
@@ -883,6 +928,7 @@ export function subscribeWorkspace(
     onTasks: (state: WorkspaceTasksState) => void;
     onSocioEconomic: (dataset: SocioEconomicDataset) => void;
     onDrive: (drive: WorkspaceDriveState) => void;
+    onPartyDrive?: (drive: WorkspaceDriveState) => void;
     onError: (err: unknown) => void;
   },
   viewerKey?: string
@@ -896,10 +942,16 @@ export function subscribeWorkspace(
   const driveDocRef = viewerKey
     ? doc(db, 'viewerSpaces', viewerKey, 'docs', 'drive')
     : doc(db, 'workspace', 'drive');
+  const partyDriveDocRef = viewerKey
+    ? doc(db, 'viewerSpaces', viewerKey, 'docs', 'partyDrive')
+    : doc(db, 'workspace', 'partyDrive');
 
   const tasksPath = viewerKey ? `viewerSpaces/${viewerKey}/docs/tasks` : 'workspace/tasks';
   const socioPath = viewerKey ? `viewerSpaces/${viewerKey}/docs/socioEconomic` : 'workspace/socioEconomic';
   const drivePath = viewerKey ? `viewerSpaces/${viewerKey}/docs/drive` : 'workspace/drive';
+  const partyDrivePath = viewerKey
+    ? `viewerSpaces/${viewerKey}/docs/partyDrive`
+    : 'workspace/partyDrive';
 
   const unsubTasks = onSnapshot(
     tasksDocRef,
@@ -984,10 +1036,58 @@ export function subscribeWorkspace(
     }
   );
 
+  const unsubPartyDrive = handlers.onPartyDrive
+    ? onSnapshot(
+        partyDriveDocRef,
+        (snap) => {
+          if (!snap.exists()) {
+            handlers.onPartyDrive?.({
+              driveUrl: DEFAULT_PARTY_DRIVE_FOLDER,
+              customOverrides: {},
+              discoveredFolders: [],
+              driveMappings: [],
+              scannedFiles: [],
+              driveSummary: null,
+            });
+            return;
+          }
+          const d = snap.data();
+          handlers.onPartyDrive?.({
+            driveUrl:
+              typeof d.driveUrl === 'string' && d.driveUrl
+                ? d.driveUrl
+                : DEFAULT_PARTY_DRIVE_FOLDER,
+            customOverrides:
+              d.customOverrides && typeof d.customOverrides === 'object'
+                ? (d.customOverrides as Record<string, string>)
+                : {},
+            discoveredFolders: Array.isArray(d.discoveredFolders)
+              ? (d.discoveredFolders as DriveFolderInfo[])
+              : [],
+            driveMappings: Array.isArray(d.driveMappings)
+              ? (d.driveMappings as UnitDriveMapping[])
+              : [],
+            scannedFiles: Array.isArray(d.scannedFiles)
+              ? (d.scannedFiles as DriveScannedFile[])
+              : [],
+            driveSummary: (d.driveSummary as DriveSyncSummary | null) || null,
+          });
+        },
+        (error) => {
+          try {
+            handleFirestoreError(error, OperationType.GET, partyDrivePath);
+          } catch (wrapped) {
+            handlers.onError(wrapped);
+          }
+        }
+      )
+    : () => {};
+
   return () => {
     unsubTasks();
     unsubSocio();
     unsubDrive();
+    unsubPartyDrive();
   };
 }
 
@@ -1039,9 +1139,10 @@ export async function saveFirestoreTasks(
 }
 
 export async function saveFirestoreSocioEconomic(
-  adminUid: string,
+  writerInput: TaskWriterContext | string,
   dataset: SocioEconomicDataset
 ): Promise<{ luuLuc: string; socioEconomic: SocioEconomicDataset }> {
+  const writer = normalizeTaskWriter(writerInput);
   const luuLuc = new Date().toISOString().slice(0, 64);
   const path = 'workspace/socioEconomic';
   const nam =
@@ -1054,20 +1155,37 @@ export async function saveFirestoreSocioEconomic(
     .trim()
     .slice(0, 260);
   const rows = sanitizeForFirestore(dataset.rows.slice(0, 500));
-  const payload: Record<string, unknown> = {
-    nam,
-    tieuDe,
-    capNhatLuc: luuLuc,
-    rows,
-    updatedByUid: adminUid,
-    updatedAt: serverTimestamp(),
-  };
-  if (dataset.tepNguon && dataset.tepNguon.trim()) {
-    payload.tepNguon = dataset.tepNguon.trim().slice(0, 200);
-  }
   try {
-    const viewerKey = await getOrEnsureViewerKey(adminUid);
     const batch = writeBatch(db);
+    let viewerKey = writer.viewerKey || '';
+    let actorRefId = writer.uid;
+
+    if (writer.authMethod === 'phone') {
+      if (!writer.editorKey || !viewerKey) {
+        throw new Error('Số điện thoại này chưa được phân quyền nhập dữ liệu.');
+      }
+      const proofId = generateProofId();
+      actorRefId = proofId;
+      batch.set(doc(db, 'editorSpaces', writer.editorKey, 'activity', proofId), {
+        proofId,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      viewerKey = await getOrEnsureViewerKey(writer.uid);
+    }
+
+    const payload: Record<string, unknown> = {
+      nam,
+      tieuDe,
+      capNhatLuc: luuLuc,
+      rows,
+      updatedByUid: actorRefId,
+      updatedAt: serverTimestamp(),
+    };
+    if (dataset.tepNguon && dataset.tepNguon.trim()) {
+      payload.tepNguon = dataset.tepNguon.trim().slice(0, 200);
+    }
+
     batch.set(doc(db, 'workspace', 'socioEconomic'), payload);
     batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'socioEconomic'), payload);
     await batch.commit();
@@ -1082,6 +1200,9 @@ export async function saveFirestoreSocioEconomic(
       },
     };
   } catch (err) {
+    if (err instanceof Error && err.message.includes('chưa được phân quyền')) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
@@ -1150,17 +1271,101 @@ export async function saveFirestoreDriveState(
   }
 }
 
-const DEFAULT_COMMUNE_UNIT_DEFS: Array<{ xa: string; loai: string }> = [
-  { xa: 'Ủy ban nhân dân xã', loai: 'Khối chính quyền' },
-  { xa: 'Ủy ban MTTQ Việt Nam xã', loai: 'Mặt trận - Đoàn thể' },
-  { xa: 'Văn phòng Đảng ủy', loai: 'Cơ quan tham mưu, giúp việc Đảng ủy' },
-  { xa: 'Ban Xây dựng Đảng', loai: 'Cơ quan tham mưu, giúp việc Đảng ủy' },
-  { xa: 'Ủy ban kiểm tra Đảng ủy', loai: 'Cơ quan tham mưu, giúp việc Đảng ủy' },
-];
+export async function saveFirestorePartyDriveState(
+  adminUid: string,
+  state: Partial<WorkspaceDriveState> & {
+    tasks?: Task[];
+    vanban?: VanBanDoc[];
+  }
+): Promise<string> {
+  const luuLuc = new Date().toISOString().slice(0, 64);
+  const path = 'workspace/partyDrive';
+  try {
+    const [existingDrive, viewerKey] = await Promise.all([
+      getDoc(doc(db, 'workspace', 'partyDrive')),
+      getOrEnsureViewerKey(adminUid),
+    ]);
+    const prev = existingDrive.exists() ? existingDrive.data() : {};
+
+    const rawOverrides =
+      state.customOverrides ?? (prev.customOverrides as Record<string, string>) ?? {};
+    const clampedOverrides = Object.fromEntries(
+      Object.entries(rawOverrides).slice(0, 100)
+    );
+
+    const drivePayload = {
+      driveUrl: String(state.driveUrl ?? prev.driveUrl ?? DEFAULT_PARTY_DRIVE_FOLDER).slice(0, 500),
+      customOverrides: sanitizeForFirestore(clampedOverrides),
+      discoveredFolders: sanitizeForFirestore(
+        (state.discoveredFolders ?? (prev.discoveredFolders as unknown[]) ?? []).slice(0, 300)
+      ),
+      driveMappings: sanitizeForFirestore(
+        (state.driveMappings ?? (prev.driveMappings as unknown[]) ?? []).slice(0, 300)
+      ),
+      scannedFiles: sanitizeForFirestore(
+        (state.scannedFiles ?? (prev.scannedFiles as unknown[]) ?? []).slice(0, 1500)
+      ),
+      driveSummary: sanitizeForFirestore(
+        state.driveSummary !== undefined ? state.driveSummary : prev.driveSummary ?? null
+      ),
+      updatedByUid: adminUid,
+      updatedAt: serverTimestamp(),
+    };
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'workspace', 'partyDrive'), drivePayload);
+    batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'partyDrive'), drivePayload);
+
+    if (Array.isArray(state.tasks)) {
+      const tasksPayload = {
+        tasks: sanitizeForFirestore(state.tasks.slice(0, 1500)),
+        vanban: sanitizeForFirestore((state.vanban || []).slice(0, 500)),
+        luuLuc,
+        updatedByUid: adminUid,
+        updatedAt: serverTimestamp(),
+      };
+      batch.set(doc(db, 'workspace', 'tasks'), tasksPayload);
+      batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks'), tasksPayload);
+    }
+
+    await batch.commit();
+    return luuLuc;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
 
 export function createDefaultCommuneDataset(): CommuneDataset {
   const ds: CommuneDataset['ds'] = {};
   const rows = DEFAULT_COMMUNE_UNIT_DEFS.map((u, idx) => {
+    ds[u.xa] = { ht: [], tre: [], dth: [], qh: [] };
+    return {
+      hang: idx + 1,
+      xa: u.xa,
+      loai: u.loai,
+      giao: 0,
+      ht: 0,
+      ht_tre: 0,
+      dth: 0,
+      qh: 0,
+      tl: 0,
+      diem: 0,
+      qh_ngay: 0,
+      tre_ngay: 0,
+      xep_loai: '',
+    };
+  });
+  return {
+    moc: '',
+    rows,
+    nv: {},
+    ds,
+  };
+}
+
+export function createDefaultPartyOrgDataset(): CommuneDataset {
+  const ds: CommuneDataset['ds'] = {};
+  const rows = PARTY_ORG_DEFS.map((u, idx) => {
     ds[u.xa] = { ht: [], tre: [], dth: [], qh: [] };
     return {
       hang: idx + 1,
@@ -1192,11 +1397,36 @@ export async function loadCommuneSeedData(): Promise<CommuneDataset> {
     if (res.ok) {
       const parsed = (await res.json()) as Partial<CommuneDataset> | null;
       if (parsed && Array.isArray(parsed.rows) && parsed.rows.length > 0) {
+        const existingNames = new Set(parsed.rows.map((r) => r.xa));
+        const mergedRows = [...parsed.rows];
+        const mergedDs = parsed.ds && typeof parsed.ds === 'object' ? { ...parsed.ds } : {};
+        for (const def of DEFAULT_COMMUNE_UNIT_DEFS) {
+          if (!existingNames.has(def.xa)) {
+            mergedRows.push({
+              hang: mergedRows.length + 1,
+              xa: def.xa,
+              loai: def.loai,
+              giao: 0,
+              ht: 0,
+              ht_tre: 0,
+              dth: 0,
+              qh: 0,
+              tl: 0,
+              diem: 0,
+              qh_ngay: 0,
+              tre_ngay: 0,
+              xep_loai: '',
+            });
+            if (!mergedDs[def.xa]) {
+              mergedDs[def.xa] = { ht: [], tre: [], dth: [], qh: [] };
+            }
+          }
+        }
         return {
           moc: typeof parsed.moc === 'string' ? parsed.moc : '',
-          rows: parsed.rows,
+          rows: mergedRows,
           nv: parsed.nv && typeof parsed.nv === 'object' ? parsed.nv : {},
-          ds: parsed.ds && typeof parsed.ds === 'object' ? parsed.ds : {},
+          ds: mergedDs,
         };
       }
     }
