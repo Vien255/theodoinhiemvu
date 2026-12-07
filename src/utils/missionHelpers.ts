@@ -82,6 +82,10 @@ export const CO_QUAN_DAU_MOI = [
   'Ban Xây dựng Đảng',
   'Văn phòng Đảng ủy',
   'Ủy ban kiểm tra',
+  'Đoàn TNCS Hồ Chí Minh xã',
+  'Hội Phụ nữ',
+  'Hội Cựu chiến binh',
+  'Hội Nông dân',
 ];
 
 export const DEFAULT_COMMUNE_UNIT_DEFS: Array<{ xa: string; loai: string }> = [
