@@ -479,19 +479,19 @@
     },
     "/workspace/tasks": {
       "schema": { "$ref": "#/entities/WorkspaceTasksDoc" },
-      "description": "Shared tasks and reference documents"
+      "description": "Shared tasks and reference documents (public read-only via app link; verified Gmail admin/editor writes)"
     },
     "/workspace/socioEconomic": {
       "schema": { "$ref": "#/entities/WorkspaceSocioEconomicDoc" },
-      "description": "Shared socio-economic indicators table"
+      "description": "Shared socio-economic indicators table (public read-only via app link; verified Gmail admin/editor writes)"
     },
     "/workspace/drive": {
       "schema": { "$ref": "#/entities/WorkspaceDriveDoc" },
-      "description": "Shared Google Drive folder mapping and scan state"
+      "description": "Shared Google Drive folder mapping and scan state (public read-only summary via app link; admin writes)"
     },
     "/workspace/partyDrive": {
       "schema": { "$ref": "#/entities/WorkspaceDriveDoc" },
-      "description": "Shared Google Drive folder mapping and scan state for Party base organizations"
+      "description": "Shared Google Drive folder mapping and scan state for Party base organizations (public read-only summary via app link; admin writes)"
     },
     "/workspace/roster": {
       "schema": { "$ref": "#/entities/WorkspaceRosterDoc" },
@@ -535,7 +535,7 @@
     },
     "/taskFiles/{fileId}": {
       "schema": { "$ref": "#/entities/TaskAssignmentFileDoc" },
-      "description": "Uploaded assignment document files attached to individual tasks"
+      "description": "Uploaded assignment document files attached to individual tasks (public get by ID; verified Gmail admin/editor writes)"
     },
     "/test/connection": {
       "schema": { "$ref": "#/entities/ConnectionCheck" },

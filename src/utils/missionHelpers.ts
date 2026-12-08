@@ -1,10 +1,14 @@
 import type {
   DashboardCounts,
   DateFilterType,
+  LeadershipAssignment,
+  LeadershipRole,
+  LeadershipTitle,
   StatusInfo,
   StatusKey,
   Task,
   TaskHistoryItem,
+  TaskWeight,
   TooltipData,
   VanBanDoc,
 } from '../types/mission';
@@ -154,6 +158,237 @@ export const FRONT_MASS_ORG_UNIT_NAMES = DEFAULT_COMMUNE_UNIT_DEFS
   .filter((u) => u.loai === 'Mặt trận - Đoàn thể')
   .map((u) => u.xa);
 
+export const THUONG_TRUC_LEADERS: LeadershipTitle[] = [
+  'Bí thư Đảng ủy',
+  'Phó Bí thư Thường trực',
+  'Phó Bí thư, Chủ tịch UBND xã',
+];
+
+export const LEADERSHIP_ROLE_LABELS: Record<LeadershipRole, string> = {
+  direct: 'Chỉ đạo trực tiếp',
+  monitor: 'Phối hợp theo dõi',
+};
+
+export const TASK_WEIGHT_OPTIONS: Array<{
+  value: TaskWeight;
+  label: string;
+  shortLabel: string;
+}> = [
+  { value: 1, label: 'Mức 1 · Thường xuyên (×1)', shortLabel: '×1' },
+  { value: 2, label: 'Mức 2 · Trọng tâm (×2)', shortLabel: '×2' },
+  { value: 3, label: 'Mức 3 · Đột xuất / Đặc biệt (×3)', shortLabel: '×3' },
+];
+
+export function normalizeTaskWeight(raw: unknown): TaskWeight {
+  const n = Number(raw);
+  if (n >= 3) return 3;
+  if (n >= 2) return 2;
+  return 1;
+}
+
+export function normalizeLeadershipTitle(raw: unknown): LeadershipTitle | null {
+  const clean = String(raw || '')
+    .trim()
+    .toLowerCase();
+  if (!clean) return null;
+  if (clean.includes('phó bí thư thường trực') || clean.includes('pho bi thu thuong truc')) {
+    return 'Phó Bí thư Thường trực';
+  }
+  if (
+    clean.includes('chủ tịch ubnd') ||
+    clean.includes('chu tich ubnd') ||
+    clean === 'phó bí thư' ||
+    clean === 'pho bi thu' ||
+    clean.includes('phó bí thư đảng ủy') ||
+    clean.includes('pho bi thu dang uy')
+  ) {
+    return 'Phó Bí thư, Chủ tịch UBND xã';
+  }
+  if (clean === 'bí thư' || clean === 'bi thu' || clean.includes('bí thư đảng ủy')) {
+    return 'Bí thư Đảng ủy';
+  }
+  return null;
+}
+
+export function normalizeLeadershipAssignments(raw: unknown): LeadershipAssignment[] {
+  if (!Array.isArray(raw)) return [];
+  const byTitle = new Map<LeadershipTitle, LeadershipAssignment>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const title = normalizeLeadershipTitle(obj.chucDanh);
+    if (!title) continue;
+    const vaiTro: LeadershipRole = obj.vaiTro === 'monitor' ? 'monitor' : 'direct';
+    const existing = byTitle.get(title);
+    if (!existing) {
+      byTitle.set(title, { chucDanh: title, vaiTro });
+    } else if (existing.vaiTro === 'monitor' && vaiTro === 'direct') {
+      byTitle.set(title, { chucDanh: title, vaiTro: 'direct' });
+    }
+  }
+  return [...byTitle.values()];
+}
+
+export function formatLeadershipSummary(assignments?: LeadershipAssignment[]): string {
+  const normalized = normalizeLeadershipAssignments(assignments);
+  if (!normalized.length) return '';
+  return normalized
+    .map((a) => `${a.chucDanh} (${LEADERSHIP_ROLE_LABELS[a.vaiTro]})`)
+    .join('; ');
+}
+
+export function getTaskChairLeaders(t: Pick<Task, 'lanhDaoPhuTrach' | 'nguon'>): LeadershipTitle[] {
+  const assigned = normalizeLeadershipAssignments(t.lanhDaoPhuTrach);
+  const direct = assigned.filter((a) => a.vaiTro === 'direct').map((a) => a.chucDanh);
+  if (direct.length > 0) return direct;
+  if (assigned.length === 0) {
+    const fromNguon = normalizeLeadershipTitle(t.nguon);
+    if (fromNguon) return [fromNguon];
+  }
+  return [];
+}
+
+export function getTaskMonitorLeaders(t: Pick<Task, 'lanhDaoPhuTrach'>): LeadershipTitle[] {
+  return normalizeLeadershipAssignments(t.lanhDaoPhuTrach)
+    .filter((a) => a.vaiTro === 'monitor')
+    .map((a) => a.chucDanh);
+}
+
+const GOV_COMMUNE_UNIT_SET = new Set([
+  'Ủy ban nhân dân xã',
+  'Văn phòng HĐND và UBND',
+  'Phòng Kinh tế',
+  'Phòng Văn hóa - Xã hội',
+  'Trung tâm PVHCC',
+  'Chi bộ Văn phòng HĐND và UBND',
+  'Chi bộ Phòng Văn hóa - Xã hội',
+  'Chi bộ Phòng Kinh tế',
+  'Chi bộ Trạm Y tế',
+]);
+
+const GOV_LINH_VUC_SET = new Set([
+  'Kinh tế - xã hội',
+  'Giáo dục',
+  'Hạ tầng - Giao thông',
+  'Du lịch - Văn hóa',
+  'Năng lượng',
+  'Chuyển đổi số - CCHC',
+  'Khu kinh tế - Đầu tư',
+  'Tài chính - Ngân sách',
+  'Đất đai - Môi trường',
+  'Nông nghiệp - NTM',
+  'Nước sạch',
+  'Y tế',
+  'An sinh xã hội',
+]);
+
+export function suggestLeadershipForTask(params: {
+  linhVuc?: string;
+  donVi?: string;
+  nguon?: string;
+}): {
+  assignments: LeadershipAssignment[];
+  reason: string;
+} {
+  const donVi = String(params.donVi || '').trim();
+  const linhVuc = String(params.linhVuc || '').trim();
+  const nguon = canonicalNguon(params.nguon);
+
+  const isPartyUnit =
+    donVi === COLLECTIVE_PARTY_ORG_UNIT ||
+    donVi === COLLECTIVE_PARTY_ADVISORY_UNIT ||
+    PARTY_ADVISORY_UNIT_NAMES.includes(donVi) ||
+    ((donVi.startsWith('Chi bộ ') || donVi.startsWith('Đảng bộ ')) &&
+      !GOV_COMMUNE_UNIT_SET.has(donVi));
+
+  const isFrontMassUnit =
+    donVi === COLLECTIVE_FRONT_MASS_ORG_UNIT ||
+    FRONT_MASS_ORG_UNIT_NAMES.includes(donVi) ||
+    donVi === 'Chi bộ Ủy ban MTTQ Việt Nam xã';
+
+  const isGovUnit = GOV_COMMUNE_UNIT_SET.has(donVi);
+
+  const isStrategicPartyField =
+    linhVuc === 'Xây dựng Đảng, kiểm tra, giám sát' ||
+    linhVuc === 'Tổ chức - Cán bộ' ||
+    linhVuc === 'Quốc phòng - An ninh' ||
+    linhVuc === 'An ninh - Quốc phòng' ||
+    linhVuc === 'Thanh tra - Tiếp dân' ||
+    linhVuc === 'Đối ngoại';
+
+  const isFrontField = linhVuc === 'Mặt trận - đoàn thể';
+  const isGovField = GOV_LINH_VUC_SET.has(linhVuc);
+
+  // 1. Khối chính quyền, KT-XH, hành chính công -> Phó Bí thư, Chủ tịch UBND xã chủ đạo
+  if (isGovUnit || (!isPartyUnit && !isFrontMassUnit && isGovField)) {
+    return {
+      assignments: [
+        { chucDanh: 'Phó Bí thư, Chủ tịch UBND xã', vaiTro: 'direct' },
+      ],
+      reason: 'Khối chính quyền, kinh tế - xã hội, hành chính công → Phó Bí thư, Chủ tịch UBND xã chỉ đạo trực tiếp.',
+    };
+  }
+
+  // 2. Mặt trận & các tổ chức chính trị - xã hội -> Phó Bí thư Thường trực chỉ đạo, Bí thư theo dõi
+  if (isFrontMassUnit || (!isPartyUnit && isFrontField)) {
+    return {
+      assignments: [
+        { chucDanh: 'Phó Bí thư Thường trực', vaiTro: 'direct' },
+        { chucDanh: 'Bí thư Đảng ủy', vaiTro: 'monitor' },
+      ],
+      reason: 'Khối Mặt trận - Đoàn thể → Phó Bí thư Thường trực chỉ đạo trực tiếp.',
+    };
+  }
+
+  // 3. Khối Đảng / Tổ chức cơ sở Đảng / Cơ quan tham mưu giúp việc Đảng ủy
+  if (isPartyUnit || isStrategicPartyField) {
+    if (
+      donVi === 'Ban Xây dựng Đảng' ||
+      donVi === 'Ủy ban kiểm tra Đảng ủy' ||
+      donVi === 'Chi bộ quân sự' ||
+      donVi === 'Đảng bộ Công an xã' ||
+      isStrategicPartyField
+    ) {
+      return {
+        assignments: [
+          { chucDanh: 'Bí thư Đảng ủy', vaiTro: 'direct' },
+          { chucDanh: 'Phó Bí thư Thường trực', vaiTro: 'monitor' },
+        ],
+        reason: 'Khối Đảng, tổ chức - kiểm tra, nội chính → Bí thư Đảng ủy chỉ đạo trực tiếp.',
+      };
+    }
+    return {
+      assignments: [
+        { chucDanh: 'Phó Bí thư Thường trực', vaiTro: 'direct' },
+        { chucDanh: 'Bí thư Đảng ủy', vaiTro: 'monitor' },
+      ],
+      reason: 'Khối cơ quan tham mưu Đảng ủy / Tổ chức cơ sở Đảng → Phó Bí thư Thường trực chỉ đạo trực tiếp.',
+    };
+  }
+
+  // 4. Fallback theo nguồn giao
+  if (nguon === 'Bí thư Đảng ủy' || nguon === 'Bí thư Tỉnh ủy') {
+    return {
+      assignments: [{ chucDanh: 'Bí thư Đảng ủy', vaiTro: 'direct' }],
+      reason: `Theo nguồn giao ${nguon} → Bí thư Đảng ủy chỉ đạo trực tiếp.`,
+    };
+  }
+  if (nguon === 'Phó Bí thư Đảng ủy') {
+    return {
+      assignments: [{ chucDanh: 'Phó Bí thư Thường trực', vaiTro: 'direct' }],
+      reason: 'Theo nguồn giao Phó Bí thư Đảng ủy → Phó Bí thư Thường trực chỉ đạo trực tiếp.',
+    };
+  }
+
+  return {
+    assignments: [
+      { chucDanh: 'Bí thư Đảng ủy', vaiTro: 'direct' },
+      { chucDanh: 'Phó Bí thư Thường trực', vaiTro: 'monitor' },
+    ],
+    reason: 'Gợi ý mặc định cho nhiệm vụ chung → Bí thư Đảng ủy chỉ đạo trực tiếp.',
+  };
+}
+
 export const CANH_BAO_NGAY = 7;
 export const MOC_TUAN = 7;
 
@@ -297,6 +532,28 @@ export const chuanNgayChu = (s?: string): string =>
       +d >= 1 && +d <= 31 && +mo >= 1 && +mo <= 12 ? `${a}${p2(d)}/${p2(mo)}/${y}` : m
   );
 
+export function coerceTaskText(val: unknown): string {
+  if (val == null) return '';
+  if (typeof val === 'string') return val;
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (typeof val === 'object') {
+    const obj = val as { toDate?: () => Date; seconds?: number };
+    if (typeof obj.toDate === 'function') {
+      try {
+        const d = obj.toDate();
+        if (d instanceof Date && !Number.isNaN(d.getTime())) return d.toISOString();
+      } catch {
+        return '';
+      }
+    }
+    if (typeof obj.seconds === 'number' && Number.isFinite(obj.seconds)) {
+      const d = new Date(obj.seconds * 1000);
+      return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+    }
+  }
+  return '';
+}
+
 const TRUONG_CHU: Array<keyof Task> = [
   'noiDung',
   'vanBan',
@@ -307,20 +564,99 @@ const TRUONG_CHU: Array<keyof Task> = [
   'vbPhanCong',
 ];
 
-export function chuanNgayNV(t: Task): Task {
-  const copy: Task = { ...t };
+const ALL_TEXT_FIELDS: Array<keyof Task> = [
+  'ma',
+  'nguon',
+  'vanBan',
+  'linhVuc',
+  'noiDung',
+  'donVi',
+  'phoiHop',
+  'chuTriUB',
+  'dauMoi',
+  'vbPhanCong',
+  'han',
+  'hanGoc',
+  'dinhKy',
+  'trangThai',
+  'ketQua',
+  'ghiChu',
+  'ngayBanHanh',
+  'capNhat',
+  'taoLuc',
+];
+
+export function chuanNgayNV(t: Task, fallbackIndex = 0): Task {
+  const src: Record<string, unknown> =
+    t && typeof t === 'object' ? (t as unknown as Record<string, unknown>) : {};
+  const copy: Task = { ...(src as unknown as Task) };
+
+  for (const f of ALL_TEXT_FIELDS) {
+    const text = coerceTaskText(src[f]);
+    if (text !== '' || src[f] !== undefined) {
+      (copy[f] as unknown as string) = text;
+    }
+  }
+
   for (const f of TRUONG_CHU) {
     if (typeof copy[f] === 'string') {
       (copy[f] as unknown as string) = chuanNgayChu(copy[f] as string);
     }
   }
-  if (Array.isArray(copy.lichSu)) {
-    copy.lichSu = copy.lichSu.map((h) =>
-      h && typeof h === 'object'
-        ? { ...h, vb: chuanNgayChu(h.vb), nd: chuanNgayChu(h.nd) }
-        : h
-    );
+
+  const rawId = coerceTaskText(src.id).trim();
+  const rawMa = coerceTaskText(copy.ma).trim();
+  copy.id = rawId || (rawMa ? `nv-${rawMa}-${fallbackIndex}` : `nv-row-${fallbackIndex}`);
+  copy.ma = rawMa;
+  copy.tienDo =
+    typeof src.tienDo === 'number' && Number.isFinite(src.tienDo)
+      ? src.tienDo
+      : Number(src.tienDo) || 0;
+
+  if (Array.isArray(src.lichSu)) {
+    copy.lichSu = src.lichSu
+      .filter((h): h is TaskHistoryItem => Boolean(h && typeof h === 'object'))
+      .map((h) => ({
+        ...h,
+        luc: coerceTaskText((h as unknown as Record<string, unknown>).luc),
+        tt: coerceTaskText((h as unknown as Record<string, unknown>).tt) || 'Đang thực hiện',
+        ttCu:
+          (h as unknown as Record<string, unknown>).ttCu !== undefined
+            ? coerceTaskText((h as unknown as Record<string, unknown>).ttCu)
+            : undefined,
+        td:
+          (h as unknown as Record<string, unknown>).td != null
+            ? Number((h as unknown as Record<string, unknown>).td) || 0
+            : undefined,
+        vb: chuanNgayChu(coerceTaskText((h as unknown as Record<string, unknown>).vb)),
+        nd: chuanNgayChu(coerceTaskText((h as unknown as Record<string, unknown>).nd)),
+      }));
+  } else {
+    copy.lichSu = [];
   }
+
+  if (Array.isArray(src.minhChung)) {
+    copy.minhChung = src.minhChung.filter(
+      (m): m is NonNullable<Task['minhChung']>[number] => Boolean(m && typeof m === 'object')
+    );
+  } else {
+    copy.minhChung = [];
+  }
+
+  if (copy.vbGiaoFile && typeof copy.vbGiaoFile !== 'object') {
+    copy.vbGiaoFile = undefined;
+  }
+  if (copy.minhChungFile && typeof copy.minhChungFile !== 'object') {
+    copy.minhChungFile = undefined;
+  }
+
+  const normalizedLeadership = normalizeLeadershipAssignments(src.lanhDaoPhuTrach);
+  copy.lanhDaoPhuTrach = normalizedLeadership.length > 0 ? normalizedLeadership : undefined;
+  copy.trongSo =
+    src.trongSo !== undefined && src.trongSo !== null && src.trongSo !== ''
+      ? normalizeTaskWeight(src.trongSo)
+      : undefined;
+
   return copy;
 }
 
@@ -352,8 +688,10 @@ export function diffDaysISO(laterISO: string, earlierISO: string): number {
 
 export function ngayBanHanhCua(t: Task): string {
   if (t.ngayBanHanh && hopLeISO(t.ngayBanHanh)) return t.ngayBanHanh;
-  const dates = (t.minhChung || [])
-    .map((m) => m.docDate || '')
+  const list = Array.isArray(t.minhChung) ? t.minhChung : [];
+  const dates = list
+    .filter((m): m is NonNullable<typeof m> => Boolean(m && typeof m === 'object'))
+    .map((m) => coerceTaskText(m.docDate))
     .filter((d) => hopLeISO(d))
     .sort();
   return dates.length ? dates[dates.length - 1] : '';
@@ -573,12 +911,17 @@ export function khoangNhanh(k: string): [string, string] {
 
 export function extractReportingCommunesCount(t: Task): number {
   if (!t.ketQua) return 0;
-  const d = String(t.ketQua)
+  const d = coerceTaskText(t.ketQua)
     .split('\n')
     .map((x) => x.trim())
     .filter(Boolean);
   const X = new Set<string>();
-  d.concat((t.lichSu || []).map((l) => String(l.nd || ''))).forEach((x) => {
+  const ls = Array.isArray(t.lichSu) ? t.lichSu : [];
+  d.concat(
+    ls
+      .filter((l): l is TaskHistoryItem => Boolean(l && typeof l === 'object'))
+      .map((l) => coerceTaskText(l.nd))
+  ).forEach((x) => {
     const g = x.match(/^((?:xã|phường|đặc khu)\s[^:]{1,200}):/i);
     if (!g) return;
     g[1].split(/,|;|\svà\s/).forEach((p) => {
@@ -629,3 +972,63 @@ export function formatTaskHeaderTitle(
   const vb = formatTaskVanBanWithDate(task.vanBan, vanbanMap);
   return [ma, vb].filter(Boolean).join(' · ') || 'Nhiệm vụ';
 }
+
+export function canonicalLinhVuc(raw?: string): string {
+  const cleaned = String(raw || '').trim().replace(/\s+/g, ' ');
+  if (!cleaned) return '';
+  const lower = cleaned.toLowerCase();
+  const matched = LINH_VUC.find((item) => item.toLowerCase() === lower);
+  return matched || cleaned;
+}
+
+export function canonicalDauMoi(raw?: string, extraCatalog: string[] = []): string {
+  const cleaned = String(raw || '').trim().replace(/\s+/g, ' ');
+  if (!cleaned) return '';
+  const lower = cleaned.toLowerCase();
+  const matched = [...CO_QUAN_DAU_MOI, ...extraCatalog].find(
+    (item) => item.toLowerCase() === lower
+  );
+  return matched || cleaned;
+}
+
+export type TaskMissingKey =
+  | 'nguon'
+  | 'vanBan'
+  | 'donVi'
+  | 'linhVuc'
+  | 'dauMoi'
+  | 'lanhDao'
+  | 'han';
+
+export const TASK_MISSING_LABELS: Record<TaskMissingKey, string> = {
+  nguon: 'Thiếu nguồn giao',
+  vanBan: 'Thiếu văn bản giao',
+  donVi: 'Thiếu đơn vị chủ trì',
+  linhVuc: 'Thiếu lĩnh vực',
+  dauMoi: 'Thiếu cơ quan đầu mối',
+  lanhDao: 'Chưa gắn Thường trực chủ trì',
+  han: 'Chưa có hạn',
+};
+
+export function getTaskMissingFields(t: Task): TaskMissingKey[] {
+  const missing: TaskMissingKey[] = [];
+  if (!canonicalNguon(t.nguon)) missing.push('nguon');
+  if (!String(t.vanBan || '').trim()) missing.push('vanBan');
+  if (donViCua(t).length === 0) missing.push('donVi');
+  if (!canonicalLinhVuc(t.linhVuc)) missing.push('linhVuc');
+  if (!String(t.dauMoi || '').trim()) missing.push('dauMoi');
+  if (getTaskChairLeaders(t).length === 0) missing.push('lanhDao');
+  if (!hopLeISO(t.han) && t.trangThai !== 'Đã hoàn thành') missing.push('han');
+  return missing;
+}
+
+export function hasTaskMissingField(
+  t: Task,
+  key: TaskMissingKey | 'any' | '' | undefined
+): boolean {
+  if (!key) return true;
+  const missing = getTaskMissingFields(t);
+  if (key === 'any') return missing.length > 0;
+  return missing.includes(key);
+}
+

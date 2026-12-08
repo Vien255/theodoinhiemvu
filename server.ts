@@ -8,13 +8,13 @@ import JSZip from 'jszip';
 
 dotenv.config();
 
-type AccountRole = 'admin' | 'viewer';
+type AccountRole = 'admin' | 'editor' | 'viewer';
 
 interface StoredAccount {
   id: string;
   phone: string;
   fullName: string;
-  role: AccountRole | 'editor';
+  role: AccountRole;
   unitName: string;
   passwordHash: string;
   active: boolean;
@@ -620,11 +620,15 @@ async function verifyFirebaseUserAccount(idToken: string): Promise<PublicAccount
       return null;
     }
 
+    const rawRole = fields.role?.stringValue;
+    const normalizedRole =
+      rawRole === 'admin' ? 'admin' : rawRole === 'editor' ? 'editor' : 'viewer';
+
     return {
       id: uid,
       phone: String(fields.phone?.stringValue || ''),
       fullName: String(fields.fullName?.stringValue || payload.name || email),
-      role: fields.role?.stringValue === 'admin' ? 'admin' : 'viewer',
+      role: normalizedRole,
       unitName: String(fields.unitName?.stringValue || ''),
       active: true,
       createdAt: nowISO,
@@ -674,6 +678,16 @@ function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFuncti
   void requireAuth(req, res, () => {
     if (!req.authUser || req.authUser.role !== 'admin') {
       res.status(403).json({ error: 'Chỉ quản trị viên mới có quyền thực hiện thao tác này.' });
+      return;
+    }
+    next();
+  });
+}
+
+function requireTaskEditor(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  void requireAuth(req, res, () => {
+    if (!req.authUser || (req.authUser.role !== 'admin' && req.authUser.role !== 'editor')) {
+      res.status(403).json({ error: 'Tài khoản này chưa được cấp quyền nhập hoặc phân rả nhiệm vụ.' });
       return;
     }
     next();
@@ -1284,11 +1298,11 @@ async function startServer() {
     }
   );
 
-  // Admin-only AI document analysis for Drive evidence/official documents
+  // Task-editor and admin AI document analysis for Drive evidence/official documents
   app.post(
     '/api/drive/analyze-document',
     express.json({ limit: '20mb' }),
-    requireAdmin,
+    requireTaskEditor,
     async (req: AuthenticatedRequest, res: Response) => {
       const apiKey = (process.env.GEMINI_API_KEY || '').trim();
       if (!apiKey) {
@@ -1539,6 +1553,302 @@ async function startServer() {
               : 500;
         res.status(status).json({
           error: `Không thể phân tích tài liệu qua AI: ${msg}`,
+        });
+      }
+    }
+  );
+
+  // Full verbatim document reading & per-agency task decomposition endpoint
+  app.post(
+    '/api/tasks/decompose-document',
+    express.json({ limit: '20mb' }),
+    requireTaskEditor,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+      if (!apiKey) {
+        res.status(503).json({
+          error:
+            'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng thiết lập GEMINI_API_KEY trong Settings > Secrets để đọc nguyên văn và phân rả nhiệm vụ.',
+        });
+        return;
+      }
+
+      const body = req.body as {
+        fileName?: unknown;
+        mimeType?: unknown;
+        base64Data?: unknown;
+        textContent?: unknown;
+        unitOptions?: unknown;
+        linhVucOptions?: unknown;
+        dauMoiOptions?: unknown;
+        nguonOptions?: unknown;
+      };
+
+      const fileName = String(body.fileName || '').trim().slice(0, 300);
+      const mimeType = String(body.mimeType || '').trim().toLowerCase();
+
+      if (!fileName) {
+        res.status(400).json({ error: 'Thiếu tên tệp văn bản cần đọc.' });
+        return;
+      }
+      if (!ALLOWED_ANALYZE_MIMES.has(mimeType)) {
+        res.status(400).json({
+          error: `Định dạng tài liệu (${mimeType || 'không rõ'}) chưa được hỗ trợ đọc và phân rả nhiệm vụ.`,
+        });
+        return;
+      }
+
+      const sanitizeOptionList = (raw: unknown, max = 80): string[] =>
+        Array.isArray(raw)
+          ? raw
+              .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+              .map((x) => x.trim().slice(0, 140))
+              .slice(0, max)
+          : [];
+
+      const unitOptions = sanitizeOptionList(body.unitOptions, 80);
+      const linhVucOptions = sanitizeOptionList(body.linhVucOptions, 40);
+      const dauMoiOptions = sanitizeOptionList(body.dauMoiOptions, 40);
+      const nguonOptions = sanitizeOptionList(body.nguonOptions, 30);
+
+      let directExtractedText = '';
+
+      try {
+        const contentParts: Array<
+          { text: string } | { inlineData: { mimeType: string; data: string } }
+        > = [];
+
+        if (
+          mimeType === 'text/plain' ||
+          mimeType === 'text/csv' ||
+          mimeType === 'text/html'
+        ) {
+          let textData = typeof body.textContent === 'string' ? body.textContent : '';
+          if (!textData && typeof body.base64Data === 'string') {
+            const buf = Buffer.from(body.base64Data, 'base64');
+            if (buf.byteLength > MAX_ANALYZE_BYTES) {
+              res.status(413).json({ error: 'Tài liệu vượt quá giới hạn 15MB.' });
+              return;
+            }
+            textData = buf.toString('utf8');
+          }
+          if (!textData.trim()) {
+            res.status(400).json({ error: 'Tài liệu văn bản trống, không có nội dung để đọc.' });
+            return;
+          }
+          directExtractedText = textData.trim();
+        } else {
+          const b64 = typeof body.base64Data === 'string' ? body.base64Data.trim() : '';
+          if (!b64) {
+            res.status(400).json({ error: 'Thiếu dữ liệu nội dung tài liệu.' });
+            return;
+          }
+          const buf = Buffer.from(b64, 'base64');
+          if (buf.byteLength === 0) {
+            res.status(400).json({ error: 'Dữ liệu tài liệu không hợp lệ.' });
+            return;
+          }
+          if (buf.byteLength > MAX_ANALYZE_BYTES) {
+            res.status(413).json({ error: 'Tài liệu vượt quá giới hạn 15MB để đọc và phân rả.' });
+            return;
+          }
+
+          if (
+            mimeType ===
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          ) {
+            directExtractedText = (await extractDocxText(buf)).trim();
+            if (!directExtractedText) {
+              res.status(400).json({
+                error: 'Không trích xuất được nội dung chữ từ tệp Word (.docx).',
+              });
+              return;
+            }
+          } else if (
+            mimeType ===
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          ) {
+            directExtractedText = (await extractXlsxText(buf)).trim();
+            if (!directExtractedText) {
+              res.status(400).json({
+                error: 'Không trích xuất được bảng số liệu từ tệp Excel (.xlsx).',
+              });
+              return;
+            }
+          } else {
+            contentParts.push({
+              inlineData: {
+                mimeType,
+                data: buf.toString('base64'),
+              },
+            });
+          }
+        }
+
+        const promptText = [
+          'Bạn là chuyên viên văn phòng Đảng ủy và UBND cấp xã tại Việt Nam, am hiểu thể thức văn bản hành chính của Đảng và Nhà nước.',
+          `Hãy đọc toàn bộ văn bản "${fileName}" và thực hiện ĐỒNG THỜI hai việc:`,
+          '',
+          'VIỆC 1 — ĐỌC NGUYÊN VĂN VĂN BẢN:',
+          directExtractedText
+            ? '- Tài liệu đã có phần chữ trích xuất thô kèm theo. Hãy rà soát, giữ nguyên cấu trúc và trả lại toàn bộ nguyên văn sạch sẽ trong trường `fullText` (không tóm tắt, không lược bỏ các điều, khoản, mục, bảng biểu).'
+            : '- Đọc (OCR nếu là bản scan/ảnh chụp) và chép lại NGUYÊN VĂN 100% toàn bộ văn bản từ đầu đến cuối vào trường `fullText` (gồm cơ quan ban hành, số ký hiệu, ngày tháng, trích yếu, các căn cứ, từng điều/khoản/mục, bảng phân công, phụ lục, nơi nhận, người ký). Giữ nguyên câu chữ, số liệu và mốc thời gian.',
+          '- Trích xuất `docSymbol` (số, ký hiệu văn bản, ví dụ "12-CV/ĐU", "45/KH-UBND"), `docDate` (YYYY-MM-DD), `docDateRaw`, `docTitle` (tên loại văn bản + trích yếu), và `nguonSuggested` (chọn khớp nhất trong danh sách nguồn giao nếu xác định rõ cơ quan ban hành: ' +
+            (nguonOptions.length ? nguonOptions.join(' | ') : 'Ban Thường vụ Tỉnh ủy | Ban Thường vụ Đảng ủy | Thường trực Đảng ủy | UBND xã') +
+            '; nếu không rõ thì trả về "").',
+          '',
+          'VIỆC 2 — PHÂN RẢ NHIỆM VỤ CHO TỪNG CƠ QUAN, ĐƠN VỊ (`tasks`):',
+          '- Rà soát toàn bộ các điều, khoản, gạch đầu dòng, bảng phân công nhiệm vụ, phụ lục trong văn bản để tách thành danh sách các nhiệm vụ cụ thể giao cho TỪNG cơ quan, đơn vị.',
+          '- Quy tắc tách: Nếu một mục giao nhiều đầu việc cho các cơ quan khác nhau, hoặc giao cùng một nội dung nhưng cho nhiều cơ quan chủ trì độc lập, PHẢI tách thành từng dòng nhiệm vụ riêng cho mỗi cơ quan chủ trì (`donVi`) để tiện theo dõi và đánh giá riêng từng cơ quan. Nếu một đầu việc có 1 cơ quan chủ trì và nhiều cơ quan phối hợp, giữ 1 dòng với `donVi` là cơ quan chủ trì và `phoiHop` là các cơ quan phối hợp (ngăn cách bởi "; ").',
+          unitOptions.length
+            ? `- Chuẩn hóa tên cơ quan vào \`donVi\` theo đúng danh sách đơn vị sau nếu tương ứng (ví dụ "UBND xã" -> "Ủy ban nhân dân xã", "Văn phòng HĐND-UBND" -> "Văn phòng HĐND và UBND", "Phòng VH-XH" -> "Phòng Văn hóa - Xã hội", "Trung tâm phục vụ hành chính công" -> "Trung tâm PVHCC", "MTTQ xã" -> "Ủy ban MTTQ Việt Nam xã", "Đoàn xã" -> "Đoàn TNCS Hồ Chí Minh xã", "Hội LHPN" -> "Hội Phụ nữ", "UBKT Đảng ủy" -> "Ủy ban kiểm tra Đảng ủy"): ${unitOptions.join(' | ')}. Nếu cơ quan nêu trong văn bản không nằm trong danh sách chuẩn thì giữ nguyên tên cơ quan trong văn bản.`
+            : '- Ghi rõ tên cơ quan chủ trì vào `donVi`.',
+          linhVucOptions.length
+            ? `- Trường \`linhVuc\` chọn giá trị phù hợp nhất trong: ${linhVucOptions.join(' | ')} (nếu không rõ trả về "").`
+            : '- Trường `linhVuc` ghi lĩnh vực phù hợp hoặc "".',
+          dauMoiOptions.length
+            ? `- Trường \`dauMoi\` (cơ quan đầu mối tham mưu/theo dõi) chọn trong: ${dauMoiOptions.join(' | ')} nếu xác định rõ, ngược lại "".`
+            : '- Trường `dauMoi` ghi "" nếu không có.',
+          '- Trường `noiDung`: mô tả rõ ràng, đầy đủ phần việc mà cơ quan đó phải thực hiện theo đúng tinh thần nguyên văn văn bản (giữ nguyên các chỉ tiêu, số liệu, địa bàn cụ thể).',
+          '- Trường `han`: hạn hoàn thành riêng của nhiệm vụ đó dạng YYYY-MM-DD (nếu mục riêng không ghi hạn nhưng văn bản có hạn chung thì lấy hạn chung; nếu không có hạn cụ thể thì trả về "").',
+          '- Trường `hanRaw`: cụm từ thời hạn nguyên văn đọc được trong văn bản (ví dụ "trước ngày 25/12/2026", "trong tháng 12/2026", hoặc "").',
+          '- Trường `sourceQuote`: trích dẫn nguyên văn ngắn gọn câu/điều/khoản/dòng bảng trong văn bản làm căn cứ giao nhiệm vụ này.',
+          '- Tuyệt đối KHÔNG suy diễn hoặc bịa thêm nhiệm vụ không có trong văn bản. Nếu văn bản chỉ giao 1 nhiệm vụ chung duy nhất, trả về mảng 1 phần tử.',
+        ].join('\n');
+
+        const finalParts: Array<
+          { text: string } | { inlineData: { mimeType: string; data: string } }
+        > = [{ text: promptText }, ...contentParts];
+
+        if (directExtractedText) {
+          finalParts.push({
+            text: `\n--- NGUYÊN VĂN TÀI LIỆU ĐÃ TRÍCH XUẤT ---\n${directExtractedText.slice(0, 75000)}`,
+          });
+        }
+
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: finalParts,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                docSymbol: { type: Type.STRING },
+                docDate: { type: Type.STRING },
+                docDateRaw: { type: Type.STRING },
+                docTitle: { type: Type.STRING },
+                nguonSuggested: { type: Type.STRING },
+                fullText: { type: Type.STRING },
+                tasks: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      donVi: { type: Type.STRING },
+                      phoiHop: { type: Type.STRING },
+                      dauMoi: { type: Type.STRING },
+                      noiDung: { type: Type.STRING },
+                      linhVuc: { type: Type.STRING },
+                      han: { type: Type.STRING },
+                      hanRaw: { type: Type.STRING },
+                      sourceQuote: { type: Type.STRING },
+                    },
+                    required: [
+                      'donVi',
+                      'phoiHop',
+                      'dauMoi',
+                      'noiDung',
+                      'linhVuc',
+                      'han',
+                      'hanRaw',
+                      'sourceQuote',
+                    ],
+                  },
+                },
+              },
+              required: [
+                'docSymbol',
+                'docDate',
+                'docDateRaw',
+                'docTitle',
+                'nguonSuggested',
+                'fullText',
+                'tasks',
+              ],
+            },
+          },
+        });
+
+        const rawText = response.text || '';
+        const parsed = JSON.parse(rawText) as {
+          docSymbol?: string;
+          docDate?: string;
+          docDateRaw?: string;
+          docTitle?: string;
+          nguonSuggested?: string;
+          fullText?: string;
+          tasks?: Array<{
+            donVi?: string;
+            phoiHop?: string;
+            dauMoi?: string;
+            noiDung?: string;
+            linhVuc?: string;
+            han?: string;
+            hanRaw?: string;
+            sourceQuote?: string;
+          }>;
+        };
+
+        const aiFullText = String(parsed.fullText || '').trim();
+        // Prefer exact raw Unicode extraction for DOCX/TXT/XLSX if it is fuller than AI output
+        const resolvedFullText =
+          directExtractedText && directExtractedText.length >= aiFullText.length
+            ? directExtractedText
+            : aiFullText || directExtractedText;
+
+        const cleanTasks = (Array.isArray(parsed.tasks) ? parsed.tasks : [])
+          .map((item) => ({
+            donVi: String(item.donVi || '').trim().slice(0, 180),
+            phoiHop: String(item.phoiHop || '').trim().slice(0, 300),
+            dauMoi: String(item.dauMoi || '').trim().slice(0, 160),
+            noiDung: String(item.noiDung || '').trim().slice(0, 1500),
+            linhVuc: String(item.linhVuc || '').trim().slice(0, 120),
+            han: isValidISODate(item.han),
+            hanRaw: String(item.hanRaw || '').trim().slice(0, 160),
+            sourceQuote: String(item.sourceQuote || '').trim().slice(0, 600),
+          }))
+          .filter((item) => Boolean(item.noiDung));
+
+        res.json({
+          docSymbol: String(parsed.docSymbol || '').trim().slice(0, 120),
+          docDate: isValidISODate(parsed.docDate),
+          docDateRaw: String(parsed.docDateRaw || '').trim().slice(0, 160),
+          docTitle: String(parsed.docTitle || '').trim().slice(0, 400),
+          nguonSuggested: String(parsed.nguonSuggested || '').trim().slice(0, 140),
+          fullText: resolvedFullText.slice(0, 60000),
+          tasks: cleanTasks,
+          analyzedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Lỗi không xác định khi đọc nguyên văn và phân rả nhiệm vụ.';
+        const status =
+          msg.includes('429') || msg.toLowerCase().includes('quota')
+            ? 429
+            : msg.includes('403') || msg.toLowerCase().includes('api key')
+              ? 403
+              : 500;
+        res.status(status).json({
+          error: `Không thể đọc nguyên văn và phân rả nhiệm vụ: ${msg}`,
         });
       }
     }

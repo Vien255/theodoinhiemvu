@@ -39,15 +39,6 @@ service cloud.firestore {
       );
     }
 
-    function isAuthorizedMember() {
-      return isEmailVerified() && (
-        isBootstrappedOwner() || (
-          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true
-        )
-      );
-    }
-
     function isTaskEditorMember() {
       return isAdmin() || (
         isEmailVerified() &&
@@ -331,7 +322,7 @@ service cloud.firestore {
     }
 
     match /workspace/tasks {
-      allow get: if isAuthorizedMember();
+      allow get: if true;
       allow create, update: if isValidWorkspaceTasks(incoming()) &&
         incoming().updatedAt == request.time &&
         (
@@ -342,7 +333,7 @@ service cloud.firestore {
     }
 
     match /workspace/socioEconomic {
-      allow get: if isAuthorizedMember();
+      allow get: if true;
       allow create, update: if isValidWorkspaceSocioEconomic(incoming()) &&
         incoming().updatedAt == request.time &&
         (
@@ -353,7 +344,7 @@ service cloud.firestore {
     }
 
     match /workspace/drive {
-      allow get: if isAuthorizedMember();
+      allow get: if true;
       allow create, update: if isAdmin() &&
         isValidWorkspaceDrive(incoming()) &&
         incoming().updatedByUid == request.auth.uid &&
@@ -362,7 +353,7 @@ service cloud.firestore {
     }
 
     match /workspace/partyDrive {
-      allow get: if isAuthorizedMember();
+      allow get: if true;
       allow create, update: if isAdmin() &&
         isValidWorkspaceDrive(incoming()) &&
         incoming().updatedByUid == request.auth.uid &&
@@ -457,7 +448,7 @@ service cloud.firestore {
     }
 
     match /taskFiles/{fileId} {
-      allow get: if isAuthorizedMember() && isValidId(fileId);
+      allow get: if isValidId(fileId);
       allow create: if isValidId(fileId) &&
         isValidTaskFile(incoming()) &&
         incoming().fileId == fileId &&

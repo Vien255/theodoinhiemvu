@@ -1,8 +1,9 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { unitNamesMatch } from '../services/googleDrive';
+import { parseDriveFolderOverride, unitNamesMatch } from '../services/googleDrive';
 import type {
   CommuneDataset,
   CommuneRow,
+  DriveFolderInfo,
   DriveScannedFile,
   Task,
   UnitDriveMapping,
@@ -22,8 +23,15 @@ interface CommuneRankingTabProps {
   emptyMessage?: string;
   driveRootUrl?: string;
   canSyncDrive?: boolean;
+  canManageDrive?: boolean;
+  hasDriveToken?: boolean;
+  isConnectingDrive?: boolean;
   isSyncingDrive?: boolean;
   onSyncDriveNow?: () => void;
+  onConnectDrive?: () => void;
+  discoveredFolders?: DriveFolderInfo[];
+  customOverrides?: Record<string, string>;
+  onChangeUnitOverride?: (unitName: string, folderId: string) => void;
 }
 
 const MAU = (r: CommuneRow) =>
@@ -63,12 +71,22 @@ export function CommuneRankingTab({
   emptyMessage = 'Chưa có dữ liệu xếp hạng cấp xã.',
   driveRootUrl,
   canSyncDrive = false,
+  canManageDrive = false,
+  hasDriveToken = false,
+  isConnectingDrive = false,
   isSyncingDrive = false,
   onSyncDriveNow,
+  onConnectDrive,
+  discoveredFolders = [],
+  customOverrides = {},
+  onChangeUnitOverride,
 }: CommuneRankingTabProps) {
   const [query, setQuery] = useState('');
   const [loai, setLoai] = useState('');
   const [expandedXa, setExpandedXa] = useState('');
+  const [editingDriveUnit, setEditingDriveUnit] = useState('');
+  const [driveLinkDraft, setDriveLinkDraft] = useState('');
+  const [driveLinkError, setDriveLinkError] = useState('');
   const tableRef = useRef<HTMLTableElement>(null);
 
   useEffect(() => {
@@ -110,6 +128,139 @@ export function CommuneRankingTab({
       return driveMappings.find((m) => unitNamesMatch(m.unitName, unitName));
     };
   }, [driveMappings]);
+
+  const linkedUnitsCount = useMemo(() => {
+    if (!data) return 0;
+    return data.rows.filter((r) => Boolean(findMappingForUnit(r.xa)?.folderUrl)).length;
+  }, [data, findMappingForUnit]);
+
+  const openDriveEditor = (unitName: string, currentMapping?: UnitDriveMapping) => {
+    if (editingDriveUnit === unitName) {
+      setEditingDriveUnit('');
+      setDriveLinkError('');
+      return;
+    }
+    const rawOverride = customOverrides[unitName] || '';
+    setEditingDriveUnit(unitName);
+    setDriveLinkDraft(currentMapping?.folderUrl || rawOverride || '');
+    setDriveLinkError('');
+  };
+
+  const saveDriveEditor = (unitName: string) => {
+    if (!onChangeUnitOverride) return;
+    const trimmed = driveLinkDraft.trim();
+    if (!trimmed) {
+      onChangeUnitOverride(unitName, '');
+      setEditingDriveUnit('');
+      setDriveLinkError('');
+      return;
+    }
+    const parsedId = parseDriveFolderOverride(trimmed);
+    if (!parsedId) {
+      setDriveLinkError('Link hoặc ID thư mục Google Drive chưa hợp lệ.');
+      return;
+    }
+    onChangeUnitOverride(unitName, parsedId);
+    setEditingDriveUnit('');
+    setDriveLinkError('');
+  };
+
+  const renderInlineDriveEditor = (unitName: string, mp?: UnitDriveMapping) => {
+    if (!canManageDrive || !onChangeUnitOverride || editingDriveUnit !== unitName) return null;
+    const overrideId = parseDriveFolderOverride(customOverrides[unitName]);
+    const currentFolderId = overrideId || mp?.folderId || '';
+    return (
+      <div
+        style={{
+          marginTop: '6px',
+          padding: '8px',
+          background: 'var(--surface-2)',
+          border: '1px solid var(--line)',
+          borderRadius: '6px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '6px',
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {discoveredFolders.length > 0 && (
+          <select
+            aria-label={`Chọn thư mục Drive cho ${unitName}`}
+            value={discoveredFolders.some((f) => f.id === currentFolderId) ? currentFolderId : ''}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              onChangeUnitOverride(unitName, nextId);
+              if (nextId) {
+                setEditingDriveUnit('');
+                setDriveLinkError('');
+              }
+            }}
+            style={{ fontSize: '12.5px' }}
+          >
+            <option value="">-- Tự động khớp theo tên thư mục --</option>
+            {discoveredFolders.map((f) => (
+              <option key={f.id} value={f.id}>
+                {f.name}
+              </option>
+            ))}
+          </select>
+        )}
+        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+          <input
+            type="url"
+            aria-label={`Dán link thư mục Google Drive cho ${unitName}`}
+            value={driveLinkDraft}
+            onChange={(e) => {
+              setDriveLinkDraft(e.target.value);
+              if (driveLinkError) setDriveLinkError('');
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                saveDriveEditor(unitName);
+              }
+            }}
+            placeholder="Dán link hoặc ID thư mục Drive..."
+            style={{ flex: '1 1 180px', minWidth: '160px', fontSize: '12.5px' }}
+          />
+          <button
+            type="button"
+            className="btn nho chinh"
+            onClick={() => saveDriveEditor(unitName)}
+          >
+            Lưu
+          </button>
+          {(overrideId || mp?.folderUrl) && (
+            <button
+              type="button"
+              className="btn nho"
+              onClick={() => {
+                onChangeUnitOverride(unitName, '');
+                setDriveLinkDraft('');
+                setDriveLinkError('');
+                setEditingDriveUnit('');
+              }}
+            >
+              Gỡ link
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn nho"
+            onClick={() => {
+              setEditingDriveUnit('');
+              setDriveLinkError('');
+            }}
+          >
+            Đóng
+          </button>
+        </div>
+        {driveLinkError ? (
+          <small style={{ color: 'var(--st-crit)' }}>{driveLinkError}</small>
+        ) : null}
+      </div>
+    );
+  };
 
   const evidenceByCode = useMemo(() => {
     const map = new Map<string, { drive: NonNullable<Task['minhChung']>; localFile?: string }>();
@@ -231,7 +382,7 @@ export function CommuneRankingTab({
 
     return (
       <tr className="xh-mo">
-        <td colSpan={10}>
+        <td colSpan={11}>
           <div
             style={{
               marginBottom: '12px',
@@ -261,51 +412,73 @@ export function CommuneRankingTab({
             </div>
           </div>
 
-          {mapping && mapping.folderUrl ? (
-            <div style={{ marginBottom: '10px', fontSize: '13px' }}>
-              <b>Thư mục minh chứng Drive:</b>{' '}
-              <a
-                href={mapping.folderUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="lienket"
-              >
-                {mapping.folderName || `Thư mục Drive (${r.xa})`}
-              </a>{' '}
-              <span className="ghi">
-                {mapping.fileCount > 0
-                  ? `(${mapping.fileCount} tệp · ${mapping.matchedCount} khớp nhiệm vụ)`
-                  : '(Đã liên kết · bấm Đồng bộ Drive để quét tệp)'}
-              </span>
-              {unitDriveFiles.length > 0 && (
-                <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
-                  {unitDriveFiles.slice(0, 10).map((f) => (
-                    <li key={f.fileId} style={{ marginBottom: '2px' }}>
-                      <a
-                        href={f.webViewLink}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="lienket"
-                      >
-                        {f.name}
-                      </a>
-                      <span className="ghi">
-                        {f.docDate
-                          ? ` · ban hành ${ngayVN(f.docDate)}`
-                          : f.modifiedTime
-                            ? ` · cập nhật ${gioVN(f.modifiedTime)}`
-                            : ''}
-                        {f.matchedTaskMa ? ` · khớp ${f.matchedTaskMa}` : ''}
-                      </span>
-                    </li>
-                  ))}
-                  {unitDriveFiles.length > 10 ? (
-                    <li className="ghi">… và {unitDriveFiles.length - 10} tệp khác trong thư mục</li>
-                  ) : null}
-                </ul>
+          <div style={{ marginBottom: '10px', fontSize: '13px' }}>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+              <b>Thư mục minh chứng Drive:</b>
+              {mapping && mapping.folderUrl ? (
+                <>
+                  <a
+                    href={mapping.folderUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="lienket"
+                  >
+                    {mapping.folderName || `Thư mục Drive (${r.xa})`}
+                  </a>
+                  <span className="ghi">
+                    {mapping.fileCount > 0
+                      ? `(${mapping.fileCount} tệp · ${mapping.matchedCount} khớp nhiệm vụ)`
+                      : mapping.matchType === 'manual'
+                        ? '(Đã gắn link thủ công · bấm Đồng bộ Drive để quét tệp)'
+                        : '(Đã liên kết · bấm Đồng bộ Drive để quét tệp)'}
+                  </span>
+                </>
+              ) : (
+                <span className="ghi">Chưa liên kết thư mục Drive riêng cho đơn vị này</span>
+              )}
+              {canManageDrive && onChangeUnitOverride && (
+                <button
+                  type="button"
+                  className="btn nho"
+                  onClick={() => openDriveEditor(r.xa, mapping)}
+                >
+                  {editingDriveUnit === r.xa
+                    ? 'Ẩn sửa link'
+                    : mapping?.folderUrl
+                      ? 'Đổi link Drive'
+                      : 'Liên kết thư mục Drive'}
+                </button>
               )}
             </div>
-          ) : null}
+            {renderInlineDriveEditor(r.xa, mapping)}
+            {unitDriveFiles.length > 0 && (
+              <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+                {unitDriveFiles.slice(0, 10).map((f) => (
+                  <li key={f.fileId} style={{ marginBottom: '2px' }}>
+                    <a
+                      href={f.webViewLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="lienket"
+                    >
+                      {f.name}
+                    </a>
+                    <span className="ghi">
+                      {f.docDate
+                        ? ` · ban hành ${ngayVN(f.docDate)}`
+                        : f.modifiedTime
+                          ? ` · cập nhật ${gioVN(f.modifiedTime)}`
+                          : ''}
+                      {f.matchedTaskMa ? ` · khớp ${f.matchedTaskMa}` : ''}
+                    </span>
+                  </li>
+                ))}
+                {unitDriveFiles.length > 10 ? (
+                  <li className="ghi">… và {unitDriveFiles.length - 10} tệp khác trong thư mục</li>
+                ) : null}
+              </ul>
+            )}
+          </div>
 
           {d.qh.length > 0 && (
             <div className="xh-canh do">
@@ -404,7 +577,27 @@ export function CommuneRankingTab({
                 Mở Drive minh chứng
               </a>
             ) : null}
-            {canSyncDrive && onSyncDriveNow ? (
+            {canManageDrive && hasDriveToken && onSyncDriveNow ? (
+              <button
+                type="button"
+                className="btn nho chinh"
+                disabled={isSyncingDrive}
+                onClick={onSyncDriveNow}
+              >
+                {isSyncingDrive ? 'Đang đồng bộ…' : 'Đồng bộ Drive'}
+              </button>
+            ) : canManageDrive && !hasDriveToken && onConnectDrive ? (
+              <button
+                type="button"
+                className="btn nho chinh"
+                disabled={isConnectingDrive || isSyncingDrive}
+                onClick={onConnectDrive}
+              >
+                {isConnectingDrive || isSyncingDrive
+                  ? 'Đang kết nối Drive…'
+                  : 'Kết nối & đồng bộ Drive'}
+              </button>
+            ) : canSyncDrive && onSyncDriveNow ? (
               <button
                 type="button"
                 className="btn nho chinh"
@@ -416,7 +609,7 @@ export function CommuneRankingTab({
             ) : null}
             <span className="chuthich" id="xh-moc">
               {data
-                ? `${data.moc ? `Số liệu đến ${data.moc} · ` : ''}${filteredRows.length}/${data.rows.length} đơn vị`
+                ? `${data.moc ? `Số liệu đến ${data.moc} · ` : ''}${filteredRows.length}/${data.rows.length} đơn vị · Liên kết Drive: ${linkedUnitsCount}/${data.rows.length}`
                 : 'Đang tải…'}
             </span>
           </div>
@@ -454,6 +647,7 @@ export function CommuneRankingTab({
                 <tr>
                   <th>Hạng</th>
                   <th style={{ textAlign: 'left' }}>{unitColumnLabel}</th>
+                  <th style={{ textAlign: 'left' }}>Minh chứng Drive</th>
                   <th>Được giao</th>
                   <th>Đã hoàn thành</th>
                   <th>Trong đó trễ hạn</th>
@@ -469,7 +663,7 @@ export function CommuneRankingTab({
               <tbody>
                 {filteredRows.length === 0 ? (
                   <tr>
-                    <td colSpan={10} style={{ textAlign: 'left', color: 'var(--ink-2)' }}>
+                    <td colSpan={11} style={{ textAlign: 'left', color: 'var(--ink-2)' }}>
                       {data ? emptyMessage : 'Đang tải…'}
                     </td>
                   </tr>
@@ -477,6 +671,7 @@ export function CommuneRankingTab({
                   filteredRows.map((r) => {
                     const isOpen = expandedXa === r.xa;
                     const mau = MAU(r);
+                    const mp = findMappingForUnit(r.xa);
                     return (
                       <Fragment key={r.xa}>
                         <tr>
@@ -488,22 +683,48 @@ export function CommuneRankingTab({
                               title={XEP_LOAI_NHAN(r)}
                             />
                             {r.xa}
-                            {(() => {
-                              const mp = findMappingForUnit(r.xa);
-                              if (!mp || !mp.folderUrl) return null;
-                              return (
+                          </td>
+                          <td style={{ textAlign: 'left', minWidth: '150px' }}>
+                            <div
+                              style={{
+                                display: 'flex',
+                                gap: '6px',
+                                alignItems: 'center',
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              {mp && mp.folderUrl ? (
                                 <a
                                   href={mp.folderUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="lienket"
-                                  style={{ marginLeft: '8px', fontSize: '12px', fontWeight: 500 }}
+                                  style={{ fontSize: '12.5px', fontWeight: 600 }}
                                   title={`Mở thư mục Drive: ${mp.folderName || r.xa}`}
                                 >
-                                  {mp.fileCount > 0 ? `Drive (${mp.fileCount})` : 'Link Drive'}
+                                  {mp.fileCount > 0 ? `Mở Drive (${mp.fileCount} tệp)` : 'Mở Drive'}
                                 </a>
-                              );
-                            })()}
+                              ) : (
+                                <span style={{ color: 'var(--ink-3)', fontSize: '12.5px' }}>
+                                  Chưa liên kết
+                                </span>
+                              )}
+                              {canManageDrive && onChangeUnitOverride && (
+                                <button
+                                  type="button"
+                                  className="btn nho"
+                                  style={{ padding: '2px 7px', fontSize: '11.5px' }}
+                                  onClick={() => openDriveEditor(r.xa, mp)}
+                                >
+                                  {editingDriveUnit === r.xa
+                                    ? 'Đóng'
+                                    : mp?.folderUrl
+                                      ? 'Sửa'
+                                      : 'Liên kết'}
+                                </button>
+                              )}
+                            </div>
+                            {renderInlineDriveEditor(r.xa, mp)}
                           </td>
                           <td>{r.giao}</td>
                           <td>{r.ht}</td>

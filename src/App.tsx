@@ -1,5 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
+import {
+  Award,
+  ClipboardList,
+  Flag,
+  HardDrive,
+  History,
+  LayoutDashboard,
+  LogIn,
+  ShieldCheck,
+  TrendingUp,
+  UserCheck,
+} from 'lucide-react';
 import { AddTaskModal } from './components/AddTaskModal';
 import { AdminTab } from './components/AdminTab';
 import {
@@ -119,6 +131,10 @@ const EMPTY_FILTERS: ListFilters = {
   donVi: '',
   linhVuc: '',
   dauMoi: '',
+  lanhDao: '',
+  lanhDaoVaiTro: undefined,
+  kq: '',
+  thieu: '',
   ngayloai: 'han',
   tu: '',
   den: '',
@@ -159,12 +175,34 @@ function parseInitialHash(): {
       'donVi',
       'linhVuc',
       'dauMoi',
+      'lanhDao',
       'tu',
       'den',
     ];
     for (const k of keys) {
       const val = sp.get(k);
       if (val) (listParams[k] as string) = val;
+    }
+    const vaiTro = sp.get('lanhDaoVaiTro');
+    if (vaiTro === 'direct' || vaiTro === 'all') {
+      listParams.lanhDaoVaiTro = vaiTro;
+    }
+    const kq = sp.get('kq');
+    if (kq === 'co' || kq === 'chua') {
+      listParams.kq = kq;
+    }
+    const thieu = sp.get('thieu');
+    if (
+      thieu === 'nguon' ||
+      thieu === 'vanBan' ||
+      thieu === 'donVi' ||
+      thieu === 'linhVuc' ||
+      thieu === 'dauMoi' ||
+      thieu === 'lanhDao' ||
+      thieu === 'han' ||
+      thieu === 'any'
+    ) {
+      listParams.thieu = thieu;
     }
     if (listParams.tu || listParams.den) {
       listParams.ngayloai = 'han';
@@ -215,6 +253,7 @@ export default function App() {
   const [previewLocalDoc, setPreviewLocalDoc] = useState<LocalAssignmentDocPreview | null>(null);
   const [externalKetQuaDraft, setExternalKetQuaDraft] = useState<ExternalKetQuaDraft | null>(null);
   const [addTaskOpen, setAddTaskOpen] = useState(false);
+  const [addTaskDecomposeMode, setAddTaskDecomposeMode] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [todayTick, setTodayTick] = useState(() => new Date());
 
@@ -433,14 +472,8 @@ export default function App() {
     return () => unsubscribe();
   }, [currentAdmin?.id, currentAdmin?.authMethod, notify]);
 
-  // Subscribe to protected Firestore workspace only after authorized user signs in
+  // Subscribe to public read-only Firestore workspace immediately (or viewer mirror for phone sessions)
   useEffect(() => {
-    if (!currentAdmin) {
-      setLoaded(false);
-      setLoadError(false);
-      return;
-    }
-
     let active = true;
     setLoaded(false);
     setLoadError(false);
@@ -452,21 +485,34 @@ export default function App() {
     });
 
     const viewerKey =
-      currentAdmin.authMethod === 'phone' ? currentAdmin.viewerKey : undefined;
+      currentAdmin?.authMethod === 'phone' ? currentAdmin.viewerKey : undefined;
 
     const unsubscribe = subscribeWorkspace(
       {
       onTasks: (state) => {
         if (!active) return;
-        const normalizedTasks = (state.tasks || []).map((t) => chuanNgayNV(t));
+        const seenIds = new Set<string>();
+        const normalizedTasks = (Array.isArray(state.tasks) ? state.tasks : [])
+          .filter((t): t is Task => Boolean(t && typeof t === 'object'))
+          .map((t, idx) => {
+            const norm = chuanNgayNV(t, idx);
+            let uid = norm.id;
+            if (seenIds.has(uid)) {
+              uid = `${uid}-${idx}`;
+            }
+            seenIds.add(uid);
+            return uid === norm.id ? norm : { ...norm, id: uid };
+          });
         const mergedMap = new Map<string, Task>();
         for (const t of normalizedTasks) mergedMap.set(t.id, t);
 
-        const vbList = (state.vanban || []).map((v) => ({
-          ...v,
-          kyHieu: chuanNgayChu(v.kyHieu),
-          trichYeu: typeof v.trichYeu === 'string' ? chuanNgayChu(v.trichYeu) : v.trichYeu,
-        }));
+        const vbList = (Array.isArray(state.vanban) ? state.vanban : [])
+          .filter((v): v is VanBanDoc => Boolean(v && typeof v === 'object'))
+          .map((v) => ({
+            ...v,
+            kyHieu: chuanNgayChu(typeof v.kyHieu === 'string' ? v.kyHieu : String(v.kyHieu || '')),
+            trichYeu: typeof v.trichYeu === 'string' ? chuanNgayChu(v.trichYeu) : v.trichYeu,
+          }));
         vanbanListRef.current = vbList;
         const vbMap: Record<string, VanBanDoc> = {};
         for (const nv of vbList) {
@@ -561,11 +607,11 @@ export default function App() {
       active = false;
       unsubscribe();
     };
-  }, [currentAdmin?.uid, currentAdmin?.id, currentAdmin?.viewerKey, notify]);
+  }, [currentAdmin?.authMethod, currentAdmin?.viewerKey, notify]);
 
-  // Redirect non-admin viewers away from admin-only Drive tab
+  // Redirect non-admin users away from admin-only Drive tab
   useEffect(() => {
-    if (currentAdmin && currentAdmin.role !== 'admin' && activeTab === 'lien-ket-drive') {
+    if ((!currentAdmin || currentAdmin.role !== 'admin') && activeTab === 'lien-ket-drive') {
       setActiveTab('tong-quan');
     }
   }, [currentAdmin, activeTab]);
@@ -576,6 +622,9 @@ export default function App() {
       const parsed = parseInitialHash();
       setActiveTab(parsed.tab);
       if (parsed.xa) setDeepLinkXa(parsed.xa);
+      if (parsed.tab === 'danh-sach' && parsed.listParams) {
+        setFilters({ ...EMPTY_FILTERS, ...parsed.listParams });
+      }
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
@@ -1069,9 +1118,6 @@ export default function App() {
     try {
       setAuthGateError(null);
       await appGoogleSignIn();
-      if (activeTab === 'quan-tri') {
-        switchTab('tong-quan');
-      }
     } catch (err) {
       const code = (err as { code?: string })?.code;
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
@@ -1088,7 +1134,7 @@ export default function App() {
       setAuthGateError(msg);
       notify(msg);
     }
-  }, [activeTab, switchTab, notify]);
+  }, [notify]);
 
   const handlePhoneAccess = useCallback(
     async (phone: string) => {
@@ -1114,36 +1160,43 @@ export default function App() {
     [activeTab, switchTab, notify]
   );
 
+  const handleGoogleSignInForScope = useCallback(
+    async (targetScope: 'commune' | 'party') => {
+      setIsLoggingIn(true);
+      setDriveSyncError(null);
+      setPartySyncError(null);
+      try {
+        const { user, accessToken } = await googleSignIn();
+        setAuthUser(user);
+        setHasDriveToken(true);
+        if (targetScope === 'party') {
+          await runPartyDriveSync(accessToken, false);
+          await runDriveSync(accessToken, true);
+        } else {
+          await runDriveSync(accessToken, false);
+          await runPartyDriveSync(accessToken, true);
+        }
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Đăng nhập Google Drive không thành công. Vui lòng thử lại.';
+        if (targetScope === 'party') {
+          setPartySyncError(message);
+        } else {
+          setDriveSyncError(message);
+        }
+        notify(message);
+      } finally {
+        setIsLoggingIn(false);
+      }
+    },
+    [runDriveSync, runPartyDriveSync, notify]
+  );
+
   const handleGoogleSignIn = useCallback(async () => {
-    setIsLoggingIn(true);
-    setDriveSyncError(null);
-    setPartySyncError(null);
-    try {
-      const { user, accessToken } = await googleSignIn();
-      setAuthUser(user);
-      setHasDriveToken(true);
-      if (driveScope === 'party') {
-        await runPartyDriveSync(accessToken, false);
-        await runDriveSync(accessToken, true);
-      } else {
-        await runDriveSync(accessToken, false);
-        await runPartyDriveSync(accessToken, true);
-      }
-    } catch (err) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : 'Đăng nhập Google Drive không thành công. Vui lòng thử lại.';
-      if (driveScope === 'party') {
-        setPartySyncError(message);
-      } else {
-        setDriveSyncError(message);
-      }
-      notify(message);
-    } finally {
-      setIsLoggingIn(false);
-    }
-  }, [driveScope, runDriveSync, runPartyDriveSync, notify]);
+    await handleGoogleSignInForScope(driveScope);
+  }, [driveScope, handleGoogleSignInForScope]);
 
   const handleGoogleSignOut = useCallback(() => {
     clearDriveTokenOnly();
@@ -1354,8 +1407,18 @@ export default function App() {
           autoCreateMissingTasks
         );
       } else {
+        const nextMappings = buildEffectiveUnitMappings(
+          unitNames,
+          driveMappings,
+          next,
+          discoveredFolders
+        );
+        setDriveMappings(nextMappings);
         const adminUid = currentAdmin.uid || currentAdmin.id;
-        void saveFirestoreDriveState(adminUid, { customOverrides: next })
+        void saveFirestoreDriveState(adminUid, {
+          customOverrides: next,
+          driveMappings: nextMappings,
+        })
           .then((savedIso) => {
             if (savedIso) setSavedAt(savedIso);
             setSyncError(null);
@@ -1367,7 +1430,17 @@ export default function App() {
           });
       }
     },
-    [isAdmin, currentAdmin, customOverrides, applyTreeAndUpdate, autoCreateMissingTasks, notify]
+    [
+      isAdmin,
+      currentAdmin,
+      customOverrides,
+      unitNames,
+      driveMappings,
+      discoveredFolders,
+      applyTreeAndUpdate,
+      autoCreateMissingTasks,
+      notify,
+    ]
   );
 
   const handleChangePartyUnitOverride = useCallback(
@@ -1393,8 +1466,18 @@ export default function App() {
           autoCreateMissingTasks
         );
       } else {
+        const nextMappings = buildEffectiveUnitMappings(
+          PARTY_ORG_NAMES,
+          partyDriveMappings,
+          next,
+          partyDiscoveredFolders
+        );
+        setPartyDriveMappings(nextMappings);
         const adminUid = currentAdmin.uid || currentAdmin.id;
-        void saveFirestorePartyDriveState(adminUid, { customOverrides: next })
+        void saveFirestorePartyDriveState(adminUid, {
+          customOverrides: next,
+          driveMappings: nextMappings,
+        })
           .then((savedIso) => {
             if (savedIso) setSavedAt(savedIso);
             setSyncError(null);
@@ -1410,6 +1493,8 @@ export default function App() {
       isAdmin,
       currentAdmin,
       partyCustomOverrides,
+      partyDriveMappings,
+      partyDiscoveredFolders,
       applyPartyTreeAndUpdate,
       autoCreateMissingTasks,
       notify,
@@ -1444,6 +1529,49 @@ export default function App() {
         persistTasks(nextTasks);
       }
       notify(`Đã thêm nhiệm vụ ${newTask.ma}.`);
+    },
+    [
+      canEditTasks,
+      isAdmin,
+      applyTreeAndUpdate,
+      applyPartyTreeAndUpdate,
+      customOverrides,
+      partyCustomOverrides,
+      autoCreateMissingTasks,
+      persistTasks,
+      notify,
+    ]
+  );
+
+  const handleAddTasks = useCallback(
+    (newTasks: Task[]) => {
+      if (!canEditTasks || newTasks.length === 0) return;
+      const normalized = newTasks.map((t) => chuanNgayNV(t));
+      let nextTasks = [...normalized, ...tasksRef.current];
+      let persistedViaDrive = false;
+      if (isAdmin && lastTreeRef.current) {
+        const res = applyTreeAndUpdate(
+          lastTreeRef.current,
+          nextTasks,
+          customOverrides,
+          autoCreateMissingTasks
+        );
+        nextTasks = res.updatedTasks;
+        persistedViaDrive = true;
+      }
+      if (isAdmin && lastPartyTreeRef.current) {
+        applyPartyTreeAndUpdate(
+          lastPartyTreeRef.current,
+          nextTasks,
+          partyCustomOverrides,
+          autoCreateMissingTasks
+        );
+        persistedViaDrive = true;
+      }
+      if (!persistedViaDrive) {
+        persistTasks(nextTasks);
+      }
+      notify(`Đã thêm ${normalized.length} nhiệm vụ phân rả từ văn bản.`);
     },
     [
       canEditTasks,
@@ -1748,37 +1876,15 @@ export default function App() {
     setAuthUser(null);
     setHasDriveToken(false);
     setAuthGateError(null);
-    setTasks([]);
-    setVanbanMap({});
-    vanbanListRef.current = [];
-    setSavedAt('');
-    setBaseCommuneData(createDefaultCommuneDataset());
-    setBasePartyOrgData(createDefaultPartyOrgDataset());
-    setDiscoveredFolders([]);
-    setDriveMappings([]);
-    setScannedFiles([]);
-    setDriveSummary(null);
-    setPartyDiscoveredFolders([]);
-    setPartyDriveMappings([]);
-    setPartyScannedFiles([]);
-    setPartyDriveSummary(null);
-    setSocioEconomic(createDefaultSocioEconomicDataset());
-    setSelectedTaskId(null);
-    setViewingDocTaskId(null);
     setAddTaskOpen(false);
-    setFilters(EMPTY_FILTERS);
-    setSelectedNguon('');
-    setLoaded(false);
-    setLoadError(false);
-    setLoadErrorReason(null);
+    setAddTaskDecomposeMode(false);
     setSyncError(null);
     seededRef.current = false;
-    lastTreeRef.current = null;
-    lastPartyTreeRef.current = null;
-    analysisCacheRef.current = {};
-    analysisErrorsRef.current = {};
-    notify('Đã đăng xuất khỏi hệ thống.');
-  }, [notify]);
+    if (activeTab === 'lien-ket-drive') {
+      switchTab('tong-quan');
+    }
+    notify('Đã đăng xuất (vẫn có thể xem nhiệm vụ qua liên kết).');
+  }, [activeTab, switchTab, notify]);
 
   const handleChangeNguon = useCallback((nguon: string) => {
     const normalized = nguon === '__OTHER__' ? '__OTHER__' : canonicalNguon(nguon);
@@ -1812,7 +1918,14 @@ export default function App() {
       setFilters({
         ...EMPTY_FILTERS,
         ...overrides,
-        ...(overrides.nguon ? { nguon: canonicalNguon(overrides.nguon) } : {}),
+        ...(overrides.nguon
+          ? {
+              nguon:
+                overrides.nguon === '__OTHER__' || overrides.nguon === 'Chưa phân loại'
+                  ? overrides.nguon
+                  : canonicalNguon(overrides.nguon),
+            }
+          : {}),
         ngayloai: overrides.tu || overrides.den ? 'han' : EMPTY_FILTERS.ngayloai,
       });
       switchTab('danh-sach');
@@ -1896,27 +2009,21 @@ export default function App() {
               {todayTick.getFullYear()}
             </span>
             <span
-              className={`dongbo ${
-                loadError || syncError ? 'loi' : currentAdmin && loaded ? 'ok' : ''
-              }`}
+              className={`dongbo ${loadError || syncError ? 'loi' : loaded ? 'ok' : ''}`}
               id="dongbo"
               title={loadErrorReason || syncError || undefined}
             >
               <i />
               <span>
-                {!authReady
-                  ? 'Đang kiểm tra đăng nhập…'
-                  : !currentAdmin
-                    ? 'Yêu cầu xác thực truy cập'
-                    : loadError || syncError
-                      ? 'Mất đồng bộ Firebase'
-                      : loaded
-                        ? driveSummary || partyDriveSummary
-                          ? `Đã đồng bộ Firebase & Drive${formattedSavedTime}`
-                          : tasks.length
-                            ? `Đã đồng bộ Firebase${formattedSavedTime}`
-                            : 'Đã kết nối Firebase (chưa có nhiệm vụ)'
-                        : 'Đang kết nối kho dữ liệu Firebase…'}
+                {loadError || syncError
+                  ? 'Mất đồng bộ Firebase'
+                  : loaded
+                    ? driveSummary || partyDriveSummary
+                      ? `Đã đồng bộ Firebase & Drive${formattedSavedTime}`
+                      : tasks.length
+                        ? `Đã đồng bộ Firebase${formattedSavedTime}`
+                        : 'Đã kết nối Firebase (chưa có nhiệm vụ)'
+                    : 'Đang tải kho dữ liệu Firebase…'}
               </span>
             </span>
             {currentAdmin ? (
@@ -1941,317 +2048,178 @@ export default function App() {
                   Đăng xuất
                 </button>
               </div>
+            ) : authUser?.email && authGateError ? (
+              <div className="mast-user-row">
+                <button
+                  type="button"
+                  className="mast-user-link"
+                  onClick={() => switchTab('quan-tri')}
+                  title={authGateError}
+                >
+                  {authUser.email} (chỉ xem liên kết)
+                </button>
+                <button
+                  type="button"
+                  className="mast-login-btn"
+                  onClick={() => void handleAppGoogleLogin()}
+                >
+                  Đổi Gmail
+                </button>
+              </div>
             ) : (
-              <span className="mast-auth-hint">
-                Nhập SĐT hoặc đăng nhập Google để xem nội dung
-              </span>
+              <div className="mast-user-row">
+                <span className="mast-auth-hint">Chế độ xem theo liên kết</span>
+                <button
+                  type="button"
+                  className="mast-login-btn"
+                  onClick={() => void handleAppGoogleLogin()}
+                >
+                  Đăng nhập Gmail
+                </button>
+              </div>
             )}
           </div>
         </div>
       </header>
 
-      {currentAdmin && (
-        <nav className="tabs" aria-label="Các mục">
-          <div className="wrap" role="tablist">
+      <nav className="tabs" aria-label="Các mục">
+        <div className="wrap" role="tablist">
+          <button
+            type="button"
+            className="tab"
+            role="tab"
+            data-tab="tong-quan"
+            aria-selected={activeTab === 'tong-quan'}
+            onClick={() => switchTab('tong-quan')}
+          >
+            <LayoutDashboard className="tab-ico" aria-hidden="true" />
+            <span>Tổng quan</span>
+          </button>
+          <button
+            type="button"
+            className="tab"
+            role="tab"
+            data-tab="danh-sach"
+            aria-selected={activeTab === 'danh-sach'}
+            onClick={() => switchTab('danh-sach')}
+          >
+            <ClipboardList className="tab-ico" aria-hidden="true" />
+            <span>Danh sách nhiệm vụ</span>
+            <span className="dem num" id="dem-ds">
+              {tasks.length}
+            </span>
+          </button>
+          <button
+            type="button"
+            className="tab"
+            role="tab"
+            data-tab="xep-hang"
+            aria-selected={activeTab === 'xep-hang'}
+            onClick={() => switchTab('xep-hang')}
+          >
+            <Award className="tab-ico" aria-hidden="true" />
+            <span>Chỉ số hoàn thành cấp xã</span>
+          </button>
+          <button
+            type="button"
+            className="tab"
+            role="tab"
+            data-tab="to-chuc-dang"
+            aria-selected={activeTab === 'to-chuc-dang'}
+            onClick={() => switchTab('to-chuc-dang')}
+          >
+            <Flag className="tab-ico" aria-hidden="true" />
+            <span>Chỉ số tổ chức cơ sở Đảng</span>
+          </button>
+          <button
+            type="button"
+            className="tab"
+            role="tab"
+            data-tab="chi-tieu-ktxh"
+            aria-selected={activeTab === 'chi-tieu-ktxh'}
+            onClick={() => switchTab('chi-tieu-ktxh')}
+          >
+            <TrendingUp className="tab-ico" aria-hidden="true" />
+            <span>Chỉ tiêu KT-XH</span>
+            <span className="dem num">{socioEconomic.rows.length}</span>
+          </button>
+          {isAdmin && (
             <button
               type="button"
               className="tab"
               role="tab"
-              data-tab="tong-quan"
-              aria-selected={activeTab === 'tong-quan'}
-              onClick={() => switchTab('tong-quan')}
+              data-tab="lien-ket-drive"
+              aria-selected={activeTab === 'lien-ket-drive'}
+              onClick={() => switchTab('lien-ket-drive')}
             >
-              Tổng quan
+              <HardDrive className="tab-ico" aria-hidden="true" />
+              <span>Liên kết Drive</span>
+              {driveSummary || partyDriveSummary ? (
+                <span className="dem num">
+                  {(driveSummary?.matchedFiles || 0) + (partyDriveSummary?.matchedFiles || 0)}
+                </span>
+              ) : null}
             </button>
-            <button
-              type="button"
-              className="tab"
-              role="tab"
-              data-tab="danh-sach"
-              aria-selected={activeTab === 'danh-sach'}
-              onClick={() => switchTab('danh-sach')}
-            >
-              Danh sách nhiệm vụ
-              <span className="dem num" id="dem-ds">
-                {tasks.length}
-              </span>
-            </button>
-            <button
-              type="button"
-              className="tab"
-              role="tab"
-              data-tab="xep-hang"
-              aria-selected={activeTab === 'xep-hang'}
-              onClick={() => switchTab('xep-hang')}
-            >
-              Chỉ số hoàn thành cấp xã
-            </button>
-            <button
-              type="button"
-              className="tab"
-              role="tab"
-              data-tab="to-chuc-dang"
-              aria-selected={activeTab === 'to-chuc-dang'}
-              onClick={() => switchTab('to-chuc-dang')}
-            >
-              Chỉ số tổ chức cơ sở Đảng
-            </button>
-            <button
-              type="button"
-              className="tab"
-              role="tab"
-              data-tab="chi-tieu-ktxh"
-              aria-selected={activeTab === 'chi-tieu-ktxh'}
-              onClick={() => switchTab('chi-tieu-ktxh')}
-            >
-              Chỉ tiêu KT-XH
-              <span className="dem num">{socioEconomic.rows.length}</span>
-            </button>
-            {isAdmin && (
-              <button
-                type="button"
-                className="tab"
-                role="tab"
-                data-tab="lien-ket-drive"
-                aria-selected={activeTab === 'lien-ket-drive'}
-                onClick={() => switchTab('lien-ket-drive')}
-              >
-                Liên kết Drive
-                {driveSummary || partyDriveSummary ? (
-                  <span className="dem num">
-                    {(driveSummary?.matchedFiles || 0) + (partyDriveSummary?.matchedFiles || 0)}
-                  </span>
-                ) : null}
-              </button>
+          )}
+          <button
+            type="button"
+            className="tab"
+            role="tab"
+            data-tab="nhat-ky"
+            aria-selected={activeTab === 'nhat-ky'}
+            onClick={() => switchTab('nhat-ky')}
+          >
+            <History className="tab-ico" aria-hidden="true" />
+            <span>Nhật ký cập nhật</span>
+          </button>
+          <button
+            type="button"
+            className="tab"
+            role="tab"
+            data-tab="quan-tri"
+            aria-selected={activeTab === 'quan-tri'}
+            onClick={() => switchTab('quan-tri')}
+          >
+            {isAdmin ? (
+              <ShieldCheck className="tab-ico" aria-hidden="true" />
+            ) : currentAdmin ? (
+              <UserCheck className="tab-ico" aria-hidden="true" />
+            ) : (
+              <LogIn className="tab-ico" aria-hidden="true" />
             )}
-            <button
-              type="button"
-              className="tab"
-              role="tab"
-              data-tab="nhat-ky"
-              aria-selected={activeTab === 'nhat-ky'}
-              onClick={() => switchTab('nhat-ky')}
-            >
-              Nhật ký cập nhật
-            </button>
-            <button
-              type="button"
-              className="tab"
-              role="tab"
-              data-tab="quan-tri"
-              aria-selected={activeTab === 'quan-tri'}
-              onClick={() => switchTab('quan-tri')}
-            >
-              {isAdmin ? 'Quản trị trang' : 'Tài khoản'}
-            </button>
-          </div>
-        </nav>
-      )}
+            <span>
+              {isAdmin ? 'Quản trị & Phân quyền' : currentAdmin ? 'Tài khoản' : 'Đăng nhập Gmail'}
+            </span>
+          </button>
+        </div>
+      </nav>
 
       <main className="wrap">
-        {!currentAdmin ? (
-          <AdminTab
-            authReady={authReady}
-            authGateError={authGateError}
-            pendingEmail={authUser?.email || null}
-            currentUser={null}
-            unitNames={unitNames}
-            partyUnitNames={PARTY_ORG_NAMES}
-            onGoogleLogin={handleAppGoogleLogin}
-            onPhoneAccess={handlePhoneAccess}
-            onLogout={handleAdminLogout}
-            onNotify={notify}
-          />
-        ) : (
-          <>
-            {activeTab === 'tong-quan' && (
-              <OverviewTab
-                tasks={tasks}
-                vanbanMap={vanbanMap}
-                loaded={loaded}
-                selectedNguon={selectedNguon}
-                canEdit={canEditTasks}
-                onChangeNguon={handleChangeNguon}
-                onClassifyTaskNguon={handleClassifyTaskNguon}
-                onJumpToList={handleJumpToList}
-                onSelectTask={setSelectedTaskId}
-                onOpenLog={() => switchTab('nhat-ky')}
-              />
-            )}
-
-            {activeTab === 'danh-sach' && (
-              <TaskListTab
-                tasks={tasks}
-                vanbanMap={vanbanMap}
-                loaded={loaded}
-                filters={filters}
-                onChangeFilters={setFilters}
-                onClearFilters={() => setFilters(EMPTY_FILTERS)}
-                onSelectTask={setSelectedTaskId}
-                onViewAssignmentFile={(t) => {
-                  setPreviewLocalDoc(null);
-                  setViewingDocKind('assignment');
-                  setViewingDocTaskId(t.id);
-                }}
-                onViewEvidenceFile={(t) => {
-                  setPreviewLocalDoc(null);
-                  setViewingDocKind('evidence');
-                  setViewingDocTaskId(t.id);
-                }}
-                onNotify={notify}
-                onOpenAddTask={() => canEditTasks && setAddTaskOpen(true)}
-                onDeleteTask={handleDeleteTask}
-                onDeleteTasks={handleDeleteTasks}
-                canEdit={canEditTasks}
-                canDelete={isAdmin}
-              />
-            )}
-
-            {activeTab === 'xep-hang' && (
-              <CommuneRankingTab
-                data={liveCommuneData}
-                deepLinkXa={deepLinkXa}
-                driveMappings={effectiveDriveMappings}
-                scannedFiles={scannedFiles}
-                tasks={tasks}
-                driveRootUrl={driveUrl}
-                canSyncDrive={isAdmin && hasDriveToken}
-                isSyncingDrive={isSyncingDrive}
-                onSyncDriveNow={() => void runDriveSync(undefined, false)}
-              />
-            )}
-
-            {activeTab === 'to-chuc-dang' && (
-              <CommuneRankingTab
-                sectionId="tab-to-chuc-dang"
-                title="Chỉ số hoàn thành nhiệm vụ của các tổ chức cơ sở Đảng"
-                unitColumnLabel="Tổ chức cơ sở Đảng"
-                searchPlaceholder="Tìm chi bộ, đảng bộ..."
-                emptyMessage="Chưa có dữ liệu tổ chức cơ sở Đảng."
-                data={livePartyOrgData}
-                deepLinkXa={deepLinkXa}
-                driveMappings={effectivePartyDriveMappings}
-                scannedFiles={partyScannedFiles}
-                tasks={tasks}
-                driveRootUrl={partyDriveUrl}
-                canSyncDrive={isAdmin && hasDriveToken}
-                isSyncingDrive={isSyncingPartyDrive}
-                onSyncDriveNow={() => void runPartyDriveSync(undefined, false)}
-              />
-            )}
-
-            {activeTab === 'chi-tieu-ktxh' && (
-              <SocioEconomicTab
-                dataset={socioEconomic}
-                loaded={loaded}
-                canEdit={canEditTasks}
-                onSaveDataset={handleSaveSocioEconomic}
-                onNotify={notify}
-              />
-            )}
-
-            {activeTab === 'lien-ket-drive' && isAdmin && (
-              <DriveSyncTab
-                scope={driveScope}
-                onChangeScope={setDriveScope}
-                communeUnitCount={unitNames.length}
-                partyUnitCount={PARTY_ORG_NAMES.length}
-                driveUrl={driveScope === 'party' ? partyDriveUrl : driveUrl}
-                onChangeDriveUrl={
-                  driveScope === 'party' ? handleChangePartyDriveUrl : handleChangeDriveUrl
-                }
-                onResetDriveUrl={
-                  driveScope === 'party' ? handleResetPartyDriveUrl : handleResetDriveUrl
-                }
-                user={authUser}
-                hasToken={hasDriveToken}
-                isLoggingIn={isLoggingIn}
-                isSyncing={driveScope === 'party' ? isSyncingPartyDrive : isSyncingDrive}
-                syncError={driveScope === 'party' ? partySyncError : driveSyncError}
-                autoSyncEnabled={autoSyncEnabled}
-                onToggleAutoSync={handleToggleAutoSync}
-                autoCreateMissingTasks={autoCreateMissingTasks}
-                onToggleAutoCreateMissingTasks={handleToggleAutoCreate}
-                autoAnalyzeDocs={autoAnalyzeDocs}
-                onToggleAutoAnalyzeDocs={handleToggleAutoAnalyze}
-                analyzingProgress={analyzingProgress}
-                analyzingFileId={analyzingFileId}
-                onSignIn={handleGoogleSignIn}
-                onSignOut={handleGoogleSignOut}
-                onSyncNow={() =>
-                  void (driveScope === 'party'
-                    ? runPartyDriveSync(undefined, false)
-                    : runDriveSync(undefined, false))
-                }
-                onAnalyzeAllDocs={() => void handleAnalyzeAllDocs()}
-                onAnalyzeSingleFile={(file) => void handleAnalyzeSingleFile(file)}
-                unitNames={driveScope === 'party' ? PARTY_ORG_NAMES : unitNames}
-                discoveredFolders={
-                  driveScope === 'party' ? partyDiscoveredFolders : discoveredFolders
-                }
-                customOverrides={
-                  driveScope === 'party' ? partyCustomOverrides : customOverrides
-                }
-                onChangeUnitOverride={
-                  driveScope === 'party'
-                    ? handleChangePartyUnitOverride
-                    : handleChangeUnitOverride
-                }
-                mappings={
-                  driveScope === 'party' ? effectivePartyDriveMappings : effectiveDriveMappings
-                }
-                scannedFiles={driveScope === 'party' ? partyScannedFiles : scannedFiles}
-                summary={driveScope === 'party' ? partyDriveSummary : driveSummary}
-                tasks={tasks}
-                onSelectTask={setSelectedTaskId}
-                onCreateTaskFromFile={handleCreateTaskFromFile}
-              />
-            )}
-
-            {activeTab === 'quan-tri' && (
-              <AdminTab
-                authReady={authReady}
-                authGateError={authGateError}
-                pendingEmail={authUser?.email || null}
-                currentUser={currentAdmin}
-                unitNames={unitNames}
-                partyUnitNames={PARTY_ORG_NAMES}
-                onGoogleLogin={handleAppGoogleLogin}
-                onPhoneAccess={handlePhoneAccess}
-                onLogout={handleAdminLogout}
-                onNotify={notify}
-              />
-            )}
-
-            {activeTab === 'nhat-ky' && (
-              <UpdateLogTab
-                tasks={tasks}
-                loaded={loaded}
-                onSelectTask={setSelectedTaskId}
-              />
-            )}
-          </>
-        )}
-      </main>
-
-      {currentAdmin && (
-        <>
-          <TaskDetailModal
-            task={selectedTask}
+        {activeTab === 'tong-quan' && (
+          <OverviewTab
+            tasks={tasks}
             vanbanMap={vanbanMap}
-            adminUid={currentAdmin.uid || currentAdmin.id}
-            writer={taskWriter}
+            loaded={loaded}
+            selectedNguon={selectedNguon}
             canEdit={canEditTasks}
-            canDelete={isAdmin}
-            hasDriveToken={hasDriveToken}
             unitNames={unitNames}
-            partyUnitNames={PARTY_ORG_NAMES}
-            driveMappings={effectiveDriveMappings}
-            partyDriveMappings={effectivePartyDriveMappings}
-            externalKetQuaDraft={externalKetQuaDraft}
-            onClose={() => setSelectedTaskId(null)}
-            onUpdateTask={handleUpdateTask}
-            onDeleteTask={handleDeleteTask}
+            onChangeNguon={handleChangeNguon}
+            onClassifyTaskNguon={handleClassifyTaskNguon}
+            onJumpToList={handleJumpToList}
+            onSelectTask={setSelectedTaskId}
+            onOpenLog={() => switchTab('nhat-ky')}
+          />
+        )}
+
+        {activeTab === 'danh-sach' && (
+          <TaskListTab
+            tasks={tasks}
+            vanbanMap={vanbanMap}
+            loaded={loaded}
+            filters={filters}
+            onChangeFilters={setFilters}
+            onClearFilters={() => setFilters(EMPTY_FILTERS)}
+            onSelectTask={setSelectedTaskId}
             onViewAssignmentFile={(t) => {
               setPreviewLocalDoc(null);
               setViewingDocKind('assignment');
@@ -2262,60 +2230,246 @@ export default function App() {
               setViewingDocKind('evidence');
               setViewingDocTaskId(t.id);
             }}
-            onPreviewLocalFile={(file, ctx) => {
-              setViewingDocTaskId(null);
-              setViewingDocKind(ctx.kind || 'assignment');
-              setPreviewLocalDoc({ file, ...ctx });
+            onNotify={notify}
+            onOpenAddTask={() => {
+              if (!canEditTasks) return;
+              setAddTaskDecomposeMode(false);
+              setAddTaskOpen(true);
             }}
-            onAnalyzeDriveEvidence={handleAnalyzeSingleDriveEvidence}
+            onOpenDecomposeDoc={() => {
+              if (!canEditTasks) return;
+              setAddTaskDecomposeMode(true);
+              setAddTaskOpen(true);
+            }}
+            onDeleteTask={handleDeleteTask}
+            onDeleteTasks={handleDeleteTasks}
+            canEdit={canEditTasks}
+            canDelete={isAdmin}
           />
-          {canEditTasks && (
-            <AddTaskModal
-              open={addTaskOpen}
-              adminUid={currentAdmin.uid || currentAdmin.id}
-              writer={taskWriter}
-              unitNames={unitNames}
-              partyUnitNames={PARTY_ORG_NAMES}
-              tasks={tasks}
-              onClose={() => setAddTaskOpen(false)}
-              onSave={handleAddTask}
-              onPreviewFile={(file, ctx) => {
-                setViewingDocTaskId(null);
-                setViewingDocKind('assignment');
-                setPreviewLocalDoc({ file, ...ctx });
-              }}
-            />
-          )}
-          <AssignmentDocViewerModal
-            task={viewingDocTask}
-            vanbanMap={vanbanMap}
-            docKind={viewingDocKind}
-            localDoc={previewLocalDoc}
-            viewerKey={currentAdmin.authMethod === 'phone' ? currentAdmin.viewerKey : undefined}
-            canAnalyzeAI={canEditTasks && currentAdmin.authMethod !== 'phone'}
-            onApplyExtractedResult={
-              canEditTasks
-                ? (resultText, docDate) => {
-                    const targetTaskId = viewingDocTask?.id || selectedTask?.id || '';
-                    if (!targetTaskId) return;
-                    setSelectedTaskId(targetTaskId);
-                    setExternalKetQuaDraft({
-                      taskId: targetTaskId,
-                      text: resultText,
-                      docDate,
-                      nonce: Date.now(),
-                    });
-                    notify('Đã trích nội dung số liệu chính vào mục Kết quả.');
-                  }
-                : undefined
+        )}
+
+        {activeTab === 'xep-hang' && (
+          <CommuneRankingTab
+            data={liveCommuneData}
+            deepLinkXa={deepLinkXa}
+            driveMappings={effectiveDriveMappings}
+            scannedFiles={scannedFiles}
+            tasks={tasks}
+            driveRootUrl={driveUrl}
+            canSyncDrive={isAdmin && hasDriveToken}
+            canManageDrive={isAdmin}
+            hasDriveToken={hasDriveToken}
+            isConnectingDrive={isLoggingIn}
+            isSyncingDrive={isSyncingDrive}
+            onSyncDriveNow={() => void runDriveSync(undefined, false)}
+            onConnectDrive={() => void handleGoogleSignInForScope('commune')}
+            discoveredFolders={discoveredFolders}
+            customOverrides={customOverrides}
+            onChangeUnitOverride={handleChangeUnitOverride}
+          />
+        )}
+
+        {activeTab === 'to-chuc-dang' && (
+          <CommuneRankingTab
+            sectionId="tab-to-chuc-dang"
+            title="Chỉ số hoàn thành nhiệm vụ của các tổ chức cơ sở Đảng"
+            unitColumnLabel="Tổ chức cơ sở Đảng"
+            searchPlaceholder="Tìm chi bộ, đảng bộ..."
+            emptyMessage="Chưa có dữ liệu tổ chức cơ sở Đảng."
+            data={livePartyOrgData}
+            deepLinkXa={deepLinkXa}
+            driveMappings={effectivePartyDriveMappings}
+            scannedFiles={partyScannedFiles}
+            tasks={tasks}
+            driveRootUrl={partyDriveUrl}
+            canSyncDrive={isAdmin && hasDriveToken}
+            canManageDrive={isAdmin}
+            hasDriveToken={hasDriveToken}
+            isConnectingDrive={isLoggingIn}
+            isSyncingDrive={isSyncingPartyDrive}
+            onSyncDriveNow={() => void runPartyDriveSync(undefined, false)}
+            onConnectDrive={() => void handleGoogleSignInForScope('party')}
+            discoveredFolders={partyDiscoveredFolders}
+            customOverrides={partyCustomOverrides}
+            onChangeUnitOverride={handleChangePartyUnitOverride}
+          />
+        )}
+
+        {activeTab === 'chi-tieu-ktxh' && (
+          <SocioEconomicTab
+            dataset={socioEconomic}
+            loaded={loaded}
+            canEdit={canEditTasks}
+            onSaveDataset={handleSaveSocioEconomic}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'lien-ket-drive' && isAdmin && (
+          <DriveSyncTab
+            scope={driveScope}
+            onChangeScope={setDriveScope}
+            communeUnitCount={unitNames.length}
+            partyUnitCount={PARTY_ORG_NAMES.length}
+            driveUrl={driveScope === 'party' ? partyDriveUrl : driveUrl}
+            onChangeDriveUrl={
+              driveScope === 'party' ? handleChangePartyDriveUrl : handleChangeDriveUrl
             }
-            onClose={() => {
-              setViewingDocTaskId(null);
-              setPreviewLocalDoc(null);
-            }}
+            onResetDriveUrl={
+              driveScope === 'party' ? handleResetPartyDriveUrl : handleResetDriveUrl
+            }
+            user={authUser}
+            hasToken={hasDriveToken}
+            isLoggingIn={isLoggingIn}
+            isSyncing={driveScope === 'party' ? isSyncingPartyDrive : isSyncingDrive}
+            syncError={driveScope === 'party' ? partySyncError : driveSyncError}
+            autoSyncEnabled={autoSyncEnabled}
+            onToggleAutoSync={handleToggleAutoSync}
+            autoCreateMissingTasks={autoCreateMissingTasks}
+            onToggleAutoCreateMissingTasks={handleToggleAutoCreate}
+            autoAnalyzeDocs={autoAnalyzeDocs}
+            onToggleAutoAnalyzeDocs={handleToggleAutoAnalyze}
+            analyzingProgress={analyzingProgress}
+            analyzingFileId={analyzingFileId}
+            onSignIn={handleGoogleSignIn}
+            onSignOut={handleGoogleSignOut}
+            onSyncNow={() =>
+              void (driveScope === 'party'
+                ? runPartyDriveSync(undefined, false)
+                : runDriveSync(undefined, false))
+            }
+            onAnalyzeAllDocs={() => void handleAnalyzeAllDocs()}
+            onAnalyzeSingleFile={(file) => void handleAnalyzeSingleFile(file)}
+            unitNames={driveScope === 'party' ? PARTY_ORG_NAMES : unitNames}
+            discoveredFolders={
+              driveScope === 'party' ? partyDiscoveredFolders : discoveredFolders
+            }
+            customOverrides={
+              driveScope === 'party' ? partyCustomOverrides : customOverrides
+            }
+            onChangeUnitOverride={
+              driveScope === 'party'
+                ? handleChangePartyUnitOverride
+                : handleChangeUnitOverride
+            }
+            mappings={
+              driveScope === 'party' ? effectivePartyDriveMappings : effectiveDriveMappings
+            }
+            scannedFiles={driveScope === 'party' ? partyScannedFiles : scannedFiles}
+            summary={driveScope === 'party' ? partyDriveSummary : driveSummary}
+            tasks={tasks}
+            onSelectTask={setSelectedTaskId}
+            onCreateTaskFromFile={handleCreateTaskFromFile}
           />
-        </>
+        )}
+
+        {activeTab === 'quan-tri' && (
+          <AdminTab
+            authReady={authReady}
+            authGateError={authGateError}
+            pendingEmail={authUser?.email || null}
+            currentUser={currentAdmin}
+            unitNames={unitNames}
+            partyUnitNames={PARTY_ORG_NAMES}
+            onGoogleLogin={handleAppGoogleLogin}
+            onPhoneAccess={handlePhoneAccess}
+            onLogout={handleAdminLogout}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'nhat-ky' && (
+          <UpdateLogTab
+            tasks={tasks}
+            loaded={loaded}
+            onSelectTask={setSelectedTaskId}
+          />
+        )}
+      </main>
+
+      <TaskDetailModal
+        task={selectedTask}
+        vanbanMap={vanbanMap}
+        adminUid={currentAdmin?.uid || currentAdmin?.id || ''}
+        writer={taskWriter}
+        canEdit={canEditTasks}
+        canDelete={isAdmin}
+        hasDriveToken={hasDriveToken}
+        unitNames={unitNames}
+        partyUnitNames={PARTY_ORG_NAMES}
+        driveMappings={effectiveDriveMappings}
+        partyDriveMappings={effectivePartyDriveMappings}
+        externalKetQuaDraft={externalKetQuaDraft}
+        onClose={() => setSelectedTaskId(null)}
+        onUpdateTask={handleUpdateTask}
+        onDeleteTask={handleDeleteTask}
+        onViewAssignmentFile={(t) => {
+          setPreviewLocalDoc(null);
+          setViewingDocKind('assignment');
+          setViewingDocTaskId(t.id);
+        }}
+        onViewEvidenceFile={(t) => {
+          setPreviewLocalDoc(null);
+          setViewingDocKind('evidence');
+          setViewingDocTaskId(t.id);
+        }}
+        onPreviewLocalFile={(file, ctx) => {
+          setViewingDocTaskId(null);
+          setViewingDocKind(ctx.kind || 'assignment');
+          setPreviewLocalDoc({ file, ...ctx });
+        }}
+        onAnalyzeDriveEvidence={handleAnalyzeSingleDriveEvidence}
+      />
+      {canEditTasks && currentAdmin && (
+        <AddTaskModal
+          open={addTaskOpen}
+          openForDecompose={addTaskDecomposeMode}
+          adminUid={currentAdmin.uid || currentAdmin.id}
+          writer={taskWriter}
+          unitNames={unitNames}
+          partyUnitNames={PARTY_ORG_NAMES}
+          tasks={tasks}
+          onClose={() => {
+            setAddTaskOpen(false);
+            setAddTaskDecomposeMode(false);
+          }}
+          onSave={handleAddTask}
+          onSaveMany={handleAddTasks}
+          onPreviewFile={(file, ctx) => {
+            setViewingDocTaskId(null);
+            setViewingDocKind('assignment');
+            setPreviewLocalDoc({ file, ...ctx });
+          }}
+        />
       )}
+      <AssignmentDocViewerModal
+        task={viewingDocTask}
+        vanbanMap={vanbanMap}
+        docKind={viewingDocKind}
+        localDoc={previewLocalDoc}
+        viewerKey={currentAdmin?.authMethod === 'phone' ? currentAdmin.viewerKey : undefined}
+        canAnalyzeAI={canEditTasks && currentAdmin?.authMethod !== 'phone'}
+        onApplyExtractedResult={
+          canEditTasks
+            ? (resultText, docDate) => {
+                const targetTaskId = viewingDocTask?.id || selectedTask?.id || '';
+                if (!targetTaskId) return;
+                setSelectedTaskId(targetTaskId);
+                setExternalKetQuaDraft({
+                  taskId: targetTaskId,
+                  text: resultText,
+                  docDate,
+                  nonce: Date.now(),
+                });
+                notify('Đã trích nội dung số liệu chính vào mục Kết quả.');
+              }
+            : undefined
+        }
+        onClose={() => {
+          setViewingDocTaskId(null);
+          setPreviewLocalDoc(null);
+        }}
+      />
       <FloatingTooltip />
 
       {toast && (

@@ -2,7 +2,7 @@ import JSZip from 'jszip';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { getFirebaseIdToken } from '../services/firebaseAuth';
-import { hopLeISO, ngayVN, p2 } from './missionHelpers';
+import { boDau, hopLeISO, ngayVN, p2 } from './missionHelpers';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -38,6 +38,31 @@ export interface AssignmentDocAiAnalysis {
   extractedContent: string;
   confidence: 'high' | 'medium' | 'low';
 }
+
+export interface DecomposedTaskCandidate {
+  donVi: string;
+  phoiHop: string;
+  dauMoi: string;
+  noiDung: string;
+  linhVuc: string;
+  han: string;
+  hanRaw: string;
+  sourceQuote: string;
+}
+
+export interface DecomposedAssignmentDocResult {
+  docSymbol: string;
+  docDate: string;
+  docDateRaw: string;
+  formattedVanBan: string;
+  docTitle: string;
+  nguonSuggested: string;
+  fullText: string;
+  tasks: DecomposedTaskCandidate[];
+  analyzedAt: string;
+}
+
+export const MAX_DECOMPOSE_FILE_BYTES = 15 * 1024 * 1024;
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -690,7 +715,7 @@ export async function analyzeAssignmentDocWithAI(options: {
   const adminToken = await getFirebaseIdToken();
   if (!adminToken) {
     if (throwOnError) {
-      throw new Error('Chỉ tài khoản quản trị đăng nhập Google mới có quyền phân tích bằng AI.');
+      throw new Error('Chỉ tài khoản Gmail được phân quyền (Quản trị viên hoặc Nhập nhiệm vụ) mới có quyền phân tích bằng AI.');
     }
     return null;
   }
@@ -758,4 +783,150 @@ export async function analyzeAssignmentDocWithAI(options: {
     }
     return null;
   }
+}
+
+const UNIT_ALIAS_RULES: Array<[RegExp, string]> = [
+  [/\bubnd\s*xa\b|\buy ban nhan dan\s*xa\b/i, 'Ủy ban nhân dân xã'],
+  [/\bvan phong hdnd|\bvp\s*hdnd|\bhdnd\s*va\s*ubnd/i, 'Văn phòng HĐND và UBND'],
+  [/\bphong kinh te\b/i, 'Phòng Kinh tế'],
+  [/\bphong van hoa|\bphong vh[\s-]*xh\b/i, 'Phòng Văn hóa - Xã hội'],
+  [/\bpvhcc\b|\bhanh chinh cong\b/i, 'Trung tâm PVHCC'],
+  [/\bmttq\b|\bmat tran to quoc\b/i, 'Ủy ban MTTQ Việt Nam xã'],
+  [/\bdoan tncs|\bdoan thanh nien|\bdoan xa\b/i, 'Đoàn TNCS Hồ Chí Minh xã'],
+  [/\bhoi phu nu|\bhoi lhpn\b/i, 'Hội Phụ nữ'],
+  [/\bhoi cuu chien binh|\bhoi ccb\b/i, 'Hội Cựu chiến binh'],
+  [/\bhoi nong dan\b/i, 'Hội Nông dân'],
+  [/\bvan phong dang uy\b|\bvp\s*dang uy\b/i, 'Văn phòng Đảng ủy'],
+  [/\bban xay dung dang\b/i, 'Ban Xây dựng Đảng'],
+  [/\bubkt\b|\buy ban kiem tra\b/i, 'Ủy ban kiểm tra Đảng ủy'],
+];
+
+export function matchCanonicalOption(raw: string, options: string[]): string {
+  const cleaned = raw.trim();
+  if (!cleaned) return '';
+  if (options.includes(cleaned)) return cleaned;
+
+  const norm = boDau(cleaned);
+  for (const opt of options) {
+    if (boDau(opt) === norm) return opt;
+  }
+
+  for (const [pattern, target] of UNIT_ALIAS_RULES) {
+    if (pattern.test(norm) && options.includes(target)) {
+      return target;
+    }
+  }
+
+  // Soft containment match for longer names (avoid matching short generic abbreviations incorrectly)
+  if (norm.length >= 6) {
+    for (const opt of options) {
+      const optNorm = boDau(opt);
+      if (optNorm === norm || (optNorm.length >= 8 && norm.includes(optNorm))) {
+        return opt;
+      }
+    }
+  }
+  return cleaned;
+}
+
+export async function decomposeAssignmentDocWithAI(options: {
+  fileName: string;
+  mimeType?: string;
+  bytes: Uint8Array;
+  unitOptions: string[];
+  linhVucOptions: string[];
+  dauMoiOptions: string[];
+  nguonOptions: string[];
+}): Promise<DecomposedAssignmentDocResult> {
+  const {
+    fileName,
+    mimeType,
+    bytes,
+    unitOptions,
+    linhVucOptions,
+    dauMoiOptions,
+    nguonOptions,
+  } = options;
+
+  const targetMime = inferSupportedAnalyzeMime(fileName, mimeType);
+  if (!targetMime) {
+    throw new Error(
+      `Định dạng tệp "${fileName}" chưa hỗ trợ đọc nguyên văn và phân rả nhiệm vụ (hỗ trợ PDF, DOCX, XLSX, PNG/JPG/WEBP, TXT).`
+    );
+  }
+  if (bytes.byteLength > MAX_DECOMPOSE_FILE_BYTES) {
+    throw new Error('Tệp vượt quá giới hạn 15 MB để đọc và phân rả nhiệm vụ.');
+  }
+
+  const token = await getFirebaseIdToken();
+  if (!token) {
+    throw new Error(
+      'Vui lòng đăng nhập bằng tài khoản Google có quyền nhập/quản trị để đọc nguyên văn và phân rả nhiệm vụ từ tệp.'
+    );
+  }
+
+  const payload: Record<string, unknown> = {
+    fileName,
+    mimeType: targetMime,
+    unitOptions,
+    linhVucOptions,
+    dauMoiOptions,
+    nguonOptions,
+  };
+
+  if (targetMime === 'text/plain' || targetMime === 'text/csv' || targetMime === 'text/html') {
+    payload.textContent = new TextDecoder('utf-8', { fatal: false }).decode(bytes).slice(0, 80000);
+  } else {
+    payload.base64Data = bytesToBase64(bytes);
+  }
+
+  const res = await fetch('/api/tasks/decompose-document', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error('Máy chủ đọc và phân rả văn bản hiện không khả dụng trên địa chỉ này.');
+  }
+
+  const data = (await res.json()) as Partial<DecomposedAssignmentDocResult> & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Không thể đọc nguyên văn và phân rả nhiệm vụ (${res.status}).`);
+  }
+
+  const docSymbol = String(data.docSymbol || '').trim();
+  const docDate = String(data.docDate || '').trim();
+  const nguonSuggested = data.nguonSuggested
+    ? matchCanonicalOption(String(data.nguonSuggested), nguonOptions)
+    : '';
+
+  const tasks: DecomposedTaskCandidate[] = (Array.isArray(data.tasks) ? data.tasks : [])
+    .map((item) => ({
+      donVi: matchCanonicalOption(String(item.donVi || ''), unitOptions),
+      phoiHop: String(item.phoiHop || '').trim(),
+      dauMoi: item.dauMoi ? matchCanonicalOption(String(item.dauMoi), dauMoiOptions) : '',
+      noiDung: String(item.noiDung || '').trim(),
+      linhVuc: item.linhVuc ? matchCanonicalOption(String(item.linhVuc), linhVucOptions) : '',
+      han: hopLeISO(item.han) ? String(item.han) : '',
+      hanRaw: String(item.hanRaw || '').trim(),
+      sourceQuote: String(item.sourceQuote || '').trim(),
+    }))
+    .filter((item) => Boolean(item.noiDung));
+
+  return {
+    docSymbol,
+    docDate,
+    docDateRaw: String(data.docDateRaw || '').trim(),
+    formattedVanBan: formatVanBanSymbolAndDate(docSymbol, docDate),
+    docTitle: String(data.docTitle || '').trim(),
+    nguonSuggested: nguonOptions.includes(nguonSuggested) ? nguonSuggested : '',
+    fullText: String(data.fullText || '').trim(),
+    tasks,
+    analyzedAt: String(data.analyzedAt || new Date().toISOString()),
+  };
 }

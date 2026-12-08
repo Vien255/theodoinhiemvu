@@ -96,6 +96,20 @@ export interface DriveSyncSummary {
   unmatchedFiles: number;
 }
 
+export type LeadershipTitle =
+  | 'Bí thư Đảng ủy'
+  | 'Phó Bí thư Thường trực'
+  | 'Phó Bí thư, Chủ tịch UBND xã';
+
+export type LeadershipRole = 'direct' | 'monitor';
+
+export interface LeadershipAssignment {
+  chucDanh: LeadershipTitle;
+  vaiTro: LeadershipRole;
+}
+
+export type TaskWeight = 1 | 2 | 3;
+
 export interface Task {
   id: string;
   ma: string;
@@ -105,6 +119,8 @@ export interface Task {
   noiDung: string;
   donVi: string;
   phoiHop?: string;
+  lanhDaoPhuTrach?: LeadershipAssignment[];
+  trongSo?: number;
   hanGoc?: string;
   han?: string;
   hanLap?: boolean;
@@ -211,7 +227,7 @@ export type TabId =
   | 'lien-ket-drive'
   | 'quan-tri'
   | 'nhat-ky';
-export type StatsGroupKey = 'nguon' | 'vanBan' | 'donVi' | 'linhVuc' | 'dauMoi';
+export type StatsGroupKey = 'nguon' | 'vanBan' | 'donVi' | 'linhVuc' | 'dauMoi' | 'lanhDao';
 export type DateFilterType = 'han' | 'giao' | 'capnhat';
 export type SortType = 'han' | 'ma' | 'moi' | 'dv';
 
@@ -242,6 +258,17 @@ export interface AuthStatusResponse {
   suggestedAdmin: { phone: string; fullName: string } | null;
 }
 
+export type TaskMissingFieldKey =
+  | ''
+  | 'nguon'
+  | 'vanBan'
+  | 'donVi'
+  | 'linhVuc'
+  | 'dauMoi'
+  | 'lanhDao'
+  | 'han'
+  | 'any';
+
 export interface ListFilters {
   q: string;
   tt: string;
@@ -250,6 +277,10 @@ export interface ListFilters {
   donVi: string;
   linhVuc: string;
   dauMoi: string;
+  lanhDao?: string;
+  lanhDaoVaiTro?: 'direct' | 'all';
+  kq?: '' | 'co' | 'chua';
+  thieu?: TaskMissingFieldKey;
   ngayloai: DateFilterType;
   tu: string;
   den: string;

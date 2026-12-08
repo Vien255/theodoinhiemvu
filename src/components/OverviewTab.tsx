@@ -1,5 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
+  DashboardCounts,
+  LeadershipTitle,
   ListFilters,
   StatsGroupKey,
   StatusKey,
@@ -9,18 +11,27 @@ import type {
 } from '../types/mission';
 import {
   CANH_BAO_NGAY,
+  CO_QUAN_DAU_MOI,
+  LINH_VUC,
   NGUON,
-  NGUON_NGAN,
   OVERVIEW_NGUON_MODES,
+  TASK_MISSING_LABELS,
   TEN_DU,
   TEN_UBT,
+  THUONG_TRUC_LEADERS,
   TT_LOC,
   TT_LOP,
   TT_TEN,
+  canonicalDauMoi,
+  canonicalLinhVuc,
   canonicalNguon,
   donViCua,
   formatHistoryLabel,
+  formatTaskVanBanWithDate,
   getDeltaInfo,
+  getTaskChairLeaders,
+  getTaskMissingFields,
+  getTaskMonitorLeaders,
   gioVN,
   hopLeISO,
   isoHomNay,
@@ -36,6 +47,7 @@ import {
   thuVN,
   tinhTrang,
   tipAttr,
+  type TaskMissingKey,
 } from '../utils/missionHelpers';
 import { StatusPill } from './StatusPill';
 
@@ -45,6 +57,7 @@ interface OverviewTabProps {
   loaded: boolean;
   selectedNguon: string;
   canEdit?: boolean;
+  unitNames?: string[];
   onChangeNguon: (nguon: string) => void;
   onClassifyTaskNguon?: (taskId: string, nextNguon: string) => void;
   onJumpToList: (overrides: Partial<ListFilters>) => void;
@@ -56,11 +69,21 @@ const OTHER_NGUON_MODE = '__OTHER__';
 
 const STATS_TABS: Array<[StatsGroupKey, string]> = [
   ['nguon', 'Nguồn giao'],
+  ['lanhDao', 'Thường trực chủ trì'],
   ['vanBan', 'Văn bản giao'],
   ['donVi', 'Đơn vị chủ trì'],
   ['linhVuc', 'Lĩnh vực'],
   ['dauMoi', 'Tên cơ quan đầu mối'],
 ];
+
+interface StatsRowItem {
+  key: string;
+  ten: string;
+  filterVal: string;
+  c: DashboardCounts;
+  monitorCount: number;
+  vbMeta?: VanBanDoc | null;
+}
 
 export function OverviewTab({
   tasks,
@@ -68,6 +91,7 @@ export function OverviewTab({
   loaded,
   selectedNguon,
   canEdit = false,
+  unitNames = [],
   onChangeNguon,
   onClassifyTaskNguon,
   onJumpToList,
@@ -76,8 +100,13 @@ export function OverviewTab({
 }: OverviewTabProps) {
   const [statsKey, setStatsKey] = useState<StatsGroupKey>('nguon');
   const [statsShowAll, setStatsShowAll] = useState(false);
+  const [statsShowEmptyCatalog, setStatsShowEmptyCatalog] = useState(false);
   const [chartTableOpen, setChartTableOpen] = useState(false);
+  const [selectedChair, setSelectedChair] = useState<string>('');
   const [modeListStatus, setModeListStatus] = useState<'all' | StatusKey>('all');
+  const [listNguonFilter, setListNguonFilter] = useState<string>('');
+  const [listChairFilter, setListChairFilter] = useState<string>('');
+  const [listLinhVucFilter, setListLinhVucFilter] = useState<string>('');
   const [modeListShowAll, setModeListShowAll] = useState(false);
 
   const primaryNguonSet = useMemo(() => new Set<string>(OVERVIEW_NGUON_MODES), []);
@@ -97,41 +126,117 @@ export function OverviewTab({
     return { all: tasks.length, byMode, other };
   }, [tasks, primaryNguonSet]);
 
-  const effectiveNguon = useMemo(() => {
-    if (!selectedNguon) return '';
-    if (selectedNguon === OTHER_NGUON_MODE) {
-      if (loaded && modeCounts.other === 0) return '';
-      return OTHER_NGUON_MODE;
+  useEffect(() => {
+    if (selectedNguon) {
+      onChangeNguon('');
     }
-    const canon = canonicalNguon(selectedNguon);
-    if (primaryNguonSet.has(canon)) return canon;
-    if (loaded && !tasks.some((t) => canonicalNguon(t.nguon) === canon)) {
-      return '';
+  }, [selectedNguon, onChangeNguon]);
+
+  useEffect(() => {
+    setListChairFilter(selectedChair);
+    setModeListShowAll(false);
+  }, [selectedChair]);
+
+  const chairModeCounts = useMemo(() => {
+    const byChair: Record<string, number> = {};
+    for (const ld of THUONG_TRUC_LEADERS) byChair[ld] = 0;
+    let unassigned = 0;
+    for (const t of tasks) {
+      const chairs = getTaskChairLeaders(t);
+      if (chairs.length === 0) {
+        unassigned++;
+      } else {
+        for (const ch of chairs) {
+          byChair[ch] = (byChair[ch] || 0) + 1;
+        }
+      }
     }
-    return canon;
-  }, [selectedNguon, loaded, tasks, primaryNguonSet, modeCounts.other]);
+    return { all: tasks.length, byChair, unassigned };
+  }, [tasks]);
 
   const ds = useMemo(() => {
-    if (!effectiveNguon) return tasks;
-    if (effectiveNguon === OTHER_NGUON_MODE) {
-      return tasks.filter((t) => !primaryNguonSet.has(canonicalNguon(t.nguon)));
+    if (!selectedChair) return tasks;
+    if (selectedChair === 'Chưa phân công') {
+      return tasks.filter((t) => getTaskChairLeaders(t).length === 0);
     }
-    return tasks.filter((t) => canonicalNguon(t.nguon) === effectiveNguon);
-  }, [tasks, effectiveNguon, primaryNguonSet]);
+    return tasks.filter((t) =>
+      getTaskChairLeaders(t).includes(selectedChair as LeadershipTitle)
+    );
+  }, [tasks, selectedChair]);
 
-  const locScope = (): Partial<ListFilters> =>
-    effectiveNguon && effectiveNguon !== OTHER_NGUON_MODE ? { nguon: effectiveNguon } : {};
+  const locScope = (): Partial<ListFilters> => ({
+    ...(selectedChair ? { lanhDao: selectedChair, lanhDaoVaiTro: 'direct' } : {}),
+  });
 
   const c = useMemo(() => phanLoai(ds), [ds]);
   const cTruoc = useMemo(() => phanLoaiTruoc(ds), [ds]);
 
+  const listNguonOptions = useMemo(() => {
+    const set = new Set<string>(NGUON);
+    let hasUnclassified = false;
+    for (const t of tasks) {
+      const canon = canonicalNguon(t.nguon);
+      if (canon) set.add(canon);
+      else hasUnclassified = true;
+    }
+    const list = [...set];
+    if (hasUnclassified) list.push('Chưa phân loại');
+    return list;
+  }, [tasks]);
+
+  const listLinhVucOptions = useMemo(() => {
+    const set = new Set<string>(LINH_VUC);
+    let hasMissing = false;
+    for (const t of tasks) {
+      const lv = canonicalLinhVuc(t.linhVuc);
+      if (lv) set.add(lv);
+      else hasMissing = true;
+    }
+    const list = [...set].sort((a, b) => a.localeCompare(b, 'vi'));
+    if (hasMissing) list.push('Chưa ghi');
+    return list;
+  }, [tasks]);
+
+  const allListSourceTasks = useMemo(() => {
+    return tasks.filter((t) => {
+      if (listNguonFilter) {
+        if (listNguonFilter === OTHER_NGUON_MODE) {
+          if (primaryNguonSet.has(canonicalNguon(t.nguon))) return false;
+        } else if (listNguonFilter === 'Chưa phân loại') {
+          if (canonicalNguon(t.nguon)) return false;
+        } else if (canonicalNguon(t.nguon) !== listNguonFilter) {
+          return false;
+        }
+      }
+      if (listChairFilter) {
+        const chairs = getTaskChairLeaders(t);
+        if (listChairFilter === 'Chưa phân công') {
+          if (chairs.length > 0) return false;
+        } else if (!chairs.includes(listChairFilter as LeadershipTitle)) {
+          return false;
+        }
+      }
+      if (listLinhVucFilter) {
+        const lv = canonicalLinhVuc(t.linhVuc);
+        if (listLinhVucFilter === 'Chưa ghi') {
+          if (lv) return false;
+        } else if (lv.toLowerCase() !== canonicalLinhVuc(listLinhVucFilter).toLowerCase()) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [tasks, listNguonFilter, listChairFilter, listLinhVucFilter, primaryNguonSet]);
+
+  const allListCounts = useMemo(() => phanLoai(allListSourceTasks), [allListSourceTasks]);
+
   const modeFilteredTasks = useMemo(() => {
     const base =
       modeListStatus === 'all'
-        ? ds
-        : ds.filter((t) => tinhTrang(t).k === modeListStatus);
+        ? allListSourceTasks
+        : allListSourceTasks.filter((t) => tinhTrang(t).k === modeListStatus);
     return [...base].sort(sapHan);
-  }, [ds, modeListStatus]);
+  }, [allListSourceTasks, modeListStatus]);
 
   const visibleModeTasks =
     !modeListShowAll && modeFilteredTasks.length > 12
@@ -150,7 +255,46 @@ export function OverviewTab({
     return [...extras];
   }, [tasks, primaryNguonSet]);
 
-  const soVB = useMemo(() => new Set(ds.map((t) => t.vanBan).filter(Boolean)).size, [ds]);
+  const soVB = useMemo(
+    () => new Set(ds.map((t) => khoaVB(t.vanBan)).filter(Boolean)).size,
+    [ds]
+  );
+
+  const readinessSummary = useMemo(() => {
+    const gapKeys: TaskMissingKey[] = [
+      'nguon',
+      'vanBan',
+      'donVi',
+      'linhVuc',
+      'dauMoi',
+      'lanhDao',
+      'han',
+    ];
+    const counts: Record<TaskMissingKey, number> = {
+      nguon: 0,
+      vanBan: 0,
+      donVi: 0,
+      linhVuc: 0,
+      dauMoi: 0,
+      lanhDao: 0,
+      han: 0,
+    };
+    let completeCount = 0;
+    let incompleteCount = 0;
+    for (const t of ds) {
+      const missing = getTaskMissingFields(t);
+      if (missing.length === 0) {
+        completeCount++;
+      } else {
+        incompleteCount++;
+        for (const k of missing) counts[k]++;
+      }
+    }
+    const activeGaps = gapKeys
+      .map((k) => ({ key: k, count: counts[k], label: TASK_MISSING_LABELS[k] }))
+      .filter((g) => g.count > 0);
+    return { completeCount, incompleteCount, activeGaps };
+  }, [ds]);
 
   const now = new Date();
   const canDonDoc = c.quahan + c.saphan;
@@ -296,41 +440,202 @@ export function OverviewTab({
   }, [ds]);
 
   // Thống kê nhiệm vụ
-  const statsData = useMemo(() => {
+  const statsData = useMemo<StatsRowItem[]>(() => {
+    if (statsKey === 'lanhDao') {
+      const nhom = new Map<string, Task[]>();
+      const monitorCounts = new Map<string, number>();
+      for (const ld of THUONG_TRUC_LEADERS) {
+        nhom.set(ld, []);
+      }
+      for (const t of ds) {
+        const chairs = getTaskChairLeaders(t);
+        if (chairs.length === 0) {
+          const arr = nhom.get('Chưa phân công');
+          if (arr) arr.push(t);
+          else nhom.set('Chưa phân công', [t]);
+        } else {
+          for (const ch of chairs) {
+            const arr = nhom.get(ch);
+            if (arr) arr.push(t);
+            else nhom.set(ch, [t]);
+          }
+        }
+        for (const mon of getTaskMonitorLeaders(t)) {
+          monitorCounts.set(mon, (monitorCounts.get(mon) || 0) + 1);
+        }
+      }
+      const hang: StatsRowItem[] = [...nhom]
+        .filter(([ten, list]) => ten !== 'Chưa phân công' || list.length > 0)
+        .map(([ten, list]) => ({
+          key: ten,
+          ten,
+          filterVal: ten,
+          c: phanLoai(list),
+          monitorCount: monitorCounts.get(ten) || 0,
+        }));
+      hang.sort((a, b) => {
+        const ia = THUONG_TRUC_LEADERS.indexOf(a.ten as LeadershipTitle);
+        const ib = THUONG_TRUC_LEADERS.indexOf(b.ten as LeadershipTitle);
+        if (ia !== -1 && ib !== -1) return ia - ib;
+        if (ia !== -1) return -1;
+        if (ib !== -1) return 1;
+        return a.ten.localeCompare(b.ten, 'vi');
+      });
+      return hang;
+    }
+
+    if (statsKey === 'vanBan') {
+      const nhom = new Map<string, { firstRaw: string; tasks: Task[]; vbMeta?: VanBanDoc | null }>();
+      for (const t of ds) {
+        const raw = String(t.vanBan || '').trim();
+        const k = raw ? khoaVB(raw) : '__NONE__';
+        const existing = nhom.get(k);
+        if (existing) {
+          existing.tasks.push(t);
+        } else {
+          nhom.set(k, {
+            firstRaw: raw,
+            tasks: [t],
+            vbMeta: k === '__NONE__' ? null : vanbanMap[k] || null,
+          });
+        }
+      }
+      if (statsShowEmptyCatalog) {
+        for (const [k, vb] of Object.entries(vanbanMap)) {
+          if (!k || nhom.has(k)) continue;
+          nhom.set(k, {
+            firstRaw: vb.kyHieu || k,
+            tasks: [],
+            vbMeta: vb,
+          });
+        }
+      }
+      const hang: StatsRowItem[] = [...nhom.entries()].map(([k, entry]) => {
+        const display =
+          k === '__NONE__'
+            ? 'Chưa ghi'
+            : entry.vbMeta?.kyHieu?.trim() || entry.firstRaw || k;
+        return {
+          key: k,
+          ten: display,
+          filterVal: k === '__NONE__' ? 'Chưa ghi' : entry.vbMeta?.kyHieu?.trim() || entry.firstRaw || k,
+          c: phanLoai(entry.tasks),
+          monitorCount: 0,
+          vbMeta: entry.vbMeta || null,
+        };
+      });
+      hang.sort(
+        (a, b) =>
+          (b.vbMeta?.ngay || '').localeCompare(a.vbMeta?.ngay || '') ||
+          b.c.tong - a.c.tong ||
+          a.ten.localeCompare(b.ten, 'vi')
+      );
+      return hang;
+    }
+
+    if (statsKey === 'donVi') {
+      const nhom = new Map<string, Task[]>();
+      if (statsShowEmptyCatalog) {
+        for (const u of unitNames) {
+          const clean = String(u || '').trim();
+          if (clean && !nhom.has(clean)) nhom.set(clean, []);
+        }
+      }
+      for (const t of ds) {
+        const dvs = donViCua(t);
+        const list = dvs.length > 0 ? dvs : ['Chưa ghi'];
+        for (const dv of list) {
+          const arr = nhom.get(dv);
+          if (arr) arr.push(t);
+          else nhom.set(dv, [t]);
+        }
+      }
+      const hang: StatsRowItem[] = [...nhom.entries()].map(([ten, list]) => ({
+        key: ten,
+        ten,
+        filterVal: ten,
+        c: phanLoai(list),
+        monitorCount: 0,
+      }));
+      hang.sort((a, b) => b.c.tong - a.c.tong || a.ten.localeCompare(b.ten, 'vi'));
+      return hang;
+    }
+
+    if (statsKey === 'linhVuc') {
+      const nhom = new Map<string, Task[]>();
+      if (statsShowEmptyCatalog) {
+        for (const lv of LINH_VUC) {
+          if (!nhom.has(lv)) nhom.set(lv, []);
+        }
+      }
+      for (const t of ds) {
+        const v = canonicalLinhVuc(t.linhVuc) || 'Chưa ghi';
+        const arr = nhom.get(v);
+        if (arr) arr.push(t);
+        else nhom.set(v, [t]);
+      }
+      const hang: StatsRowItem[] = [...nhom.entries()].map(([ten, list]) => ({
+        key: ten,
+        ten,
+        filterVal: ten,
+        c: phanLoai(list),
+        monitorCount: 0,
+      }));
+      hang.sort((a, b) => b.c.tong - a.c.tong || a.ten.localeCompare(b.ten, 'vi'));
+      return hang;
+    }
+
+    if (statsKey === 'dauMoi') {
+      const nhom = new Map<string, Task[]>();
+      if (statsShowEmptyCatalog) {
+        for (const dm of CO_QUAN_DAU_MOI) {
+          if (!nhom.has(dm)) nhom.set(dm, []);
+        }
+      }
+      for (const t of ds) {
+        const v = canonicalDauMoi(t.dauMoi, unitNames) || 'Chưa phân công';
+        const arr = nhom.get(v);
+        if (arr) arr.push(t);
+        else nhom.set(v, [t]);
+      }
+      const hang: StatsRowItem[] = [...nhom.entries()].map(([ten, list]) => ({
+        key: ten,
+        ten,
+        filterVal: ten,
+        c: phanLoai(list),
+        monitorCount: 0,
+      }));
+      hang.sort((a, b) => b.c.tong - a.c.tong || a.ten.localeCompare(b.ten, 'vi'));
+      return hang;
+    }
+
+    // statsKey === 'nguon'
     const nhom = new Map<string, Task[]>();
+    if (statsShowEmptyCatalog) {
+      for (const n of NGUON) {
+        if (!nhom.has(n)) nhom.set(n, []);
+      }
+    }
     for (const t of ds) {
-      const rawVal =
-        statsKey === 'nguon' ? canonicalNguon(t.nguon) : String(t[statsKey] || '').trim();
-      const v =
-        rawVal ||
-        (statsKey === 'dauMoi'
-          ? 'Chưa phân công'
-          : statsKey === 'nguon'
-            ? 'Chưa phân loại'
-            : 'Chưa ghi');
+      const v = canonicalNguon(t.nguon) || 'Chưa phân loại';
       const arr = nhom.get(v);
       if (arr) arr.push(t);
       else nhom.set(v, [t]);
     }
-    const hang = [...nhom].map(([ten, list]) => ({ ten, c: phanLoai(list) }));
-    if (statsKey === 'nguon') {
-      hang.sort((a, b) => {
-        const ia = NGUON.indexOf(a.ten);
-        const ib = NGUON.indexOf(b.ten);
-        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-      });
-    } else if (statsKey === 'vanBan') {
-      hang.sort(
-        (a, b) =>
-          ((vanbanMap[khoaVB(b.ten)] || {}).ngay || '').localeCompare(
-            (vanbanMap[khoaVB(a.ten)] || {}).ngay || ''
-          ) || a.ten.localeCompare(b.ten, 'vi')
-      );
-    } else {
-      hang.sort((a, b) => b.c.tong - a.c.tong || a.ten.localeCompare(b.ten, 'vi'));
-    }
+    const hang: StatsRowItem[] = [...nhom.entries()].map(([ten, list]) => ({
+      key: ten,
+      ten,
+      filterVal: ten,
+      c: phanLoai(list),
+      monitorCount: 0,
+    }));
+    hang.sort((a, b) => {
+      const ia = NGUON.indexOf(a.ten);
+      const ib = NGUON.indexOf(b.ten);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || b.c.tong - a.c.tong || a.ten.localeCompare(b.ten, 'vi');
+    });
     return hang;
-  }, [ds, statsKey, vanbanMap]);
+  }, [ds, statsKey, vanbanMap, statsShowEmptyCatalog, unitNames]);
 
   const thuTu: StatusKey[] = ['quahan', 'saphan', 'dang', 'xong'];
   const chartOrder: StatusKey[] = ['xong', 'dang', 'saphan', 'quahan'];
@@ -353,6 +658,8 @@ export function OverviewTab({
 
   const renderAttentionItem = (t: Task) => {
     const tt = tinhTrang(t);
+    const vbLabel = formatTaskVanBanWithDate(t.vanBan, vanbanMap);
+    const chairs = getTaskChairLeaders(t);
     return (
       <li key={t.id}>
         <button type="button" onClick={() => onSelectTask(t.id)}>
@@ -364,7 +671,13 @@ export function OverviewTab({
             <b className="num">{t.ma}</b> {t.noiDung}
           </span>
           <span className="dv">
-            {[t.donVi || 'Chưa rõ đơn vị', t.chuTriUB && `chủ trì: ${t.chuTriUB}`]
+            {[
+              t.donVi || 'Chưa rõ đơn vị',
+              t.dauMoi && `đầu mối: ${t.dauMoi}`,
+              t.chuTriUB && `chủ trì: ${t.chuTriUB}`,
+              chairs.length > 0 && chairs.join(', '),
+              vbLabel,
+            ]
               .filter(Boolean)
               .join(' · ')}
           </span>
@@ -376,6 +689,7 @@ export function OverviewTab({
   const visibleStatsRows = !statsShowAll && statsData.length > 12 ? statsData.slice(0, 12) : statsData;
   const statsColName: Record<StatsGroupKey, string> = {
     nguon: 'Nguồn giao',
+    lanhDao: 'Thường trực chủ trì',
     vanBan: 'Văn bản giao',
     donVi: 'Đơn vị chủ trì',
     linhVuc: 'Lĩnh vực',
@@ -403,62 +717,75 @@ export function OverviewTab({
               ? `Số liệu lúc ${p2(now.getHours())}:${p2(now.getMinutes())} ngày ${ngayVN(
                   isoHomNay()
                 )} · ${ds.length} nhiệm vụ từ ${soVB} văn bản giao${
-                  effectiveNguon === OTHER_NGUON_MODE
-                    ? ' · đang xem nguồn khác / chưa phân loại'
-                    : effectiveNguon
-                      ? ` · đang xem ${NGUON_NGAN[effectiveNguon] || effectiveNguon}`
-                      : ''
+                  selectedChair ? ` · Thường trực chủ trì: ${selectedChair}` : ''
                 }`
               : ''}
           </p>
         </div>
 
-        <div className="tq-loc">
-          <div
-            className="chon"
-            id="tq-nguon"
-            role="group"
-            aria-label="Chế độ xem nhiệm vụ theo đối tượng giao"
-          >
-            <button
-              type="button"
-              aria-pressed={!effectiveNguon}
-              onClick={() => {
-                onChangeNguon('');
-                setModeListShowAll(false);
-              }}
+        <div className="tq-loc tq-loc-stack">
+          <div className="tq-loc-row">
+            <span className="tq-loc-label">Thường trực chủ trì:</span>
+            <div
+              className="chon"
+              id="tq-lanhdao"
+              role="group"
+              aria-label="Phân loại theo đồng chí Thường trực chủ trì"
             >
-              Tất cả
-              <span className="chon-dem num">{modeCounts.all}</span>
-            </button>
-            {OVERVIEW_NGUON_MODES.map((n) => (
               <button
-                key={n}
                 type="button"
-                aria-pressed={effectiveNguon === n}
+                aria-pressed={!selectedChair}
                 onClick={() => {
-                  onChangeNguon(n);
+                  setSelectedChair('');
                   setModeListShowAll(false);
                 }}
               >
-                {n}
-                <span className="chon-dem num">{modeCounts.byMode[n] || 0}</span>
+                Tất cả
+                <span className="chon-dem num">{chairModeCounts.all}</span>
               </button>
-            ))}
-            {modeCounts.other > 0 && (
-              <button
-                type="button"
-                aria-pressed={effectiveNguon === OTHER_NGUON_MODE}
-                onClick={() => {
-                  onChangeNguon(OTHER_NGUON_MODE);
-                  setModeListShowAll(false);
-                }}
-              >
-                Khác / Chưa phân loại
-                <span className="chon-dem num">{modeCounts.other}</span>
-              </button>
-            )}
+              {THUONG_TRUC_LEADERS.map((ld) => (
+                <button
+                  key={ld}
+                  type="button"
+                  aria-pressed={selectedChair === ld}
+                  onClick={() => {
+                    setSelectedChair(ld);
+                    setModeListShowAll(false);
+                  }}
+                >
+                  {ld}
+                  <span className="chon-dem num">{chairModeCounts.byChair[ld] || 0}</span>
+                </button>
+              ))}
+              {chairModeCounts.unassigned > 0 && (
+                <button
+                  type="button"
+                  aria-pressed={selectedChair === 'Chưa phân công'}
+                  onClick={() => {
+                    setSelectedChair('Chưa phân công');
+                    setModeListShowAll(false);
+                  }}
+                >
+                  Chưa gắn chủ trì
+                  <span className="chon-dem num">{chairModeCounts.unassigned}</span>
+                </button>
+              )}
+            </div>
           </div>
+          {selectedChair && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', marginTop: '4px' }}>
+              <button
+                type="button"
+                className="btn nho"
+                onClick={() => {
+                  setSelectedChair('');
+                  setModeListShowAll(false);
+                }}
+              >
+                Bỏ lọc Thường trực chủ trì
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -606,13 +933,31 @@ export function OverviewTab({
                 <b>
                   {daPhanCongCount}/{c.tong}
                 </b>{' '}
-                đã có phân công cơ quan đầu mối
+                đã có phân công đầu mối / chủ trì
+                {c.tong - daPhanCongCount > 0 && (
+                  <>
+                    {' '}
+                    (
+                    <button
+                      type="button"
+                      onClick={() => onJumpToList({ ...locScope(), thieu: 'dauMoi' })}
+                    >
+                      {c.tong - daPhanCongCount} thiếu đầu mối
+                    </button>
+                    )
+                  </>
+                )}
               </span>
               <span>
                 <b>
                   {daCoKetQuaCount}/{c.tong}
                 </b>{' '}
-                đã có kết quả cập nhật{' '}
+                <button
+                  type="button"
+                  onClick={() => onJumpToList({ ...locScope(), kq: 'co' })}
+                >
+                  đã có kết quả cập nhật
+                </button>{' '}
                 {loaded ? renderDelta(daCoKetQuaCount, cTruoc.kq, 'kq') : null}
               </span>
               <span>
@@ -636,22 +981,57 @@ export function OverviewTab({
                 </span>
               )}
             </div>
+
+            {loaded && ds.length > 0 && (
+              <div className="tq-readiness" aria-label="Kiểm tra đầy đủ thông tin triển khai">
+                <div className="tq-readiness-head">
+                  <span>
+                    Thông tin khi triển khai nhập nhiệm vụ:{' '}
+                    <b>
+                      {readinessSummary.completeCount}/{ds.length}
+                    </b>{' '}
+                    nhiệm vụ đã đủ thông tin (
+                    <b>{phanTram(readinessSummary.completeCount, ds.length)}</b>)
+                  </span>
+                  {readinessSummary.incompleteCount > 0 ? (
+                    <button
+                      type="button"
+                      className="lienket"
+                      onClick={() => onJumpToList({ ...locScope(), thieu: 'any' })}
+                    >
+                      Cần bổ sung ({readinessSummary.incompleteCount}) ›
+                    </button>
+                  ) : (
+                    <span className="tq-gap-ok">Đủ 100% thông tin triển khai</span>
+                  )}
+                </div>
+                {readinessSummary.activeGaps.length > 0 && (
+                  <div className="tq-readiness-gaps">
+                    {readinessSummary.activeGaps.map((g) => (
+                      <button
+                        key={g.key}
+                        type="button"
+                        className="tq-gap-btn"
+                        onClick={() => onJumpToList({ ...locScope(), thieu: g.key })}
+                      >
+                        <span>{g.label}</span>
+                        <b>{g.count}</b>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
-        {/* C12: Danh sách nhiệm vụ theo chế độ đối tượng giao & phân loại */}
+        {/* C12: Danh sách nhiệm vụ chung cho tất cả nguồn giao */}
         <div className="panel c12">
           <header>
-            <h2>
-              {effectiveNguon === OTHER_NGUON_MODE
-                ? 'Danh sách nhiệm vụ · Nguồn khác / Chưa phân loại'
-                : effectiveNguon
-                  ? `Danh sách nhiệm vụ · ${effectiveNguon}`
-                  : 'Danh sách nhiệm vụ theo đối tượng giao nhiệm vụ'}
-            </h2>
+            <h2>Danh sách nhiệm vụ</h2>
             <span className="chuthich">
               {loaded
-                ? `${modeFilteredTasks.length}/${ds.length} nhiệm vụ${
+                ? `${modeFilteredTasks.length}/${allListSourceTasks.length} nhiệm vụ${
                     canEdit ? ' · chọn lại cột Đối tượng giao để phân loại nhiệm vụ' : ''
                   }`
                 : 'Đang tải…'}
@@ -660,11 +1040,14 @@ export function OverviewTab({
               type="button"
               className="lienket day-phai"
               onClick={() =>
-                onJumpToList(
-                  modeListStatus === 'all'
-                    ? locScope()
-                    : { ...locScope(), tt: TT_LOC[modeListStatus] }
-                )
+                onJumpToList({
+                  ...(listNguonFilter ? { nguon: listNguonFilter } : {}),
+                  ...(listChairFilter
+                    ? { lanhDao: listChairFilter, lanhDaoVaiTro: 'direct' }
+                    : {}),
+                  ...(listLinhVucFilter ? { linhVuc: listLinhVucFilter } : {}),
+                  ...(modeListStatus !== 'all' ? { tt: TT_LOC[modeListStatus] } : {}),
+                })
               }
             >
               Mở ở Danh sách nhiệm vụ ›
@@ -675,7 +1058,7 @@ export function OverviewTab({
               <div
                 className="chon"
                 role="group"
-                aria-label="Lọc tình trạng trong danh sách theo đối tượng giao"
+                aria-label="Lọc tình trạng trong danh sách nhiệm vụ"
               >
                 <button
                   type="button"
@@ -686,7 +1069,7 @@ export function OverviewTab({
                   }}
                 >
                   Tất cả
-                  <span className="chon-dem num">{c.tong}</span>
+                  <span className="chon-dem num">{allListCounts.tong}</span>
                 </button>
                 {thuTu.map((k) => (
                   <button
@@ -699,9 +1082,65 @@ export function OverviewTab({
                     }}
                   >
                     {TT_TEN[k]}
-                    <span className="chon-dem num">{c[k]}</span>
+                    <span className="chon-dem num">{allListCounts[k]}</span>
                   </button>
                 ))}
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                <select
+                  className="tq-classify-select"
+                  aria-label="Lọc danh sách theo Thường trực chủ trì"
+                  value={listChairFilter}
+                  onChange={(e) => {
+                    setListChairFilter(e.target.value);
+                    setModeListShowAll(false);
+                  }}
+                >
+                  <option value="">Tất cả Thường trực chủ trì</option>
+                  {THUONG_TRUC_LEADERS.map((ld) => (
+                    <option key={ld} value={ld}>
+                      {ld}
+                    </option>
+                  ))}
+                  <option value="Chưa phân công">Chưa gắn Thường trực chủ trì</option>
+                </select>
+                <select
+                  className="tq-classify-select"
+                  aria-label="Lọc danh sách theo nguồn giao"
+                  value={listNguonFilter}
+                  onChange={(e) => {
+                    setListNguonFilter(e.target.value);
+                    setModeListShowAll(false);
+                  }}
+                >
+                  <option value="">Tất cả nguồn giao ({tasks.length})</option>
+                  {(modeCounts.other > 0 || listNguonFilter === OTHER_NGUON_MODE) && (
+                    <option value={OTHER_NGUON_MODE}>
+                      Khác / Chưa phân loại ({modeCounts.other})
+                    </option>
+                  )}
+                  {listNguonOptions.map((n) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="tq-classify-select"
+                  aria-label="Lọc danh sách theo lĩnh vực"
+                  value={listLinhVucFilter}
+                  onChange={(e) => {
+                    setListLinhVucFilter(e.target.value);
+                    setModeListShowAll(false);
+                  }}
+                >
+                  <option value="">Tất cả lĩnh vực</option>
+                  {listLinhVucOptions.map((lv) => (
+                    <option key={lv} value={lv}>
+                      {lv}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
@@ -722,6 +1161,16 @@ export function OverviewTab({
                     visibleModeTasks.map((t) => {
                       const tt = tinhTrang(t);
                       const canonNguon = canonicalNguon(t.nguon);
+                      const chairLeaders = getTaskChairLeaders(t);
+                      const vbFormatted = formatTaskVanBanWithDate(t.vanBan, vanbanMap);
+                      const missingFields = getTaskMissingFields(t);
+                      const metaParts = [
+                        vbFormatted,
+                        canonicalLinhVuc(t.linhVuc),
+                        t.dauMoi ? `Đầu mối: ${t.dauMoi}` : '',
+                        t.vbGiaoFile ? 'Có tệp VB' : '',
+                        t.minhChungFile ? 'Có minh chứng' : '',
+                      ].filter(Boolean);
                       return (
                         <tr
                           key={t.id}
@@ -742,10 +1191,38 @@ export function OverviewTab({
                           </td>
                           <td style={{ textAlign: 'left' }}>
                             <span style={{ fontWeight: 500 }}>{t.noiDung}</span>
-                            {t.vanBan ? <small>{t.vanBan}</small> : null}
+                            {metaParts.length > 0 ? <small>{metaParts.join(' · ')}</small> : null}
+                            {missingFields.length > 0 ? (
+                              <small style={{ color: 'var(--st-warn)' }}>
+                                Cần bổ sung:{' '}
+                                {missingFields
+                                  .map((k) =>
+                                    TASK_MISSING_LABELS[k].replace(
+                                      /^(Thiếu|Chưa gắn|Chưa có)\s+/i,
+                                      ''
+                                    )
+                                  )
+                                  .join(', ')}
+                              </small>
+                            ) : null}
                           </td>
                           <td style={{ textAlign: 'left' }}>
-                            {t.donVi || <span style={{ color: 'var(--ink-3)' }}>Chưa rõ</span>}
+                            <div>
+                              {t.donVi || <span style={{ color: 'var(--ink-3)' }}>Chưa rõ</span>}
+                            </div>
+                            {chairLeaders.length > 0 && (
+                              <div className="ld-list-tags" style={{ marginTop: '4px' }}>
+                                {chairLeaders.map((ld) => (
+                                  <span
+                                    key={ld}
+                                    className="ld-list-chip is-direct"
+                                    title={`Thường trực chủ trì: ${ld}`}
+                                  >
+                                    <b>{ld}</b>
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                           </td>
                           <td
                             style={{ textAlign: 'left' }}
@@ -787,9 +1264,11 @@ export function OverviewTab({
                     <tr>
                       <td colSpan={6} style={{ textAlign: 'left', color: 'var(--ink-2)' }}>
                         {loaded
-                          ? effectiveNguon && effectiveNguon !== OTHER_NGUON_MODE
-                            ? `Chưa có nhiệm vụ nào thuộc chế độ "${effectiveNguon}".`
-                            : 'Không có nhiệm vụ nào trong bộ lọc đang chọn.'
+                          ? listChairFilter || listNguonFilter || listLinhVucFilter
+                            ? 'Không có nhiệm vụ nào khớp bộ lọc đang chọn.'
+                            : modeListStatus !== 'all'
+                              ? 'Không có nhiệm vụ nào khớp tình trạng đang chọn.'
+                              : 'Chưa có nhiệm vụ nào.'
                           : 'Đang tải…'}
                       </td>
                     </tr>
@@ -821,6 +1300,15 @@ export function OverviewTab({
             <span className="chuthich" id="qh-dem">
               {overdueList.length ? `${overdueList.length} nhiệm vụ` : ''}
             </span>
+            {overdueList.length > 0 && (
+              <button
+                type="button"
+                className="lienket day-phai"
+                onClick={() => onJumpToList({ ...locScope(), tt: 'quahan' })}
+              >
+                Xem tất cả ›
+              </button>
+            )}
           </header>
           <div className="than">
             <ul className="muc" id="ds-quahan">
@@ -857,6 +1345,15 @@ export function OverviewTab({
             <span className="chuthich" id="sh-dem">
               {upcomingList.length ? `${upcomingList.length} nhiệm vụ` : ''}
             </span>
+            {upcomingList.length > 0 && (
+              <button
+                type="button"
+                className="lienket day-phai"
+                onClick={() => onJumpToList({ ...locScope(), tt: 'saphan' })}
+              >
+                Xem tất cả ›
+              </button>
+            )}
           </header>
           <div className="than">
             <ul className="muc" id="ds-saphan">
@@ -892,8 +1389,8 @@ export function OverviewTab({
             <h2>Đơn vị chủ trì có nhiệm vụ quá hạn, đến hạn</h2>
             <span className="chuthich" id="dv-dem">
               {unitRows.length
-                ? `${unitRows.length} đơn vị · bấm vào số để mở danh sách`
-                : 'Bấm vào số để mở danh sách nhiệm vụ tương ứng'}
+                ? `${unitRows.length} đơn vị · bấm vào đơn vị hoặc số để mở danh sách`
+                : 'Bấm vào đơn vị hoặc số để mở danh sách nhiệm vụ tương ứng'}
             </span>
           </header>
           <div className="than">
@@ -909,95 +1406,105 @@ export function OverviewTab({
                 </thead>
                 <tbody>
                   {unitRows.length ? (
-                    <>
-                      {unitRows.map(([ten, g]) => (
-                        <tr key={ten}>
-                          <td>
+                    unitRows.map(([ten, g]) => (
+                      <tr key={ten}>
+                        <td>
+                          <button
+                            type="button"
+                            className="lienket"
+                            style={{
+                              textDecoration: 'none',
+                              color: 'var(--ink)',
+                              textAlign: 'left',
+                              fontWeight: 500,
+                            }}
+                            onClick={() =>
+                              onJumpToList({
+                                ...locScope(),
+                                donVi: ten === 'Chưa rõ đơn vị' ? 'Chưa ghi' : ten,
+                              })
+                            }
+                          >
                             {ten}
-                            {g.ub.size > 0 && (
-                              <small>
-                                Phân công chủ trì:{' '}
-                                {[...g.ub]
-                                  .sort(
-                                    (a, b) =>
-                                      b[1].quahan + b[1].saphan - (a[1].quahan + a[1].saphan)
-                                  )
-                                  .map(
-                                    ([ch, u]) =>
-                                      `${ch} (${[
-                                        u.quahan && `${u.quahan} quá hạn`,
-                                        u.saphan && `${u.saphan} đến hạn`,
-                                      ]
-                                        .filter(Boolean)
-                                        .join(', ')})`
-                                  )
-                                  .join('; ')}
-                              </small>
-                            )}
-                          </td>
-                          <td>
-                            {g.quahan ? (
-                              <button
-                                type="button"
-                                className="lienket"
-                                style={{ fontWeight: 700, color: 'var(--st-crit)' }}
-                                onClick={() =>
-                                  onJumpToList({
-                                    ...locScope(),
-                                    q: `Đơn vị: ${ten}`,
-                                    tt: 'quahan',
-                                  })
-                                }
-                              >
-                                {g.quahan}
-                              </button>
-                            ) : (
-                              <span style={{ color: 'var(--ink-3)' }}>0</span>
-                            )}
-                          </td>
-                          <td>
-                            {g.saphan ? (
-                              <button
-                                type="button"
-                                className="lienket"
-                                style={{ fontWeight: 700, color: 'var(--st-warn)' }}
-                                onClick={() =>
-                                  onJumpToList({
-                                    ...locScope(),
-                                    q: `Đơn vị: ${ten}`,
-                                    tt: 'saphan',
-                                  })
-                                }
-                              >
-                                {g.saphan}
-                              </button>
-                            ) : (
-                              <span style={{ color: 'var(--ink-3)' }}>0</span>
-                            )}
-                          </td>
-                          <td>
-                            <b>{g.quahan + g.saphan}</b>
-                          </td>
-                        </tr>
-                      ))}
-                      <tr>
-                        <td>
-                          <b>Tổng số nhiệm vụ</b>
-                          <small>
-                            Một nhiệm vụ do nhiều đơn vị cùng chủ trì được tính cho từng đơn vị
-                          </small>
+                          </button>
+                          {g.ub.size > 0 && (
+                            <small>
+                              Phân công chủ trì:{' '}
+                              {[...g.ub]
+                                .sort(
+                                  (a, b) =>
+                                    b[1].quahan + b[1].saphan - (a[1].quahan + a[1].saphan)
+                                )
+                                .map(
+                                  ([ch, u]) =>
+                                    `${ch} (${[
+                                      u.quahan && `${u.quahan} quá hạn`,
+                                      u.saphan && `${u.saphan} đến hạn`,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(', ')})`
+                                )
+                                .join('; ')}
+                            </small>
+                          )}
                         </td>
                         <td>
-                          <b>{overdueList.length}</b>
+                          {g.quahan ? (
+                            <button
+                              type="button"
+                              className="tk-num-btn"
+                              style={{ color: 'var(--st-crit)' }}
+                              onClick={() =>
+                                onJumpToList({
+                                  ...locScope(),
+                                  donVi: ten === 'Chưa rõ đơn vị' ? 'Chưa ghi' : ten,
+                                  tt: 'quahan',
+                                })
+                              }
+                            >
+                              {g.quahan}
+                            </button>
+                          ) : (
+                            <span style={{ color: 'var(--ink-3)' }}>0</span>
+                          )}
                         </td>
                         <td>
-                          <b>{upcomingList.length}</b>
+                          {g.saphan ? (
+                            <button
+                              type="button"
+                              className="tk-num-btn"
+                              style={{ color: 'var(--st-warn)' }}
+                              onClick={() =>
+                                onJumpToList({
+                                  ...locScope(),
+                                  donVi: ten === 'Chưa rõ đơn vị' ? 'Chưa ghi' : ten,
+                                  tt: 'saphan',
+                                })
+                              }
+                            >
+                              {g.saphan}
+                            </button>
+                          ) : (
+                            <span style={{ color: 'var(--ink-3)' }}>0</span>
+                          )}
                         </td>
                         <td>
-                          <b>{overdueList.length + upcomingList.length}</b>
+                          <button
+                            type="button"
+                            className="tk-num-btn"
+                            onClick={() =>
+                              onJumpToList({
+                                ...locScope(),
+                                donVi: ten === 'Chưa rõ đơn vị' ? 'Chưa ghi' : ten,
+                                tt: 'canchuy',
+                              })
+                            }
+                          >
+                            {g.quahan + g.saphan}
+                          </button>
                         </td>
                       </tr>
-                    </>
+                    ))
                   ) : (
                     <tr>
                       <td colSpan={4} style={{ textAlign: 'left', color: 'var(--ink-2)' }}>
@@ -1008,6 +1515,59 @@ export function OverviewTab({
                     </tr>
                   )}
                 </tbody>
+                {unitRows.length > 0 && (
+                  <tfoot>
+                    <tr>
+                      <td>
+                        <b>Tổng số nhiệm vụ</b>
+                        <small style={{ fontWeight: 400 }}>
+                          Một nhiệm vụ do nhiều đơn vị cùng chủ trì được tính cho từng đơn vị
+                        </small>
+                      </td>
+                      <td>
+                        {overdueList.length > 0 ? (
+                          <button
+                            type="button"
+                            className="tk-num-btn"
+                            style={{ color: 'var(--st-crit)' }}
+                            onClick={() => onJumpToList({ ...locScope(), tt: 'quahan' })}
+                          >
+                            {overdueList.length}
+                          </button>
+                        ) : (
+                          0
+                        )}
+                      </td>
+                      <td>
+                        {upcomingList.length > 0 ? (
+                          <button
+                            type="button"
+                            className="tk-num-btn"
+                            style={{ color: 'var(--st-warn)' }}
+                            onClick={() => onJumpToList({ ...locScope(), tt: 'saphan' })}
+                          >
+                            {upcomingList.length}
+                          </button>
+                        ) : (
+                          0
+                        )}
+                      </td>
+                      <td>
+                        {overdueList.length + upcomingList.length > 0 ? (
+                          <button
+                            type="button"
+                            className="tk-num-btn"
+                            onClick={() => onJumpToList({ ...locScope(), tt: 'canchuy' })}
+                          >
+                            {overdueList.length + upcomingList.length}
+                          </button>
+                        ) : (
+                          0
+                        )}
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
               </table>
             </div>
           </div>
@@ -1174,22 +1734,118 @@ export function OverviewTab({
                       .filter((ym) => monthlyChart.dem[ym].tong > 0)
                       .map((ym) => {
                         const o = monthlyChart.dem[ym];
+                        const tu = `${ym}-01`;
+                        const den = ngayCuoiThang(ym);
                         return (
                           <tr key={ym}>
                             <td>
-                              {ym.slice(5)}/{ym.slice(0, 4)}
+                              <button
+                                type="button"
+                                className="lienket"
+                                style={{ textDecoration: 'none', color: 'var(--ink)', fontWeight: 600 }}
+                                onClick={() => onJumpToList({ ...locScope(), tu, den })}
+                              >
+                                {ym.slice(5)}/{ym.slice(0, 4)}
+                              </button>
                             </td>
                             <td>
-                              <b>{o.tong}</b>
+                              <button
+                                type="button"
+                                className="tk-num-btn"
+                                onClick={() => onJumpToList({ ...locScope(), tu, den })}
+                              >
+                                {o.tong}
+                              </button>
                             </td>
-                            <td>{o.quahan}</td>
-                            <td>{o.saphan}</td>
-                            <td>{o.dang}</td>
-                            <td>{o.xong}</td>
+                            <td>
+                              {o.quahan > 0 ? (
+                                <button
+                                  type="button"
+                                  className="tk-num-btn"
+                                  style={{ color: 'var(--st-crit)' }}
+                                  onClick={() =>
+                                    onJumpToList({ ...locScope(), tu, den, tt: 'quahan' })
+                                  }
+                                >
+                                  {o.quahan}
+                                </button>
+                              ) : (
+                                0
+                              )}
+                            </td>
+                            <td>
+                              {o.saphan > 0 ? (
+                                <button
+                                  type="button"
+                                  className="tk-num-btn"
+                                  style={{ color: 'var(--st-warn)' }}
+                                  onClick={() =>
+                                    onJumpToList({ ...locScope(), tu, den, tt: 'saphan' })
+                                  }
+                                >
+                                  {o.saphan}
+                                </button>
+                              ) : (
+                                0
+                              )}
+                            </td>
+                            <td>
+                              {o.dang > 0 ? (
+                                <button
+                                  type="button"
+                                  className="tk-num-btn"
+                                  onClick={() =>
+                                    onJumpToList({ ...locScope(), tu, den, tt: 'tronghan' })
+                                  }
+                                >
+                                  {o.dang}
+                                </button>
+                              ) : (
+                                0
+                              )}
+                            </td>
+                            <td>
+                              {o.xong > 0 ? (
+                                <button
+                                  type="button"
+                                  className="tk-num-btn"
+                                  style={{ color: 'var(--st-good)' }}
+                                  onClick={() =>
+                                    onJumpToList({ ...locScope(), tu, den, tt: 'xong' })
+                                  }
+                                >
+                                  {o.xong}
+                                </button>
+                              ) : (
+                                0
+                              )}
+                            </td>
                           </tr>
                         );
                       })}
                   </tbody>
+                  <tfoot>
+                    <tr>
+                      <td>
+                        <b>Tổng có hạn</b>
+                      </td>
+                      <td>
+                        <b>{monthlyChart.coHan.length}</b>
+                      </td>
+                      <td>
+                        <b>{c.quahan}</b>
+                      </td>
+                      <td>
+                        <b>{c.saphan}</b>
+                      </td>
+                      <td>
+                        <b>{c.dang}</b>
+                      </td>
+                      <td>
+                        <b>{monthlyChart.coHan.filter((t) => tinhTrang(t).k === 'xong').length}</b>
+                      </td>
+                    </tr>
+                  </tfoot>
                 </table>
               </div>
             )}
@@ -1285,6 +1941,26 @@ export function OverviewTab({
                 <i className="cham good" />
                 Đã hoàn thành
               </span>
+              {statsKey !== 'lanhDao' && (
+                <label
+                  style={{
+                    marginLeft: 'auto',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    fontSize: '12.5px',
+                    color: 'var(--ink-2)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={statsShowEmptyCatalog}
+                    onChange={(e) => setStatsShowEmptyCatalog(e.target.checked)}
+                  />
+                  <span>Hiện cả danh mục chưa có nhiệm vụ</span>
+                </label>
+              )}
             </div>
 
             <div className="cuon">
@@ -1298,15 +1974,30 @@ export function OverviewTab({
                     <th>Đến hạn 7 ngày</th>
                     <th>Trong hạn</th>
                     <th>Hoàn thành</th>
+                    <th>% HT</th>
                   </tr>
                 </thead>
                 <tbody>
                   {visibleStatsRows.length > 0 ? (
                     visibleStatsRows.map((h) => {
                       const rowC = h.c;
-                      const vb = statsKey === 'vanBan' ? vanbanMap[khoaVB(h.ten)] : null;
+                      const vb = statsKey === 'vanBan' ? h.vbMeta : null;
+                      const baseRowFilter: Partial<ListFilters> = {
+                        ...locScope(),
+                        [statsKey]: h.filterVal,
+                        ...(statsKey === 'lanhDao' ? { lanhDaoVaiTro: 'direct' as const } : {}),
+                      };
+                      const vbSubLine = vb
+                        ? [
+                            vb.trichYeu,
+                            hopLeISO(vb.ngay) ? `ngày ${ngayVN(vb.ngay)}` : '',
+                            vb.nguon,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')
+                        : '';
                       return (
-                        <tr key={h.ten}>
+                        <tr key={h.key}>
                           <td>
                             <button
                               type="button"
@@ -1316,20 +2007,33 @@ export function OverviewTab({
                                 color: 'var(--ink)',
                                 textAlign: 'left',
                               }}
-                              onClick={() =>
-                                onJumpToList({
-                                  ...locScope(),
-                                  [statsKey]: h.ten === 'Chưa ghi' ? '' : h.ten,
-                                })
-                              }
+                              onClick={() => onJumpToList(baseRowFilter)}
                             >
                               {h.ten}
                             </button>
-                            {vb?.trichYeu ? <small>{vb.trichYeu}</small> : null}
+                            {vbSubLine ? <small>{vbSubLine}</small> : null}
+                            {statsKey === 'lanhDao' && h.monitorCount > 0 ? (
+                              <small>
+                                <button
+                                  type="button"
+                                  className="lienket"
+                                  style={{ fontSize: 'inherit', padding: 0 }}
+                                  onClick={() =>
+                                    onJumpToList({
+                                      ...locScope(),
+                                      lanhDao: h.filterVal,
+                                      lanhDaoVaiTro: 'all',
+                                    })
+                                  }
+                                >
+                                  Phối hợp theo dõi thêm {h.monitorCount} nhiệm vụ ›
+                                </button>
+                              </small>
+                            ) : null}
                           </td>
                           <td className="thanh">
                             <div
-                              className="thanhchong"
+                              className={`thanhchong${rowC.tong === 0 ? ' rong' : ''}`}
                               role="img"
                               aria-label={`${h.ten}: ${rowC.quahan} quá hạn, ${rowC.saphan} đến hạn trong 7 ngày, ${rowC.dang} trong hạn, ${rowC.xong} hoàn thành`}
                             >
@@ -1348,23 +2052,191 @@ export function OverviewTab({
                             </div>
                           </td>
                           <td>
-                            <b>{rowC.tong}</b>
+                            {rowC.tong > 0 ? (
+                              <button
+                                type="button"
+                                className="tk-num-btn"
+                                onClick={() => onJumpToList(baseRowFilter)}
+                              >
+                                {rowC.tong}
+                              </button>
+                            ) : (
+                              <span style={{ color: 'var(--ink-3)' }}>0</span>
+                            )}
                           </td>
-                          <td>{rowC.quahan}</td>
-                          <td>{rowC.saphan}</td>
-                          <td>{rowC.dang}</td>
-                          <td>{rowC.xong}</td>
+                          <td>
+                            {rowC.quahan > 0 ? (
+                              <button
+                                type="button"
+                                className="tk-num-btn"
+                                style={{ color: 'var(--st-crit)' }}
+                                onClick={() =>
+                                  onJumpToList({ ...baseRowFilter, tt: 'quahan' })
+                                }
+                              >
+                                {rowC.quahan}
+                              </button>
+                            ) : (
+                              <span style={{ color: 'var(--ink-3)' }}>0</span>
+                            )}
+                          </td>
+                          <td>
+                            {rowC.saphan > 0 ? (
+                              <button
+                                type="button"
+                                className="tk-num-btn"
+                                style={{ color: 'var(--st-warn)' }}
+                                onClick={() =>
+                                  onJumpToList({ ...baseRowFilter, tt: 'saphan' })
+                                }
+                              >
+                                {rowC.saphan}
+                              </button>
+                            ) : (
+                              <span style={{ color: 'var(--ink-3)' }}>0</span>
+                            )}
+                          </td>
+                          <td>
+                            {rowC.dang > 0 ? (
+                              <button
+                                type="button"
+                                className="tk-num-btn"
+                                onClick={() =>
+                                  onJumpToList({ ...baseRowFilter, tt: 'tronghan' })
+                                }
+                              >
+                                {rowC.dang}
+                              </button>
+                            ) : (
+                              <span style={{ color: 'var(--ink-3)' }}>0</span>
+                            )}
+                          </td>
+                          <td>
+                            {rowC.xong > 0 ? (
+                              <button
+                                type="button"
+                                className="tk-num-btn"
+                                style={{ color: 'var(--st-good)' }}
+                                onClick={() =>
+                                  onJumpToList({ ...baseRowFilter, tt: 'xong' })
+                                }
+                              >
+                                {rowC.xong}
+                              </button>
+                            ) : (
+                              <span style={{ color: 'var(--ink-3)' }}>0</span>
+                            )}
+                          </td>
+                          <td className="num">{phanTram(rowC.xong, rowC.tong)}</td>
                         </tr>
                       );
                     })
                   ) : (
                     <tr>
-                      <td colSpan={7} style={{ textAlign: 'left', color: 'var(--ink-2)' }}>
+                      <td colSpan={8} style={{ textAlign: 'left', color: 'var(--ink-2)' }}>
                         {loaded ? 'Chưa có nhiệm vụ để thống kê.' : 'Đang tải…'}
                       </td>
                     </tr>
                   )}
                 </tbody>
+                {statsData.length > 0 && (
+                  <tfoot>
+                    <tr>
+                      <td>
+                        <b>Tổng cộng ({statsData.length} mục)</b>
+                        {(statsKey === 'donVi' || statsKey === 'lanhDao') && (
+                          <small style={{ fontWeight: 400 }}>
+                            Nhiệm vụ giao nhiều{' '}
+                            {statsKey === 'donVi' ? 'đơn vị' : 'đồng chí chủ trì'} được thống kê ở
+                            từng dòng; số tổng theo phạm vi đang xem là {c.tong} nhiệm vụ.
+                          </small>
+                        )}
+                      </td>
+                      <td className="thanh">
+                        <div className={`thanhchong${c.tong === 0 ? ' rong' : ''}`} aria-hidden="true">
+                          {thuTu
+                            .filter((k) => c[k] > 0)
+                            .map((k) => (
+                              <i
+                                key={k}
+                                className={TT_LOP[k]}
+                                style={{ flex: `${c[k]} 1 0` }}
+                              />
+                            ))}
+                        </div>
+                      </td>
+                      <td>
+                        {c.tong > 0 ? (
+                          <button
+                            type="button"
+                            className="tk-num-btn"
+                            onClick={() => onJumpToList(locScope())}
+                          >
+                            {c.tong}
+                          </button>
+                        ) : (
+                          0
+                        )}
+                      </td>
+                      <td>
+                        {c.quahan > 0 ? (
+                          <button
+                            type="button"
+                            className="tk-num-btn"
+                            style={{ color: 'var(--st-crit)' }}
+                            onClick={() => onJumpToList({ ...locScope(), tt: 'quahan' })}
+                          >
+                            {c.quahan}
+                          </button>
+                        ) : (
+                          0
+                        )}
+                      </td>
+                      <td>
+                        {c.saphan > 0 ? (
+                          <button
+                            type="button"
+                            className="tk-num-btn"
+                            style={{ color: 'var(--st-warn)' }}
+                            onClick={() => onJumpToList({ ...locScope(), tt: 'saphan' })}
+                          >
+                            {c.saphan}
+                          </button>
+                        ) : (
+                          0
+                        )}
+                      </td>
+                      <td>
+                        {c.dang > 0 ? (
+                          <button
+                            type="button"
+                            className="tk-num-btn"
+                            onClick={() => onJumpToList({ ...locScope(), tt: 'tronghan' })}
+                          >
+                            {c.dang}
+                          </button>
+                        ) : (
+                          0
+                        )}
+                      </td>
+                      <td>
+                        {c.xong > 0 ? (
+                          <button
+                            type="button"
+                            className="tk-num-btn"
+                            style={{ color: 'var(--st-good)' }}
+                            onClick={() => onJumpToList({ ...locScope(), tt: 'xong' })}
+                          >
+                            {c.xong}
+                          </button>
+                        ) : (
+                          0
+                        )}
+                      </td>
+                      <td className="num">{phanTram(c.xong, c.tong)}</td>
+                    </tr>
+                  </tfoot>
+                )}
               </table>
             </div>
 

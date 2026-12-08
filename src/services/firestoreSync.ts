@@ -132,26 +132,30 @@ function generateCapabilityKey(prefix: string): string {
 let cachedViewerKey: string | null = null;
 let cachedEditorKey: string | null = null;
 
-async function getOrEnsureViewerKey(adminUid: string): Promise<string> {
+async function getOrEnsureViewerKey(adminUid: string): Promise<string | null> {
   if (cachedViewerKey) return cachedViewerKey;
   const cfgRef = doc(db, 'workspace', 'viewerConfig');
-  const snap = await getDoc(cfgRef);
-  if (snap.exists()) {
-    const d = snap.data();
-    if (typeof d.viewerKey === 'string' && /^[a-zA-Z0-9_\-]+$/.test(d.viewerKey) && d.enabled === true) {
-      cachedViewerKey = d.viewerKey;
-      return cachedViewerKey;
+  try {
+    const snap = await getDoc(cfgRef);
+    if (snap.exists()) {
+      const d = snap.data();
+      if (typeof d.viewerKey === 'string' && /^[a-zA-Z0-9_\-]+$/.test(d.viewerKey) && d.enabled === true) {
+        cachedViewerKey = d.viewerKey;
+        return cachedViewerKey;
+      }
     }
+    const nextKey = generateCapabilityKey('vk_');
+    await setDoc(cfgRef, {
+      viewerKey: nextKey,
+      enabled: true,
+      updatedByUid: adminUid,
+      updatedAt: serverTimestamp(),
+    });
+    cachedViewerKey = nextKey;
+    return nextKey;
+  } catch {
+    return null;
   }
-  const nextKey = generateCapabilityKey('vk_');
-  await setDoc(cfgRef, {
-    viewerKey: nextKey,
-    enabled: true,
-    updatedByUid: adminUid,
-    updatedAt: serverTimestamp(),
-  });
-  cachedViewerKey = nextKey;
-  return nextKey;
 }
 
 async function getOrEnsureEditorKey(adminUid: string): Promise<string> {
@@ -661,6 +665,7 @@ export function formatFirestoreSyncError(err: unknown): string {
 export async function ensureViewerMirrorSync(adminUid: string): Promise<void> {
   try {
     const viewerKey = await getOrEnsureViewerKey(adminUid);
+    if (!viewerKey) return;
 
     const [
       wsTasksSnap,
@@ -1102,7 +1107,7 @@ export async function saveFirestoreTasks(
   const path = 'workspace/tasks';
   try {
     const batch = writeBatch(db);
-    let viewerKey = writer.viewerKey || '';
+    let viewerKey: string | null = writer.viewerKey || null;
     let actorRefId = writer.uid;
 
     if (writer.authMethod === 'phone') {
@@ -1127,7 +1132,9 @@ export async function saveFirestoreTasks(
       updatedAt: serverTimestamp(),
     };
     batch.set(doc(db, 'workspace', 'tasks'), payload);
-    batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks'), payload);
+    if (viewerKey) {
+      batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks'), payload);
+    }
     await batch.commit();
     return luuLuc;
   } catch (err) {
@@ -1157,7 +1164,7 @@ export async function saveFirestoreSocioEconomic(
   const rows = sanitizeForFirestore(dataset.rows.slice(0, 500));
   try {
     const batch = writeBatch(db);
-    let viewerKey = writer.viewerKey || '';
+    let viewerKey: string | null = writer.viewerKey || null;
     let actorRefId = writer.uid;
 
     if (writer.authMethod === 'phone') {
@@ -1187,7 +1194,9 @@ export async function saveFirestoreSocioEconomic(
     }
 
     batch.set(doc(db, 'workspace', 'socioEconomic'), payload);
-    batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'socioEconomic'), payload);
+    if (viewerKey) {
+      batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'socioEconomic'), payload);
+    }
     await batch.commit();
     return {
       luuLuc,
@@ -1250,7 +1259,9 @@ export async function saveFirestoreDriveState(
 
     const batch = writeBatch(db);
     batch.set(doc(db, 'workspace', 'drive'), drivePayload);
-    batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'drive'), drivePayload);
+    if (viewerKey) {
+      batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'drive'), drivePayload);
+    }
 
     if (Array.isArray(state.tasks)) {
       const tasksPayload = {
@@ -1261,7 +1272,9 @@ export async function saveFirestoreDriveState(
         updatedAt: serverTimestamp(),
       };
       batch.set(doc(db, 'workspace', 'tasks'), tasksPayload);
-      batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks'), tasksPayload);
+      if (viewerKey) {
+        batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks'), tasksPayload);
+      }
     }
 
     await batch.commit();
@@ -1314,7 +1327,9 @@ export async function saveFirestorePartyDriveState(
 
     const batch = writeBatch(db);
     batch.set(doc(db, 'workspace', 'partyDrive'), drivePayload);
-    batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'partyDrive'), drivePayload);
+    if (viewerKey) {
+      batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'partyDrive'), drivePayload);
+    }
 
     if (Array.isArray(state.tasks)) {
       const tasksPayload = {
@@ -1325,7 +1340,9 @@ export async function saveFirestorePartyDriveState(
         updatedAt: serverTimestamp(),
       };
       batch.set(doc(db, 'workspace', 'tasks'), tasksPayload);
-      batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks'), tasksPayload);
+      if (viewerKey) {
+        batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks'), tasksPayload);
+      }
     }
 
     await batch.commit();
@@ -1574,30 +1591,32 @@ export async function createFirestoreAccountInvite(
         getOrEnsureViewerKey(adminUid),
         role === 'editor' ? getOrEnsureEditorKey(adminUid) : Promise.resolve(null),
       ]);
-      const phoneRef = doc(db, 'phoneAccess', phoneHash);
-      const phoneSnap = await getDoc(phoneRef);
-      const phoneRole: 'editor' | 'viewer' = role === 'editor' ? 'editor' : 'viewer';
-      if (phoneSnap.exists()) {
-        batch.update(phoneRef, {
-          active: true,
-          viewerKey,
-          role: phoneRole,
-          editorKey: editorKey ? editorKey : deleteField(),
-          unitName,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(phoneRef, {
-          phoneHash,
-          active: true,
-          viewerKey,
-          role: phoneRole,
-          ...(editorKey ? { editorKey } : {}),
-          unitName,
-          createdByUid: adminUid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      if (viewerKey) {
+        const phoneRef = doc(db, 'phoneAccess', phoneHash);
+        const phoneSnap = await getDoc(phoneRef);
+        const phoneRole: 'editor' | 'viewer' = role === 'editor' ? 'editor' : 'viewer';
+        if (phoneSnap.exists()) {
+          batch.update(phoneRef, {
+            active: true,
+            viewerKey,
+            role: phoneRole,
+            editorKey: editorKey ? editorKey : deleteField(),
+            unitName,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(phoneRef, {
+            phoneHash,
+            active: true,
+            viewerKey,
+            role: phoneRole,
+            ...(editorKey ? { editorKey } : {}),
+            unitName,
+            createdByUid: adminUid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
     }
 
@@ -1780,31 +1799,33 @@ export async function updateFirestoreAccount(
     }
     if (nextPhoneHash) {
       const viewerKey = await getOrEnsureViewerKey(adminUid);
-      const phoneRef = doc(db, 'phoneAccess', nextPhoneHash);
-      const phoneSnap = await getDoc(phoneRef);
-      const phoneRole: 'editor' | 'viewer' = nextRole === 'editor' ? 'editor' : 'viewer';
-      if (phoneSnap.exists()) {
-        batch.update(phoneRef, {
-          active: nextActive,
-          viewerKey,
-          role: phoneRole,
-          editorKey:
-            willBeActivePhoneEditor && activeEditorKey ? activeEditorKey : deleteField(),
-          unitName: nextUnit,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(phoneRef, {
-          phoneHash: nextPhoneHash,
-          active: nextActive,
-          viewerKey,
-          role: phoneRole,
-          ...(willBeActivePhoneEditor && activeEditorKey ? { editorKey: activeEditorKey } : {}),
-          unitName: nextUnit,
-          createdByUid: adminUid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      if (viewerKey) {
+        const phoneRef = doc(db, 'phoneAccess', nextPhoneHash);
+        const phoneSnap = await getDoc(phoneRef);
+        const phoneRole: 'editor' | 'viewer' = nextRole === 'editor' ? 'editor' : 'viewer';
+        if (phoneSnap.exists()) {
+          batch.update(phoneRef, {
+            active: nextActive,
+            viewerKey,
+            role: phoneRole,
+            editorKey:
+              willBeActivePhoneEditor && activeEditorKey ? activeEditorKey : deleteField(),
+            unitName: nextUnit,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(phoneRef, {
+            phoneHash: nextPhoneHash,
+            active: nextActive,
+            viewerKey,
+            role: phoneRole,
+            ...(willBeActivePhoneEditor && activeEditorKey ? { editorKey: activeEditorKey } : {}),
+            unitName: nextUnit,
+            createdByUid: adminUid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
     }
 
@@ -1969,7 +1990,7 @@ export async function uploadTaskAssignmentFile(
 
   try {
     const batch = writeBatch(db);
-    let viewerKey = writer.viewerKey || '';
+    let viewerKey: string | null = writer.viewerKey || null;
     let actorRefId = writer.uid;
 
     if (writer.authMethod === 'phone') {
@@ -2001,7 +2022,9 @@ export async function uploadTaskAssignmentFile(
     }
 
     batch.set(doc(db, 'taskFiles', fileId), payload);
-    batch.set(doc(db, 'viewerSpaces', viewerKey, 'taskFiles', fileId), payload);
+    if (viewerKey) {
+      batch.set(doc(db, 'viewerSpaces', viewerKey, 'taskFiles', fileId), payload);
+    }
     await batch.commit();
 
     const record: TaskAssignmentFileData = {

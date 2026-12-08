@@ -8,18 +8,32 @@ import type {
 } from '../types/mission';
 import {
   CO_QUAN_DAU_MOI,
+  LEADERSHIP_ROLE_LABELS,
+  LINH_VUC,
   NGUON,
+  OVERVIEW_NGUON_MODES,
+  TASK_MISSING_LABELS,
+  THUONG_TRUC_LEADERS,
   boDau,
+  canonicalDauMoi,
+  canonicalLinhVuc,
   canonicalNguon,
+  coerceTaskText,
   demXa,
   donViCua,
   extractReportingCommunesCount,
+  formatLeadershipSummary,
+  getTaskChairLeaders,
+  hasTaskMissingField,
   hopLeISO,
   isoTuVN,
+  khoaVB,
   khoangNhanh,
   ngayBanHanhCua,
   ngayCua,
   ngayVN,
+  normalizeLeadershipAssignments,
+  normalizeTaskWeight,
   sapHan,
   soMa,
   tinhTrang,
@@ -39,6 +53,7 @@ interface TaskListTabProps {
   onViewEvidenceFile?: (task: Task) => void;
   onNotify: (msg: string) => void;
   onOpenAddTask: () => void;
+  onOpenDecomposeDoc?: () => void;
   onDeleteTask?: (taskId: string) => void;
   onDeleteTasks?: (taskIds: string[]) => void;
   canEdit?: boolean;
@@ -57,6 +72,7 @@ export function TaskListTab({
   onViewEvidenceFile,
   onNotify,
   onOpenAddTask,
+  onOpenDecomposeDoc,
   onDeleteTask,
   onDeleteTasks,
   canEdit = false,
@@ -114,38 +130,192 @@ export function TaskListTab({
     };
   }, [menuOpen]);
 
+  const primaryNguonSet = useMemo(() => new Set<string>(OVERVIEW_NGUON_MODES), []);
+
   const uniqueVals = useMemo(() => {
     const extract = (k: keyof Task) =>
-      [...new Set(tasks.map((t) => String(t[k] || '').trim()).filter(Boolean))].sort((a, b) =>
+      [...new Set(tasks.map((t) => coerceTaskText(t[k]).trim()).filter(Boolean))].sort((a, b) =>
         a.localeCompare(b, 'vi')
       );
-    return {
-      nguon: [...new Set([...NGUON, ...extract('nguon').map((v) => canonicalNguon(v)).filter(Boolean)])],
-      vanBan: extract('vanBan'),
-      donVi: extract('donVi'),
-      linhVuc: extract('linhVuc'),
-      dauMoi: ['Chưa phân công', ...new Set([...CO_QUAN_DAU_MOI, ...extract('dauMoi')])],
+    const withActive = (arr: string[], active: string) => {
+      const cleaned = active.trim();
+      return cleaned && cleaned !== '__OTHER__' && !arr.includes(cleaned) ? [...arr, cleaned] : arr;
     };
-  }, [tasks]);
+
+    const nguonBase = [
+      ...new Set([...NGUON, ...extract('nguon').map((v) => canonicalNguon(v)).filter(Boolean)]),
+    ];
+    if (
+      tasks.some((t) => !canonicalNguon(coerceTaskText(t.nguon))) &&
+      !nguonBase.includes('Chưa phân loại')
+    ) {
+      nguonBase.push('Chưa phân loại');
+    }
+    const hasOtherNguon = tasks.some(
+      (t) => !primaryNguonSet.has(canonicalNguon(coerceTaskText(t.nguon)))
+    );
+
+    const vanBanBase = extract('vanBan');
+    if (tasks.some((t) => !coerceTaskText(t.vanBan).trim())) {
+      vanBanBase.push('Chưa ghi');
+    }
+
+    const donViBase = [...new Set(tasks.flatMap((t) => donViCua(t)))].sort((a, b) =>
+      a.localeCompare(b, 'vi')
+    );
+    if (tasks.some((t) => donViCua(t).length === 0)) {
+      donViBase.push('Chưa ghi');
+    }
+
+    const linhVucBase = [
+      ...new Set([
+        ...LINH_VUC,
+        ...tasks.map((t) => canonicalLinhVuc(coerceTaskText(t.linhVuc))).filter(Boolean),
+      ]),
+    ].sort((a, b) => a.localeCompare(b, 'vi'));
+    if (tasks.some((t) => !canonicalLinhVuc(coerceTaskText(t.linhVuc)))) {
+      linhVucBase.push('Chưa ghi');
+    }
+
+    const dauMoiBase = [
+      'Chưa phân công',
+      ...new Set([
+        ...CO_QUAN_DAU_MOI,
+        ...tasks.map((t) => canonicalDauMoi(coerceTaskText(t.dauMoi))).filter(Boolean),
+      ]),
+    ];
+
+    return {
+      hasOtherNguon,
+      nguon: withActive(
+        nguonBase,
+        filters.nguon === '__OTHER__' ? '' : canonicalNguon(filters.nguon)
+      ),
+      vanBan: withActive(vanBanBase, filters.vanBan),
+      donVi: withActive(donViBase, filters.donVi),
+      linhVuc: withActive(linhVucBase, canonicalLinhVuc(filters.linhVuc)),
+      dauMoi: withActive(dauMoiBase, canonicalDauMoi(filters.dauMoi)),
+    };
+  }, [
+    tasks,
+    primaryNguonSet,
+    filters.nguon,
+    filters.vanBan,
+    filters.donVi,
+    filters.linhVuc,
+    filters.dauMoi,
+  ]);
+
+  const hasActiveFilters = Boolean(
+    filters.q.trim() ||
+      filters.tt ||
+      filters.nguon ||
+      filters.vanBan ||
+      filters.donVi ||
+      filters.linhVuc ||
+      filters.dauMoi ||
+      filters.lanhDao ||
+      filters.lanhDaoVaiTro === 'direct' ||
+      filters.kq ||
+      filters.thieu ||
+      filters.tu ||
+      filters.den ||
+      filters.nhanh
+  );
 
   const filteredTasks = useMemo(() => {
-    const qTho = filters.q.trim();
+    const qTho = coerceTaskText(filters.q).trim();
     const mDV = /^Đơn vị:\s*(.+)$/.exec(qTho);
     const locDV = mDV ? mDV[1].trim() : '';
     const q = locDV ? '' : boDau(qTho);
-    const targetNguon = canonicalNguon(filters.nguon);
+    const isOtherNguon = filters.nguon === '__OTHER__';
+    const targetNguon = isOtherNguon ? '' : canonicalNguon(filters.nguon);
 
     const ds = tasks.filter((t) => {
-      if (targetNguon && canonicalNguon(t.nguon) !== targetNguon) return false;
-      if (filters.vanBan && (t.vanBan || '').trim() !== filters.vanBan) return false;
-      if (filters.donVi && (t.donVi || '').trim() !== filters.donVi) return false;
-      if (filters.linhVuc && (t.linhVuc || '').trim() !== filters.linhVuc) return false;
-      if (filters.dauMoi) {
-        if (filters.dauMoi === 'Chưa phân công') {
-          if ((t.dauMoi || '').trim()) return false;
-        } else if ((t.dauMoi || '').trim() !== filters.dauMoi) {
+      if (isOtherNguon) {
+        const taskNguon = canonicalNguon(coerceTaskText(t.nguon));
+        if (primaryNguonSet.has(taskNguon)) return false;
+      } else if (targetNguon) {
+        const taskNguon = canonicalNguon(coerceTaskText(t.nguon));
+        if (targetNguon === 'Chưa phân loại') {
+          if (taskNguon) return false;
+        } else if (taskNguon !== targetNguon) {
           return false;
         }
+      }
+
+      if (filters.vanBan) {
+        const taskVB = coerceTaskText(t.vanBan).trim();
+        if (filters.vanBan === 'Chưa ghi') {
+          if (taskVB) return false;
+        } else {
+          const kTask = khoaVB(taskVB);
+          const kFilter = khoaVB(filters.vanBan);
+          if (taskVB !== filters.vanBan && !(kTask && kTask === kFilter)) {
+            return false;
+          }
+        }
+      }
+
+      if (filters.donVi) {
+        const dvs = donViCua(t);
+        const taskDV = coerceTaskText(t.donVi).trim();
+        if (filters.donVi === 'Chưa ghi' || filters.donVi === 'Chưa rõ đơn vị') {
+          if (dvs.length > 0 || taskDV) return false;
+        } else if (!dvs.includes(filters.donVi) && taskDV !== filters.donVi) {
+          return false;
+        }
+      }
+
+      if (filters.linhVuc) {
+        const taskLV = canonicalLinhVuc(coerceTaskText(t.linhVuc));
+        const targetLV = canonicalLinhVuc(filters.linhVuc);
+        if (filters.linhVuc === 'Chưa ghi') {
+          if (taskLV) return false;
+        } else if (taskLV.toLowerCase() !== targetLV.toLowerCase()) {
+          return false;
+        }
+      }
+
+      if (filters.dauMoi) {
+        const taskDM = canonicalDauMoi(coerceTaskText(t.dauMoi));
+        const targetDM = canonicalDauMoi(filters.dauMoi);
+        if (filters.dauMoi === 'Chưa phân công') {
+          if (taskDM) return false;
+        } else if (taskDM.toLowerCase() !== targetDM.toLowerCase()) {
+          return false;
+        }
+      }
+
+      if (filters.lanhDao) {
+        const assigned = normalizeLeadershipAssignments(t.lanhDaoPhuTrach);
+        const chairs = getTaskChairLeaders(t);
+        if (filters.lanhDao === 'Chưa phân công') {
+          if (filters.lanhDaoVaiTro === 'direct') {
+            if (chairs.length > 0) return false;
+          } else if (assigned.length > 0 || chairs.length > 0) {
+            return false;
+          }
+        } else if (filters.lanhDaoVaiTro === 'direct') {
+          if (!chairs.includes(filters.lanhDao as (typeof THUONG_TRUC_LEADERS)[number])) {
+            return false;
+          }
+        } else if (
+          !assigned.some((a) => a.chucDanh === filters.lanhDao) &&
+          !chairs.includes(filters.lanhDao as (typeof THUONG_TRUC_LEADERS)[number])
+        ) {
+          return false;
+        }
+      }
+
+      if (filters.kq) {
+        const hasKq = Boolean(coerceTaskText(t.ketQua).trim());
+        if (filters.kq === 'co' && !hasKq) return false;
+        if (filters.kq === 'chua' && hasKq) return false;
+      }
+
+      if (filters.thieu && !hasTaskMissingField(t, filters.thieu)) {
+        return false;
       }
 
       if (filters.tt) {
@@ -173,22 +343,34 @@ export function TaskListTab({
         }
       }
 
-      if (locDV && !donViCua(t).includes(locDV)) return false;
+      if (locDV) {
+        const dvs = donViCua(t);
+        if (locDV === 'Chưa rõ đơn vị') {
+          if (dvs.length > 0) return false;
+        } else if (!dvs.includes(locDV)) {
+          return false;
+        }
+      }
 
       if (q) {
+        const ls = Array.isArray(t.lichSu) ? t.lichSu : [];
         const hay = boDau(
           [
-            t.ma,
-            t.noiDung,
-            t.donVi,
-            t.phoiHop,
-            t.chuTriUB,
-            t.dauMoi,
-            t.vbPhanCong,
-            t.vanBan,
-            t.ketQua,
-            t.ghiChu,
-            (t.lichSu || []).map((e) => e && e.nd).join(' '),
+            coerceTaskText(t.ma),
+            coerceTaskText(t.noiDung),
+            coerceTaskText(t.donVi),
+            coerceTaskText(t.phoiHop),
+            coerceTaskText(t.chuTriUB),
+            coerceTaskText(t.dauMoi),
+            coerceTaskText(t.vbPhanCong),
+            formatLeadershipSummary(t.lanhDaoPhuTrach),
+            coerceTaskText(t.vanBan),
+            coerceTaskText(t.ketQua),
+            coerceTaskText(t.ghiChu),
+            ls
+              .filter((e) => e && typeof e === 'object')
+              .map((e) => coerceTaskText(e.nd))
+              .join(' '),
           ].join(' ')
         );
         if (!hay.includes(q)) return false;
@@ -201,15 +383,18 @@ export function TaskListTab({
     const sorted = [...ds];
     if (filters.sx === 'ma') sorted.sort((a, b) => soMa(a.ma) - soMa(b.ma));
     else if (filters.sx === 'moi')
-      sorted.sort((a, b) => (b.capNhat || '').localeCompare(a.capNhat || ''));
+      sorted.sort((a, b) =>
+        coerceTaskText(b.capNhat).localeCompare(coerceTaskText(a.capNhat))
+      );
     else if (filters.sx === 'dv')
       sorted.sort(
-        (a, b) => (a.donVi || '').localeCompare(b.donVi || '', 'vi') || sapHan(a, b)
+        (a, b) =>
+          coerceTaskText(a.donVi).localeCompare(coerceTaskText(b.donVi), 'vi') || sapHan(a, b)
       );
     else sorted.sort((a, b) => xong(a) - xong(b) || sapHan(a, b));
 
     return sorted;
-  }, [tasks, filters, vanbanMap]);
+  }, [tasks, filters, vanbanMap, primaryNguonSet]);
 
   const visibleTasks = useMemo(() => filteredTasks.slice(0, limit), [filteredTasks, limit]);
 
@@ -357,10 +542,19 @@ export function TaskListTab({
               <span>Nguồn giao</span>
               <select
                 id="l-nguon"
-                value={canonicalNguon(filters.nguon)}
+                value={
+                  filters.nguon === '__OTHER__'
+                    ? '__OTHER__'
+                    : filters.nguon === 'Chưa phân loại'
+                      ? 'Chưa phân loại'
+                      : canonicalNguon(filters.nguon)
+                }
                 onChange={(e) => onChangeFilters((p) => ({ ...p, nguon: e.target.value }))}
               >
                 <option value="">Tất cả</option>
+                {(uniqueVals.hasOtherNguon || filters.nguon === '__OTHER__') && (
+                  <option value="__OTHER__">Nguồn khác / Chưa phân loại</option>
+                )}
                 {uniqueVals.nguon.map((v) => (
                   <option key={v} value={v}>
                     {v}
@@ -579,12 +773,39 @@ export function TaskListTab({
                   <option value="nam">Năm nay</option>
                 </select>
               </label>
+
+              <label className="o">
+                <span>Lãnh đạo phụ trách</span>
+                <select
+                  id="l-ld"
+                  value={filters.lanhDao || ''}
+                  onChange={(e) =>
+                    onChangeFilters((p) => ({
+                      ...p,
+                      lanhDao: e.target.value,
+                      ...(e.target.value ? {} : { lanhDaoVaiTro: undefined }),
+                    }))
+                  }
+                >
+                  <option value="">Tất cả</option>
+                  <option value="Chưa phân công">Chưa gắn phụ trách</option>
+                  {THUONG_TRUC_LEADERS.map((ld) => (
+                    <option key={ld} value={ld}>
+                      {ld}
+                    </option>
+                  ))}
+                </select>
+              </label>
             </div>
           </div>
 
           <div className="congcu">
             <span className="dem" id="l-dem">
-              {loaded ? `Hiển thị ${filteredTasks.length}/${tasks.length} nhiệm vụ` : ''}
+              {loaded
+                ? `Hiển thị ${filteredTasks.length}/${tasks.length} nhiệm vụ${
+                    hasActiveFilters ? ' (đang lọc)' : ''
+                  }`
+                : ''}
             </span>
             <label className="o" style={{ flexDirection: 'row', alignItems: 'center', gap: '8px' }}>
               <span>Sắp xếp</span>
@@ -608,9 +829,16 @@ export function TaskListTab({
             </button>
 
             {canEdit && (
-              <button type="button" className="btn nho chinh" onClick={onOpenAddTask}>
-                + Thêm nhiệm vụ
-              </button>
+              <>
+                <button type="button" className="btn nho chinh" onClick={onOpenAddTask}>
+                  + Thêm nhiệm vụ
+                </button>
+                {onOpenDecomposeDoc && (
+                  <button type="button" className="btn nho" onClick={onOpenDecomposeDoc}>
+                    Tách nhiệm vụ từ văn bản
+                  </button>
+                )}
+              </>
             )}
 
             {allowDelete && selectedIds.length > 0 && (
@@ -660,6 +888,69 @@ export function TaskListTab({
               </div>
             </details>
           </div>
+
+          {(filters.nguon === '__OTHER__' ||
+            (filters.lanhDao && filters.lanhDaoVaiTro === 'direct') ||
+            filters.kq ||
+            filters.thieu) && (
+            <div className="ds-active-chips" role="region" aria-label="Bộ lọc bổ sung từ Tổng quan">
+              {filters.nguon === '__OTHER__' && (
+                <span className="ds-active-chip">
+                  <span>Nguồn: Khác / Chưa phân loại</span>
+                  <button
+                    type="button"
+                    aria-label="Xóa lọc nguồn khác"
+                    onClick={() => onChangeFilters((p) => ({ ...p, nguon: '' }))}
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {filters.lanhDao && filters.lanhDaoVaiTro === 'direct' && (
+                <span className="ds-active-chip">
+                  <span>Vai trò lãnh đạo: Chỉ đạo trực tiếp</span>
+                  <button
+                    type="button"
+                    aria-label="Mở rộng gồm cả phối hợp theo dõi"
+                    onClick={() => onChangeFilters((p) => ({ ...p, lanhDaoVaiTro: undefined }))}
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {filters.kq && (
+                <span className="ds-active-chip">
+                  <span>
+                    Kết quả: {filters.kq === 'co' ? 'Đã có cập nhật' : 'Chưa có cập nhật'}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Xóa lọc kết quả"
+                    onClick={() => onChangeFilters((p) => ({ ...p, kq: '' }))}
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+              {filters.thieu && (
+                <span className="ds-active-chip">
+                  <span>
+                    Kiểm tra dữ liệu:{' '}
+                    {filters.thieu === 'any'
+                      ? 'Còn thiếu thông tin triển khai'
+                      : TASK_MISSING_LABELS[filters.thieu]}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Xóa lọc thiếu thông tin"
+                    onClick={() => onChangeFilters((p) => ({ ...p, thieu: '' }))}
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
+            </div>
+          )}
 
           {allowDelete && pendingDeleteIds.length > 0 && (
             <div className="xh-canh do" role="alert" style={{ marginTop: '12px', marginBottom: 0 }}>
@@ -717,6 +1008,24 @@ export function TaskListTab({
                 const tt = tinhTrang(t);
                 const xaText = demXa(t);
                 const isSelected = selectedSet.has(t.id);
+                const maText = coerceTaskText(t.ma).trim() || '?';
+                const noiDungText = coerceTaskText(t.noiDung);
+                const vanBanText = coerceTaskText(t.vanBan);
+                const linhVucText = coerceTaskText(t.linhVuc);
+                const nguonText = coerceTaskText(t.nguon);
+                const donViText = coerceTaskText(t.donVi);
+                const phoiHopText = coerceTaskText(t.phoiHop);
+                const chuTriUBText = coerceTaskText(t.chuTriUB);
+                const dauMoiText = coerceTaskText(t.dauMoi);
+                const vbPhanCongText = coerceTaskText(t.vbPhanCong);
+                const hanGocText = coerceTaskText(t.hanGoc);
+                const dinhKyText = coerceTaskText(t.dinhKy);
+                const driveEvidences = (Array.isArray(t.minhChung) ? t.minhChung : []).filter(
+                  (mc): mc is NonNullable<typeof mc> => Boolean(mc && typeof mc === 'object')
+                );
+                const banHanhISO = ngayBanHanhCua(t);
+                const leadershipList = normalizeLeadershipAssignments(t.lanhDaoPhuTrach);
+                const weightVal = normalizeTaskWeight(t.trongSo);
                 return (
                   <tr key={t.id} onClick={() => onSelectTask(t.id)}>
                     {allowDelete && (
@@ -726,7 +1035,7 @@ export function TaskListTab({
                       >
                         <input
                           type="checkbox"
-                          aria-label={`Chọn nhiệm vụ ${t.ma || t.id}`}
+                          aria-label={`Chọn nhiệm vụ ${maText || t.id}`}
                           checked={isSelected}
                           onChange={() => toggleSelectTask(t.id)}
                         />
@@ -741,13 +1050,21 @@ export function TaskListTab({
                           onSelectTask(t.id);
                         }}
                       >
-                        {t.ma || '?'}
+                        {maText}
                       </button>
+                      {weightVal > 1 ? (
+                        <span
+                          className={`ld-list-weight w-${weightVal}`}
+                          title={`Trọng số nhiệm vụ ×${weightVal}`}
+                        >
+                          ×{weightVal}
+                        </span>
+                      ) : null}
                     </td>
                     <td className="c-nd">
-                      <div className="nd">{t.noiDung}</div>
-                      <small>{[t.vanBan, t.linhVuc, t.nguon].filter(Boolean).join(' · ')}</small>
-                      {t.vbGiaoFile ? (
+                      <div className="nd">{noiDungText}</div>
+                      <small>{[vanBanText, linhVucText, nguonText].filter(Boolean).join(' · ')}</small>
+                      {t.vbGiaoFile && typeof t.vbGiaoFile === 'object' ? (
                         <button
                           type="button"
                           className="vb-inline-link"
@@ -756,10 +1073,10 @@ export function TaskListTab({
                             onViewAssignmentFile?.(t);
                           }}
                         >
-                          Đọc văn bản giao: {t.vbGiaoFile.name}
+                          Đọc văn bản giao: {coerceTaskText(t.vbGiaoFile.name) || 'Tệp đính kèm'}
                         </button>
                       ) : null}
-                      {t.minhChungFile ? (
+                      {t.minhChungFile && typeof t.minhChungFile === 'object' ? (
                         <button
                           type="button"
                           className="vb-inline-link"
@@ -769,7 +1086,7 @@ export function TaskListTab({
                             onViewEvidenceFile?.(t);
                           }}
                         >
-                          Đọc minh chứng: {t.minhChungFile.name}
+                          Đọc minh chứng: {coerceTaskText(t.minhChungFile.name) || 'Tệp đính kèm'}
                         </button>
                       ) : null}
                       {xaText ? (
@@ -777,34 +1094,54 @@ export function TaskListTab({
                           {xaText.length > 200 ? `${xaText.slice(0, 200)}…` : xaText}
                         </small>
                       ) : null}
-                      {t.minhChung && t.minhChung.length > 0 ? (
+                      {driveEvidences.length > 0 ? (
                         <small style={{ color: 'var(--st-good)', fontWeight: 600 }}>
-                          Minh chứng Drive ({t.minhChung.length}):{' '}
-                          {t.minhChung.map((mc) => mc.name).join(', ')}
+                          Minh chứng Drive ({driveEvidences.length}):{' '}
+                          {driveEvidences.map((mc) => coerceTaskText(mc.name)).filter(Boolean).join(', ')}
                         </small>
                       ) : null}
                       {renderResultSummary(t)}
                     </td>
                     <td className="c-dv">
-                      {t.donVi || ''}
-                      {t.phoiHop ? <small>Phối hợp: {t.phoiHop}</small> : null}
+                      {donViText}
+                      {phoiHopText ? <small>Phối hợp: {phoiHopText}</small> : null}
                     </td>
-                    <td className={`c-dm${t.dauMoi || t.chuTriUB ? '' : ' rong'}`}>
-                      {t.dauMoi || t.chuTriUB ? (
+                    <td
+                      className={`c-dm${
+                        dauMoiText || chuTriUBText || leadershipList.length > 0 ? '' : ' rong'
+                      }`}
+                    >
+                      {dauMoiText || chuTriUBText || leadershipList.length > 0 ? (
                         <>
-                          {t.chuTriUB ? (
+                          {chuTriUBText ? (
                             <div>
                               <span className="vai">Chủ trì: </span>
-                              {t.chuTriUB}
+                              {chuTriUBText}
                             </div>
                           ) : null}
-                          {t.dauMoi ? (
+                          {dauMoiText ? (
                             <div>
                               <span className="vai">Đầu mối: </span>
-                              {t.dauMoi}
+                              {dauMoiText}
                             </div>
                           ) : null}
-                          {t.vbPhanCong ? <small>{t.vbPhanCong}</small> : null}
+                          {leadershipList.length > 0 ? (
+                            <div className="ld-list-tags">
+                              {leadershipList.map((ld) => (
+                                <span
+                                  key={ld.chucDanh}
+                                  className={`ld-list-chip${ld.vaiTro === 'direct' ? ' is-direct' : ''}`}
+                                  title={`${ld.chucDanh} — ${LEADERSHIP_ROLE_LABELS[ld.vaiTro]}`}
+                                >
+                                  <b>{ld.chucDanh}</b>
+                                  <span>
+                                    ({ld.vaiTro === 'direct' ? 'Chỉ đạo' : 'Theo dõi'})
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
+                          {vbPhanCongText ? <small>{vbPhanCongText}</small> : null}
                         </>
                       ) : (
                         <span style={{ color: 'var(--ink-3)' }}>Chưa có</span>
@@ -816,15 +1153,15 @@ export function TaskListTab({
                       ) : (
                         <span style={{ color: 'var(--ink-2)' }}>Chưa có hạn</span>
                       )}
-                      {t.hanGoc ? <small>{t.hanGoc}</small> : null}
-                      {t.dinhKy ? <small>Định kỳ: {t.dinhKy}</small> : null}
+                      {hanGocText ? <small>{hanGocText}</small> : null}
+                      {dinhKyText ? <small>Định kỳ: {dinhKyText}</small> : null}
                     </td>
                     <td className="c-tt">
                       <StatusPill status={tt} />
-                      {ngayBanHanhCua(t) ? (
-                        <small className="num">Ban hành: {ngayVN(ngayBanHanhCua(t))}</small>
+                      {banHanhISO ? (
+                        <small className="num">Ban hành: {ngayVN(banHanhISO)}</small>
                       ) : null}
-                      {t.tienDo && t.tienDo > 0 && tt.k !== 'xong' ? (
+                      {Number(t.tienDo) > 0 && tt.k !== 'xong' ? (
                         <small className="num">Tiến độ {Number(t.tienDo)}%</small>
                       ) : null}
                     </td>
@@ -850,13 +1187,25 @@ export function TaskListTab({
         {(filteredTasks.length === 0 || filteredTasks.length > limit) && (
           <div className="than" id="ds-chan">
             {filteredTasks.length === 0 && (
-              <p className="trong" id="ds-trong">
-                {!loaded
-                  ? 'Đang tải danh sách nhiệm vụ…'
-                  : tasks.length
-                    ? 'Không có nhiệm vụ nào khớp bộ lọc. Bấm Bỏ lọc để xem lại toàn bộ.'
-                    : 'Chưa có nhiệm vụ nào.'}
-              </p>
+              <div className="trong" id="ds-trong">
+                <p style={{ margin: 0 }}>
+                  {!loaded
+                    ? 'Đang tải danh sách nhiệm vụ…'
+                    : tasks.length
+                      ? 'Không có nhiệm vụ nào khớp bộ lọc. Bấm Bỏ lọc để xem lại toàn bộ.'
+                      : 'Chưa có nhiệm vụ nào.'}
+                </p>
+                {loaded && tasks.length > 0 && hasActiveFilters && (
+                  <button
+                    type="button"
+                    className="btn nho chinh"
+                    style={{ marginTop: '10px' }}
+                    onClick={onClearFilters}
+                  >
+                    Bỏ lọc để xem toàn bộ ({tasks.length})
+                  </button>
+                )}
+              </div>
             )}
             {filteredTasks.length > limit && (
               <button

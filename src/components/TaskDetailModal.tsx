@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import type {
   DriveEvidenceItem,
+  LeadershipAssignment,
   Task,
   TaskHistoryItem,
+  TaskWeight,
   UnitDriveMapping,
   VanBanDoc,
 } from '../types/mission';
@@ -27,6 +29,9 @@ import {
   hopLeISO,
   ngayBanHanhCua,
   ngayVN,
+  normalizeLeadershipAssignments,
+  normalizeTaskWeight,
+  suggestLeadershipForTask,
   tinhTrang,
 } from '../utils/missionHelpers';
 import {
@@ -36,6 +41,7 @@ import {
   formatVanBanSymbolAndDate,
 } from '../utils/assignmentDocParser';
 import type { DocViewerKind } from './AssignmentDocViewerModal';
+import { LeadershipAssignmentField } from './LeadershipAssignmentField';
 import { StatusPill } from './StatusPill';
 
 const MAX_READABLE_EVIDENCE_BYTES = 10 * 1024 * 1024;
@@ -140,6 +146,8 @@ export function TaskDetailModal({
   const [tienDo, setTienDo] = useState(0);
   const [ketQua, setKetQua] = useState('');
   const [ghiChu, setGhiChu] = useState('');
+  const [lanhDaoPhuTrach, setLanhDaoPhuTrach] = useState<LeadershipAssignment[]>([]);
+  const [trongSo, setTrongSo] = useState<TaskWeight>(1);
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [removeExistingFile, setRemoveExistingFile] = useState(false);
 
@@ -182,6 +190,8 @@ export function TaskDetailModal({
       setTienDo(Number(task.tienDo ?? 0));
       setKetQua(task.ketQua || '');
       setGhiChu(task.ghiChu || '');
+      setLanhDaoPhuTrach(normalizeLeadershipAssignments(task.lanhDaoPhuTrach));
+      setTrongSo(normalizeTaskWeight(task.trongSo));
       if (!dlg.open) dlg.showModal();
     } else if (dlg.open) {
       dlg.close();
@@ -485,6 +495,8 @@ export function TaskDetailModal({
         donVi: donVi.trim(),
         dauMoi: dauMoi.trim() || undefined,
         phoiHop: phoiHop.trim() || undefined,
+        lanhDaoPhuTrach: lanhDaoPhuTrach.length > 0 ? lanhDaoPhuTrach : undefined,
+        trongSo,
         han: han || undefined,
         hanGoc: han ? `${han.slice(8, 10)}/${han.slice(5, 7)}/${han.slice(0, 4)}` : task.hanGoc,
         ngayBanHanh: hopLeISO(ngayBanHanh) ? ngayBanHanh : undefined,
@@ -881,6 +893,20 @@ export function TaskDetailModal({
             <span>Văn bản phân công đầu mối</span>
             <input type="text" id="d-vbPhanCong" value={task.vbPhanCong || ''} readOnly disabled />
           </label>
+
+          <LeadershipAssignmentField
+            assignments={editing ? lanhDaoPhuTrach : normalizeLeadershipAssignments(task.lanhDaoPhuTrach)}
+            trongSo={editing ? trongSo : normalizeTaskWeight(task.trongSo)}
+            linhVuc={editing ? linhVuc : task.linhVuc}
+            donVi={editing ? donVi : task.donVi}
+            nguon={editing ? nguon : task.nguon}
+            editable={editing}
+            onChangeAssignments={setLanhDaoPhuTrach}
+            onChangeTrongSo={setTrongSo}
+            onApplyAutoSuggestion={() =>
+              setLanhDaoPhuTrach(suggestLeadershipForTask({ linhVuc, donVi, nguon }).assignments)
+            }
+          />
 
           <label className="o nua">
             <span>Thời hạn theo văn bản</span>
@@ -1381,6 +1407,8 @@ export function TaskDetailModal({
                   setEvidenceError('');
                   setEvidenceReadNote('');
                   setExtractedResultSnippet('');
+                  setLanhDaoPhuTrach(normalizeLeadershipAssignments(task.lanhDaoPhuTrach));
+                  setTrongSo(normalizeTaskWeight(task.trongSo));
                   setEditing(false);
                 }}
               >

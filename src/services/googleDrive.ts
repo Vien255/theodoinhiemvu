@@ -395,8 +395,21 @@ export async function fetchDriveFolderTree(
   const folderEntries: Array<{ id: string; name: string; webViewLink: string; modifiedTime?: string }> =
     [];
 
+  const overrideFolderIds = new Set(
+    Object.values(customOverrides)
+      .map((raw) => parseDriveFolderOverride(raw))
+      .filter(Boolean)
+  );
+
   for (const item of rootChildren) {
     if (item.mimeType === FOLDER_MIME) {
+      if (
+        rootFolder.id !== DEFAULT_PARTY_DRIVE_FOLDER_ID &&
+        item.id === DEFAULT_PARTY_DRIVE_FOLDER_ID &&
+        !overrideFolderIds.has(item.id)
+      ) {
+        continue;
+      }
       folderEntries.push({
         id: item.id,
         name: item.name,
@@ -408,6 +421,13 @@ export async function fetchDriveFolderTree(
       item.shortcutDetails?.targetId &&
       item.shortcutDetails?.targetMimeType === FOLDER_MIME
     ) {
+      if (
+        rootFolder.id !== DEFAULT_PARTY_DRIVE_FOLDER_ID &&
+        item.shortcutDetails.targetId === DEFAULT_PARTY_DRIVE_FOLDER_ID &&
+        !overrideFolderIds.has(item.shortcutDetails.targetId)
+      ) {
+        continue;
+      }
       folderEntries.push({
         id: item.shortcutDetails.targetId,
         name: item.name,
@@ -460,6 +480,8 @@ const UNIT_ALIASES: Record<string, string[]> = {
   'uy ban kiem tra dang uy': [
     'uy ban kiem tra',
     'ubkt dang uy',
+    'ubkt dang uy xa',
+    'ubkt xa',
     'ubkt',
     'kiem tra dang uy',
     'uy ban kiem tra dang uy xa',
@@ -481,49 +503,97 @@ const UNIT_ALIASES: Record<string, string[]> = {
     'mat tran xa',
   ],
   'doan tncs ho chi minh xa': [
+    'doan tncs ho chi minh xa huong lap',
+    'doan thanh nien cong san ho chi minh',
+    'doan thanh nien cs hcm',
     'doan tncs ho chi minh',
     'doan tncs',
     'doan thanh nien xa',
     'doan thanh nien',
+    'doan xa huong lap',
     'doan xa',
     'bch doan xa',
+    'thanh nien',
   ],
   'hoi phu nu': [
+    'hoi lien hiep phu nu xa huong lap',
+    'hoi lien hiep phu nu xa',
     'hoi lien hiep phu nu',
+    'hoi phu nu xa huong lap',
+    'hoi phu nu xa',
+    'hoi lhpn xa',
     'hoi lhpn',
     'phu nu xa',
     'phu nu',
     'lhpn',
   ],
   'hoi cuu chien binh': [
+    'hoi cuu chien binh xa huong lap',
+    'hoi cuu chien binh xa',
+    'cuu chien binh xa',
     'cuu chien binh',
+    'hoi ccb xa',
     'hoi ccb',
     'ccb xa',
     'ccb',
   ],
   'hoi nong dan': [
+    'hoi nong dan xa huong lap',
+    'hoi nong dan xa',
     'nong dan xa',
     'nong dan',
+    'hoi nd xa',
     'hoi nd',
     'hnd',
   ],
-  'van phong dang uy': ['vp dang uy', 'van phong du', 'vpdu'],
-  'ban xay dung dang': ['xay dung dang', 'bxdd'],
+  'van phong dang uy': [
+    'van phong dang uy xa',
+    'vp dang uy xa',
+    'vp dang uy',
+    'van phong du',
+    'vpdu',
+  ],
+  'ban xay dung dang': [
+    'ban xay dung dang xa',
+    'xay dung dang',
+    'ban xdd',
+    'bxdd',
+  ],
   'van phong hdnd va ubnd': [
+    'van phong hdnd va ubnd xa',
+    'van phong hdnd ubnd xa',
     'van phong hdnd ubnd',
     'vp hdnd va ubnd',
     'vp hdnd ubnd',
     'van phong hdnd',
     'van phong ubnd',
+    'vp hdnd',
   ],
-  'phong kinh te': ['phong kt', 'kinh te xa', 'kinh te'],
-  'phong van hoa xa hoi': ['van hoa xa hoi', 'phong vh xh', 'vh xh', 'vhxh', 'phong vhxh'],
+  'phong kinh te': [
+    'phong kinh te xa',
+    'phong kt',
+    'kinh te xa',
+    'kinh te',
+  ],
+  'phong van hoa xa hoi': [
+    'phong van hoa va xa hoi',
+    'phong van hoa xa hoi xa',
+    'van hoa va xa hoi',
+    'van hoa xa hoi',
+    'phong vh xh',
+    'vh xh',
+    'vhxh',
+    'phong vhxh',
+  ],
   'trung tam pvhcc': [
+    'trung tam phuc vu hanh chinh cong xa',
     'trung tam phuc vu hanh chinh cong',
     'phuc vu hanh chinh cong',
+    'trung tam hanh chinh cong',
     'pvhcc',
     'bo phan mot cua',
     'mot cua',
+    'hcc',
   ],
   // 18 Tổ chức cơ sở Đảng
   'chi bo thon a xoc cha ly': [
@@ -635,12 +705,146 @@ const UNIT_ALIASES: Record<string, string[]> = {
     'cong an',
   ],
   'chi bo van phong hdnd va ubnd': [
+    'chi bo van phong hdnd va ubnd xa',
+    'van phong hdnd va ubnd xa',
     'van phong hdnd va ubnd',
     'van phong hdnd ubnd',
     'vp hdnd va ubnd',
     'vp hdnd ubnd',
     'van phong hdnd',
   ],
+};
+
+export const DEFAULT_UNIT_DRIVE_FOLDERS: Record<
+  string,
+  { folderId: string; folderName: string }
+> = {
+  // 13 Đơn vị cấp xã
+  'Ủy ban nhân dân xã': {
+    folderId: '1vo4AeUsdnJk9qoR9NTbGOFQ6ekID9BEW',
+    folderName: 'Ủy ban nhân dân xã',
+  },
+  'Văn phòng HĐND và UBND': {
+    folderId: '167lGVTc7h06SQC9BsZOIzql2JEoH4mVx',
+    folderName: 'Văn phòng HĐND và UBND xã',
+  },
+  'Phòng Kinh tế': {
+    folderId: '1ihe_sUgD29VzaO_KeZ7aGMDR8TnpN_9q',
+    folderName: 'Phòng Kinh tế',
+  },
+  'Phòng Văn hóa - Xã hội': {
+    folderId: '1HUu0VitZScIKqSH-JcycQ7uIWFYxVn80',
+    folderName: 'Phòng Văn hóa - Xã hội',
+  },
+  'Trung tâm PVHCC': {
+    folderId: '1WGXenAiMfpvQ2JSbQNIRH-D9eXJy9iEn',
+    folderName: 'Trung tâm PVHCC',
+  },
+  'Ủy ban MTTQ Việt Nam xã': {
+    folderId: '1DWDJxnw48dl_ln_oy5JRkNJCPl-39nfJ',
+    folderName: 'Ủy ban MTTQ Việt Nam xã',
+  },
+  'Đoàn TNCS Hồ Chí Minh xã': {
+    folderId: '1zGwdjo9JAyl_cRUXemRirdwuFt__CCdA',
+    folderName: 'Đoàn TNCS Hồ Chí Minh xã',
+  },
+  'Hội Phụ nữ': {
+    folderId: '1rxU9I2w-x7WQjgKXRiUCJslWadFZwH07',
+    folderName: 'Hội Phụ Nữ',
+  },
+  'Hội Cựu chiến binh': {
+    folderId: '1uTEY61kjJcCq7esheUyxBPJafRXF09BS',
+    folderName: 'Hội Cựu chiến binh',
+  },
+  'Hội Nông dân': {
+    folderId: '1hXSZoTRBmTdnazOW-NaVidOY90oaZC0Z',
+    folderName: 'Hội Nông dân',
+  },
+  'Văn phòng Đảng ủy': {
+    folderId: '1e3pHgH-nYEYNMACPHR3yzrNkY8-D6pxJ',
+    folderName: 'Văn phòng Đảng ủy',
+  },
+  'Ban Xây dựng Đảng': {
+    folderId: '1sACnJnPHPrJ8Bgs6ttRUY0s54pl6d3rC',
+    folderName: 'Ban Xây dựng Đảng',
+  },
+  'Ủy ban kiểm tra Đảng ủy': {
+    folderId: '1BxaXtt2p0TeKjHDwMzIPWvDYCGBmp-HG',
+    folderName: 'Ủy ban kiểm tra Đảng ủy',
+  },
+  // 18 Tổ chức cơ sở Đảng
+  'Chi bộ Thôn A Xóc - Cha Lỳ': {
+    folderId: '1MuY2bXD3os7DRB9kmyWCcmzfdFzCLo4-',
+    folderName: 'Chi bộ Thôn A Xóc - Cha Lỳ',
+  },
+  'Chi bộ Thôn Cuôi - Tri': {
+    folderId: '1gQ4EO3lZo79L1eHPS7R-sJBrKnaof4Bc',
+    folderName: 'Chi bộ thôn Cuôi - Tri',
+  },
+  'Chi bộ Thôn Tà Rùng': {
+    folderId: '1EjHYrOnQtNlYjLN6DblWvN9mrzYxAKBc',
+    folderName: 'Chi bộ thôn Tà Rùng',
+  },
+  'Chi bộ Thôn Cù Bai': {
+    folderId: '19U7lgoF2IZOytcXsnh0e-PJp73vDZ09Q',
+    folderName: 'Chi bộ Thôn Cù Bai',
+  },
+  'Chi bộ Trường Mầm non Hướng Lập': {
+    folderId: '1iumqJ_sxO0T7pq1O1lkMTMEZEXkEHyDb',
+    folderName: 'Chi bộ Trường Mầm non Hướng Lập',
+  },
+  'Chi bộ Trường Tiểu học và THCS Hướng Việt': {
+    folderId: '1smmIdx1E6zMKg2nIDxKfKPZ5xTgFJjwb',
+    folderName: 'Chi bộ Trường Tiểu học và THCS Hướng Việt',
+  },
+  'Chi bộ Trường PTDT bán trú, Tiểu học và THCS Hướng Lập': {
+    folderId: '1xtBlGQnVjNMdbpNfh3uL2AjXYMN0BcJu',
+    folderName: 'Chi bộ Trường PTDT bán trú Tiểu học và THCS Hướng Lập',
+  },
+  'Chi bộ Văn phòng Đảng ủy': {
+    folderId: '1MdvKSowNQJ_WcMh1am17XReng1RBJePL',
+    folderName: 'Chi bộ Văn phòng Đảng ủy',
+  },
+  'Chi bộ Ban Xây dựng Đảng': {
+    folderId: '16ca5DdCv575WR_aX1zx8XKKucok4TrjA',
+    folderName: 'Chi bộ Ban Xây dựng Đảng',
+  },
+  'Chi bộ quân sự': {
+    folderId: '1bWPUFFl9jLekwLesRduXGhqSkoD-daW6',
+    folderName: 'Chi bộ quân sự',
+  },
+  'Chi bộ Ủy ban kiểm tra Đảng ủy': {
+    folderId: '1Fmd2adFcAaagpLh4kPlOVwPI8G1yw2zm',
+    folderName: 'Chi bộ Ủy ban kiểm tra Đảng ủy',
+  },
+  'Chi bộ Ủy ban MTTQ Việt Nam xã': {
+    folderId: '1bzdrfjZPPq9yRUVbzgwfaCnnx-9HqPzF',
+    folderName: 'Chi bộ Ủy ban MTTQ Việt Nam xã',
+  },
+  'Chi bộ Hội đồng nhân dân xã': {
+    folderId: '1ChytdXoz2BhGERUpMsmvNj83pEV9gaRv',
+    folderName: 'Chi bộ Hội đồng nhân dân xã',
+  },
+  'Chi bộ Phòng Văn hóa - Xã hội': {
+    folderId: '1NM5TjEWeTPk3dybhSTihEgrUx3Gd7ZmJ',
+    folderName: 'Chi bộ Phòng Văn hóa - Xã hội',
+  },
+  'Chi bộ Phòng Kinh tế': {
+    folderId: '1YTGDVicFwK6ziXFTb75yFqJXkRU_OvEy',
+    folderName: 'Chi bộ Phòng Kinh tế',
+  },
+  'Chi bộ Trạm Y tế': {
+    folderId: '1aokpphvSLvBePGaLsHWiJ75Eh2YgeyFn',
+    folderName: 'Chi bộ Trạm Y tế',
+  },
+  'Đảng bộ Công an xã': {
+    folderId: '15NJvsw8lD0gml4BPCVzRDVAyqhlTLcsi',
+    folderName: 'Đảng bộ Công an xã',
+  },
+  'Chi bộ Văn phòng HĐND và UBND': {
+    folderId: '1JJMNbqYtQsIWPAb7InY4SUZ4CqJ1hWwu',
+    folderName: 'Chi bộ Văn phòng HĐND và UBND xã',
+  },
 };
 
 function normUnitText(s: string): string {
@@ -748,6 +952,12 @@ export function matchUnitToFolder(
     return { folder: bestFolder, matchType: 'auto' };
   }
 
+  const def = DEFAULT_UNIT_DRIVE_FOLDERS[unitName];
+  if (def) {
+    const defaultFolder = subfolders.find((f) => f.id === def.folderId);
+    if (defaultFolder) return { folder: defaultFolder, matchType: 'auto' };
+  }
+
   return { folder: null, matchType: 'unlinked' };
 }
 
@@ -790,8 +1000,24 @@ export function buildEffectiveUnitMappings(
       };
     }
 
-    if (saved) {
-      return saved;
+    if (saved && saved.folderId && saved.matchType !== 'unlinked') {
+      return {
+        ...saved,
+        folderUrl: saved.folderUrl || buildDriveFolderUrl(saved.folderId),
+      };
+    }
+
+    const defaultFolder = DEFAULT_UNIT_DRIVE_FOLDERS[unitName];
+    if (defaultFolder) {
+      return {
+        unitName,
+        folderId: defaultFolder.folderId,
+        folderName: defaultFolder.folderName,
+        folderUrl: buildDriveFolderUrl(defaultFolder.folderId),
+        fileCount: saved?.fileCount || 0,
+        matchedCount: saved?.matchedCount || 0,
+        matchType: 'auto',
+      };
     }
 
     return {
