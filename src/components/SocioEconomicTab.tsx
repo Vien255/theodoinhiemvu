@@ -5,12 +5,15 @@ import { boDau, gioVN } from '../utils/missionHelpers';
 import {
   computeRateFromValues,
   exportSocioEconomicWord,
+  getDefaultIndicatorTitle,
   isRateAchieved100,
   parseRatePercentage,
   parseWordSocioEconomicFile,
+  type IndicatorTabVariant,
 } from '../utils/socioEconomic';
 
 interface SocioEconomicTabProps {
+  variant?: IndicatorTabVariant;
   dataset: SocioEconomicDataset;
   loaded: boolean;
   canEdit: boolean;
@@ -21,12 +24,16 @@ interface SocioEconomicTabProps {
 type StatusFilter = 'all' | 'done' | 'missing' | 'met' | 'unmet';
 
 export function SocioEconomicTab({
+  variant = 'ktxh',
   dataset,
   loaded,
   canEdit,
   onSaveDataset,
   onNotify,
 }: SocioEconomicTabProps) {
+  const isNq57 = variant === 'nq57';
+  const topicLabel = isNq57 ? 'Nghị quyết 57' : 'kinh tế - xã hội';
+  const shortLabel = isNq57 ? 'NQ 57' : 'KT-XH';
   const [draft, setDraft] = useState<SocioEconomicDataset>(dataset);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -132,7 +139,7 @@ export function SocioEconomicTab({
       const oldYearPattern = new RegExp(`NĂM\\s+${prev.nam}`, 'i');
       const nextTitle = oldYearPattern.test(prev.tieuDe)
         ? prev.tieuDe.replace(oldYearPattern, `NĂM ${num}`)
-        : `TỔNG HỢP CÁC CHỈ TIÊU PHÁT TRIỂN KINH TẾ - XÃ HỘI NĂM ${num}`;
+        : getDefaultIndicatorTitle(num, variant);
       return {
         ...prev,
         nam: num,
@@ -175,7 +182,7 @@ export function SocioEconomicTab({
     const ht = newHoanThanh.trim();
     const tl = newTyLe.trim() || computeRateFromValues(kh, ht);
     const nextRow: SocioEconomicIndicator = {
-      id: `ktxh-custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: `${variant}-custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       stt: newStt.trim() || String(draft.rows.length + 1),
       chiTieu: ten,
       chiTieuKeHoach: kh,
@@ -248,10 +255,10 @@ export function SocioEconomicTab({
       await onSaveDataset(payload);
       setDraft(payload);
       setDirty(false);
-      onNotify(`Đã lưu ${cleanedRows.length} chỉ tiêu kinh tế - xã hội.`);
+      onNotify(`Đã lưu ${cleanedRows.length} chỉ tiêu ${topicLabel}.`);
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Không lưu được bảng chỉ tiêu kinh tế - xã hội.'
+        err instanceof Error ? err.message : `Không lưu được bảng chỉ tiêu ${topicLabel}.`
       );
     } finally {
       setSaving(false);
@@ -290,7 +297,7 @@ export function SocioEconomicTab({
     setImportError(null);
     const previousSnapshot = draft;
     try {
-      const parsed = await parseWordSocioEconomicFile(file, draft);
+      const parsed = await parseWordSocioEconomicFile(file, draft, variant);
       await onSaveDataset(parsed.dataset);
       setDraft(parsed.dataset);
       setDirty(false);
@@ -339,11 +346,11 @@ export function SocioEconomicTab({
     if (exporting) return;
     setExporting(true);
     try {
-      await exportSocioEconomicWord(draft, mode);
+      await exportSocioEconomicWord(draft, mode, variant);
       onNotify(
         mode === 'template'
-          ? 'Đã tải tệp Word mẫu chỉ tiêu kinh tế - xã hội (.docx).'
-          : 'Đã xuất báo cáo chỉ tiêu kinh tế - xã hội (.docx).'
+          ? `Đã tải tệp Word mẫu chỉ tiêu ${topicLabel} (.docx).`
+          : `Đã xuất báo cáo chỉ tiêu ${topicLabel} (.docx).`
       );
     } catch (err) {
       onNotify(
@@ -360,10 +367,14 @@ export function SocioEconomicTab({
   }, [draft.capNhatLuc]);
 
   return (
-    <section id="tab-chi-tieu-ktxh" className="tq">
+    <section id={isNq57 ? 'tab-chi-tieu-nq57' : 'tab-chi-tieu-ktxh'} className="tq">
       <div className="tq-dau">
         <div style={{ minWidth: 0 }}>
-          <h2 className="tq-h">Chỉ tiêu phát triển Kinh tế - Xã hội</h2>
+          <h2 className="tq-h">
+            {isNq57
+              ? 'Chỉ tiêu thực hiện Nghị quyết 57-NQ/TW'
+              : 'Chỉ tiêu phát triển Kinh tế - Xã hội'}
+          </h2>
           <p className="tq-phu">
             {!loaded
               ? 'Đang tải dữ liệu…'
@@ -520,7 +531,11 @@ export function SocioEconomicTab({
                   ref={newChiTieuInputRef}
                   type="text"
                   value={newChiTieu}
-                  placeholder="Ví dụ: Tổng thu ngân sách trên địa bàn, Tỷ lệ hộ nghèo giảm…"
+                  placeholder={
+                    isNq57
+                      ? 'Ví dụ: Tỷ lệ dịch vụ công trực tuyến toàn trình, Tỷ lệ hồ sơ xử lý qua môi trường số…'
+                      : 'Ví dụ: Tổng thu ngân sách trên địa bàn, Tỷ lệ hộ nghèo giảm…'
+                  }
                   onChange={(e) => {
                     setNewChiTieu(e.target.value);
                     if (addError) setAddError('');
@@ -937,8 +952,8 @@ export function SocioEconomicTab({
                     >
                       {draft.rows.length === 0
                         ? canEdit
-                          ? 'Chưa có chỉ tiêu KT-XH nào. Hãy nhập vào khung "Thêm chỉ tiêu mới" ở trên hoặc chọn tệp Word (.docx) để tải lên.'
-                          : 'Chưa có chỉ tiêu KT-XH nào được cập nhật.'
+                          ? `Chưa có chỉ tiêu ${shortLabel} nào. Hãy nhập vào khung "Thêm chỉ tiêu mới" ở trên hoặc chọn tệp Word (.docx) để tải lên.`
+                          : `Chưa có chỉ tiêu ${shortLabel} nào được cập nhật.`
                         : 'Không có chỉ tiêu nào khớp với điều kiện đang lọc.'}
                     </td>
                   </tr>

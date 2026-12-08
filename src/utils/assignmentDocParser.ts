@@ -880,14 +880,27 @@ export async function decomposeAssignmentDocWithAI(options: {
     payload.base64Data = bytesToBase64(bytes);
   }
 
-  const res = await fetch('/api/tasks/decompose-document', {
+  const bodyJson = JSON.stringify(payload);
+  let res = await fetch('/api/tasks/decompose-document', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify(payload),
+    body: bodyJson,
   });
+
+  if (res.status === 503) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    res = await fetch('/api/tasks/decompose-document', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: bodyJson,
+    });
+  }
 
   const contentType = res.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {

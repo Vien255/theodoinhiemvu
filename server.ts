@@ -694,6 +694,148 @@ function requireTaskEditor(req: AuthenticatedRequest, res: Response, next: NextF
   });
 }
 
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function extractGeminiErrorDetail(err: unknown): { code?: number; status?: string; message: string } {
+  const raw = err instanceof Error ? err.message : String(err || 'Lỗi không xác định.');
+  const trimmed = raw.trim();
+  const jsonStart = trimmed.indexOf('{');
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(jsonStart)) as {
+        error?: { code?: number; message?: string; status?: string };
+      };
+      if (parsed?.error) {
+        return {
+          code: typeof parsed.error.code === 'number' ? parsed.error.code : undefined,
+          status: typeof parsed.error.status === 'string' ? parsed.error.status : undefined,
+          message: typeof parsed.error.message === 'string' ? parsed.error.message : raw,
+        };
+      }
+    } catch {
+      // ignore JSON parse errors
+    }
+  }
+  return { message: raw };
+}
+
+function isTransientGeminiError(err: unknown): boolean {
+  const info = extractGeminiErrorDetail(err);
+  const combined = `${info.code ?? ''} ${info.status ?? ''} ${info.message}`.toLowerCase();
+  if (
+    info.code === 503 ||
+    info.code === 502 ||
+    info.code === 504 ||
+    combined.includes('unavailable') ||
+    combined.includes('high demand') ||
+    combined.includes('overloaded') ||
+    combined.includes('try again later')
+  ) {
+    return true;
+  }
+  if (
+    (info.code === 429 || combined.includes('resource_exhausted')) &&
+    !combined.includes('exceeded your current quota')
+  ) {
+    return true;
+  }
+  return (
+    combined.includes('fetch failed') ||
+    combined.includes('econnreset') ||
+    combined.includes('etimedout') ||
+    combined.includes('socket hang up')
+  );
+}
+
+function formatGeminiHttpError(err: unknown): { status: number; message: string } {
+  const info = extractGeminiErrorDetail(err);
+  const combined = `${info.code ?? ''} ${info.status ?? ''} ${info.message}`.toLowerCase();
+  if (
+    info.code === 503 ||
+    combined.includes('unavailable') ||
+    combined.includes('high demand') ||
+    combined.includes('overloaded')
+  ) {
+    return {
+      status: 503,
+      message:
+        'Dịch vụ AI đang quá tải tạm thời (503). Hệ thống đã tự động thử lại nhưng chưa thành công, vui lòng bấm thử lại sau vài giây.',
+    };
+  }
+  if (info.code === 429 || combined.includes('429') || combined.includes('quota') || combined.includes('resource_exhausted')) {
+    return {
+      status: 429,
+      message:
+        'Hạn mức gọi AI hiện đã chạm ngưỡng tạm thời. Vui lòng thử lại sau ít phút hoặc kiểm tra GEMINI_API_KEY trong Settings > Secrets.',
+    };
+  }
+  if (
+    info.code === 403 ||
+    info.code === 401 ||
+    combined.includes('403') ||
+    combined.includes('api key') ||
+    combined.includes('permission_denied')
+  ) {
+    return {
+      status: 403,
+      message:
+        'Khóa GEMINI_API_KEY không hợp lệ hoặc chưa đủ quyền truy cập. Vui lòng kiểm tra trong Settings > Secrets.',
+    };
+  }
+  return {
+    status: 500,
+    message: info.message || 'Lỗi không xác định khi kết nối dịch vụ AI.',
+  };
+}
+
+type GenerateContentRequest = Parameters<GoogleGenAI['models']['generateContent']>[0];
+
+async function generateContentWithRetry(
+  ai: GoogleGenAI,
+  request: Omit<GenerateContentRequest, 'model'> & { model?: string }
+) {
+  const primaryModel = request.model || 'gemini-4-hydrogen';
+  const modelCandidates =
+    primaryModel === 'gemini-4-hydrogen'
+      ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
+      : [primaryModel, 'gemini-3.1-flash-lite'];
+
+  let lastError: unknown;
+  for (const modelName of modelCandidates) {
+    const baseConfig =
+      request.config && typeof request.config === 'object'
+        ? { ...(request.config as Record<string, unknown>) }
+        : undefined;
+    if (modelName === 'gemini-3.1-flash-lite' && baseConfig && 'thinkingConfig' in baseConfig) {
+      delete baseConfig.thinkingConfig;
+    }
+
+    const maxAttempts = modelName === primaryModel ? 3 : 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await ai.models.generateContent({
+          ...request,
+          model: modelName,
+          ...(baseConfig ? { config: baseConfig } : {}),
+        } as GenerateContentRequest);
+      } catch (err) {
+        lastError = err;
+        if (!isTransientGeminiError(err)) {
+          throw err;
+        }
+        if (attempt < maxAttempts) {
+          const jitter = Math.floor(Math.random() * 250);
+          await delayMs(700 * Math.pow(2, attempt - 1) + jitter);
+        }
+      }
+    }
+  }
+
+  throw lastError;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
@@ -1228,7 +1370,7 @@ async function startServer() {
           apiKey,
           httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
         });
-        const response = await ai.models.generateContent({
+        const response = await generateContentWithRetry(ai, {
           model: 'gemini-4-hydrogen',
           contents: [
             {
@@ -1485,7 +1627,7 @@ async function startServer() {
           schemaRequired.push('docTitle', 'extractedContent');
         }
 
-        const response = await ai.models.generateContent({
+        const response = await generateContentWithRetry(ai, {
           model: 'gemini-4-hydrogen',
           contents: contentParts,
           config: {
@@ -1544,15 +1686,9 @@ async function startServer() {
           analyzedAt: new Date().toISOString(),
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Lỗi không xác định khi phân tích tài liệu.';
-        const status =
-          msg.includes('429') || msg.toLowerCase().includes('quota')
-            ? 429
-            : msg.includes('403') || msg.toLowerCase().includes('api key')
-              ? 403
-              : 500;
-        res.status(status).json({
-          error: `Không thể phân tích tài liệu qua AI: ${msg}`,
+        const formatted = formatGeminiHttpError(err);
+        res.status(formatted.status).json({
+          error: `Không thể phân tích tài liệu qua AI: ${formatted.message}`,
         });
       }
     }
@@ -1731,7 +1867,7 @@ async function startServer() {
           httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
         });
 
-        const response = await ai.models.generateContent({
+        const response = await generateContentWithRetry(ai, {
           model: 'gemini-4-hydrogen',
           contents: finalParts,
           config: {
@@ -1837,18 +1973,9 @@ async function startServer() {
           analyzedAt: new Date().toISOString(),
         });
       } catch (err) {
-        const msg =
-          err instanceof Error
-            ? err.message
-            : 'Lỗi không xác định khi đọc nguyên văn và phân rả nhiệm vụ.';
-        const status =
-          msg.includes('429') || msg.toLowerCase().includes('quota')
-            ? 429
-            : msg.includes('403') || msg.toLowerCase().includes('api key')
-              ? 403
-              : 500;
-        res.status(status).json({
-          error: `Không thể đọc nguyên văn và phân rả nhiệm vụ: ${msg}`,
+        const formatted = formatGeminiHttpError(err);
+        res.status(formatted.status).json({
+          error: `Không thể đọc nguyên văn và phân rả nhiệm vụ: ${formatted.message}`,
         });
       }
     }

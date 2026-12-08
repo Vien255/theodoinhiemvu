@@ -343,6 +343,17 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    match /workspace/nq57 {
+      allow get: if true;
+      allow create, update: if isValidWorkspaceSocioEconomic(incoming()) &&
+        incoming().updatedAt == request.time &&
+        (
+          (isTaskEditorMember() && incoming().updatedByUid == request.auth.uid) ||
+          isPhoneTaskEditorWrite(incoming().updatedByUid)
+        );
+      allow delete: if false;
+    }
+
     match /workspace/drive {
       allow get: if true;
       allow create, update: if isAdmin() &&
@@ -393,6 +404,18 @@ service cloud.firestore {
     }
 
     match /viewerSpaces/{viewerKey}/docs/socioEconomic {
+      allow get: if isValidViewerSpace(viewerKey);
+      allow create, update: if isValidViewerSpace(viewerKey) &&
+        isValidWorkspaceSocioEconomic(incoming()) &&
+        incoming().updatedAt == request.time &&
+        (
+          (isTaskEditorMember() && incoming().updatedByUid == request.auth.uid) ||
+          isPhoneTaskEditorWrite(incoming().updatedByUid)
+        );
+      allow delete: if false;
+    }
+
+    match /viewerSpaces/{viewerKey}/docs/nq57 {
       allow get: if isValidViewerSpace(viewerKey);
       allow create, update: if isValidViewerSpace(viewerKey) &&
         isValidWorkspaceSocioEconomic(incoming()) &&

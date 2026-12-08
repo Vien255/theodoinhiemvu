@@ -22,6 +22,16 @@ import { getFirebaseIdToken } from '../services/firebaseAuth';
 import { boDau, isoHomNay, ngayTep, p2 } from './missionHelpers';
 
 export const DEFAULT_SOCIO_ECONOMIC_YEAR = 2027;
+export type IndicatorTabVariant = 'ktxh' | 'nq57';
+
+export function getDefaultIndicatorTitle(
+  nam = DEFAULT_SOCIO_ECONOMIC_YEAR,
+  variant: IndicatorTabVariant = 'ktxh'
+): string {
+  return variant === 'nq57'
+    ? `TỔNG HỢP CÁC CHỈ TIÊU THỰC HIỆN NGHỊ QUYẾT 57-NQ/TW NĂM ${nam}`
+    : `TỔNG HỢP CÁC CHỈ TIÊU PHÁT TRIỂN KINH TẾ - XÃ HỘI NĂM ${nam}`;
+}
 
 const TEMPLATE_INDICATORS: Array<{ stt: string; chiTieu: string }> = [
   { stt: '1', chiTieu: 'Tổng giá trị sản xuất nền kinh tế xã:' },
@@ -78,18 +88,28 @@ function isUntouchedLegacyTemplateRows(
 }
 
 export function createDefaultSocioEconomicDataset(
-  nam = DEFAULT_SOCIO_ECONOMIC_YEAR
+  nam = DEFAULT_SOCIO_ECONOMIC_YEAR,
+  variant: IndicatorTabVariant = 'ktxh'
 ): SocioEconomicDataset {
   return {
     nam,
-    tieuDe: `TỔNG HỢP CÁC CHỈ TIÊU PHÁT TRIỂN KINH TẾ - XÃ HỘI NĂM ${nam}`,
+    tieuDe: getDefaultIndicatorTitle(nam, variant),
     rows: [],
   };
 }
 
-export function normalizeSocioEconomicDataset(raw: unknown): SocioEconomicDataset {
+export function createDefaultNq57Dataset(
+  nam = DEFAULT_SOCIO_ECONOMIC_YEAR
+): SocioEconomicDataset {
+  return createDefaultSocioEconomicDataset(nam, 'nq57');
+}
+
+export function normalizeSocioEconomicDataset(
+  raw: unknown,
+  variant: IndicatorTabVariant = 'ktxh'
+): SocioEconomicDataset {
   if (!raw || typeof raw !== 'object') {
-    return createDefaultSocioEconomicDataset();
+    return createDefaultSocioEconomicDataset(DEFAULT_SOCIO_ECONOMIC_YEAR, variant);
   }
   const obj = raw as Partial<SocioEconomicDataset>;
   const nam =
@@ -99,13 +119,13 @@ export function normalizeSocioEconomicDataset(raw: unknown): SocioEconomicDatase
   const tieuDe =
     typeof obj.tieuDe === 'string' && obj.tieuDe.trim()
       ? obj.tieuDe.trim()
-      : `TỔNG HỢP CÁC CHỈ TIÊU PHÁT TRIỂN KINH TẾ - XÃ HỘI NĂM ${nam}`;
+      : getDefaultIndicatorTitle(nam, variant);
   const tepNguon = typeof obj.tepNguon === 'string' ? obj.tepNguon : undefined;
   const rawRows: unknown[] = Array.isArray(obj.rows) ? obj.rows : [];
   const parsedRows: SocioEconomicIndicator[] = rawRows
     .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
     .map((r, idx) => ({
-      id: typeof r.id === 'string' && r.id.trim() ? r.id.trim() : `ktxh-${idx + 1}`,
+      id: typeof r.id === 'string' && r.id.trim() ? r.id.trim() : `${variant}-${idx + 1}`,
       stt: String(r.stt ?? idx + 1).trim(),
       chiTieu: String(r.chiTieu ?? '').trim(),
       chiTieuKeHoach: String(r.chiTieuKeHoach ?? '').trim(),
@@ -115,7 +135,8 @@ export function normalizeSocioEconomicDataset(raw: unknown): SocioEconomicDatase
     }))
     .filter((r) => r.chiTieu || r.chiTieuKeHoach || r.chiTieuHoanThanh || r.tyLeDat || r.ghiChu);
 
-  const rows = isUntouchedLegacyTemplateRows(parsedRows, tepNguon) ? [] : parsedRows;
+  const rows =
+    variant === 'ktxh' && isUntouchedLegacyTemplateRows(parsedRows, tepNguon) ? [] : parsedRows;
 
   return {
     nam,
@@ -124,6 +145,10 @@ export function normalizeSocioEconomicDataset(raw: unknown): SocioEconomicDatase
     tepNguon,
     rows,
   };
+}
+
+export function normalizeNq57Dataset(raw: unknown): SocioEconomicDataset {
+  return normalizeSocioEconomicDataset(raw, 'nq57');
 }
 
 /**
@@ -267,14 +292,15 @@ function buildRowsFromTableMatrix(
   tables: string[][][],
   paragraphTexts: string[],
   currentDataset: SocioEconomicDataset,
-  fileName: string
+  fileName: string,
+  variant: IndicatorTabVariant = 'ktxh'
 ): {
   dataset: SocioEconomicDataset;
   matchedRows: number;
   totalParsed: number;
   warnings: string[];
 } {
-  // Pick the table most likely to be the socio-economic indicators table
+  // Pick the table most likely to be the indicators table
   let bestTable: string[][] | null = null;
   let bestScore = -1;
 
@@ -296,7 +322,9 @@ function buildRowsFromTableMatrix(
 
   if (!bestTable) {
     throw new Error(
-      'Không tìm thấy bảng chỉ tiêu kinh tế - xã hội hợp lệ trong tệp Word.'
+      variant === 'nq57'
+        ? 'Không tìm thấy bảng chỉ tiêu Nghị quyết 57 hợp lệ trong tệp Word.'
+        : 'Không tìm thấy bảng chỉ tiêu kinh tế - xã hội hợp lệ trong tệp Word.'
     );
   }
 
@@ -313,13 +341,16 @@ function buildRowsFromTableMatrix(
   const detectedYear =
     detectYearFromTexts([...headerRow, ...paragraphTexts]) || currentDataset.nam;
 
-  const detectedTitleRaw = paragraphTexts.find((p) =>
-    boDau(p).includes('chi tieu')
-  );
+  const detectedTitleRaw = paragraphTexts.find((p) => {
+    const norm = boDau(p);
+    return variant === 'nq57'
+      ? norm.includes('chi tieu') || norm.includes('nghi quyet 57') || norm.includes('nq 57')
+      : norm.includes('chi tieu');
+  });
   const tieuDe =
     detectedTitleRaw && detectedTitleRaw.length >= 12
       ? detectedTitleRaw.trim()
-      : `TỔNG HỢP CÁC CHỈ TIÊU PHÁT TRIỂN KINH TẾ - XÃ HỘI NĂM ${detectedYear}`;
+      : getDefaultIndicatorTitle(detectedYear, variant);
 
   // Build index of existing rows by normalized name for ID preservation & matching
   const existingByName = new Map<string, SocioEconomicIndicator>();
@@ -355,7 +386,7 @@ function buildRowsFromTableMatrix(
     if (matched) matchedRows++;
 
     parsedIndicators.push({
-      id: matched?.id || `ktxh-word-${Date.now()}-${i + 1}`,
+      id: matched?.id || `${variant}-word-${Date.now()}-${i + 1}`,
       stt: stt || String(parsedIndicators.length + 1),
       chiTieu: chiTieu || matched?.chiTieu || `Chỉ tiêu ${parsedIndicators.length + 1}`,
       chiTieuKeHoach,
@@ -565,14 +596,15 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
 
 export async function parseWordSocioEconomicFile(
   file: File,
-  currentDataset: SocioEconomicDataset
+  currentDataset: SocioEconomicDataset,
+  variant: IndicatorTabVariant = 'ktxh'
 ): Promise<{
   dataset: SocioEconomicDataset;
   matchedRows: number;
   totalParsed: number;
   warnings: string[];
 }> {
-  const name = file.name || 'mau-chi-tieu.docx';
+  const name = file.name || (variant === 'nq57' ? 'mau-chi-tieu-nq57.docx' : 'mau-chi-tieu.docx');
   const ext = name.split('.').pop()?.toLowerCase() || '';
   const buf = await file.arrayBuffer();
   const bytes = new Uint8Array(buf);
@@ -593,7 +625,7 @@ export async function parseWordSocioEconomicFile(
     }
     const xmlStr = await docEntry.async('string');
     const { tables, paragraphTexts } = parseDocxXmlToTables(xmlStr);
-    return buildRowsFromTableMatrix(tables, paragraphTexts, currentDataset, name);
+    return buildRowsFromTableMatrix(tables, paragraphTexts, currentDataset, name, variant);
   }
 
   // Check HTML-based .doc / .html
@@ -607,7 +639,7 @@ export async function parseWordSocioEconomicFile(
   ) {
     const fullHtml = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
     const { tables, paragraphTexts } = parseHtmlDocToTables(fullHtml);
-    return buildRowsFromTableMatrix(tables, paragraphTexts, currentDataset, name);
+    return buildRowsFromTableMatrix(tables, paragraphTexts, currentDataset, name, variant);
   }
 
   // Fallback to server endpoint for legacy binary .doc (OLE2) if Firebase ID token exists
@@ -665,7 +697,8 @@ export async function parseWordSocioEconomicFile(
       matrix,
       payload.tieuDe ? [payload.tieuDe] : [],
       currentDataset,
-      name
+      name,
+      variant
     );
   }
 
@@ -676,7 +709,8 @@ export async function parseWordSocioEconomicFile(
 
 export async function exportSocioEconomicWord(
   dataset: SocioEconomicDataset,
-  mode: 'template' | 'report'
+  mode: 'template' | 'report',
+  variant: IndicatorTabVariant = 'ktxh'
 ): Promise<void> {
   const F = 'Times New Roman';
   const homNay = new Date();
@@ -836,8 +870,7 @@ export async function exportSocioEconomicWord(
   children.push(
     doan(
       chu(
-        dataset.tieuDe ||
-          `TỔNG HỢP CÁC CHỈ TIÊU PHÁT TRIỂN KINH TẾ - XÃ HỘI NĂM ${dataset.nam}`,
+        dataset.tieuDe || getDefaultIndicatorTitle(dataset.nam, variant),
         { dam: true, co: 28 }
       ),
       { can: GIUA, truoc: mode === 'report' ? 240 : 60, sau: 120 }
@@ -860,7 +893,10 @@ export async function exportSocioEconomicWord(
 
   const doc = new Document({
     creator: 'Đảng ủy xã Hướng Lập',
-    title: `Chỉ tiêu phát triển Kinh tế - Xã hội năm ${dataset.nam}`,
+    title:
+      variant === 'nq57'
+        ? `Chỉ tiêu thực hiện Nghị quyết 57-NQ/TW năm ${dataset.nam}`
+        : `Chỉ tiêu phát triển Kinh tế - Xã hội năm ${dataset.nam}`,
     styles: { default: { document: { run: { font: F, size: 24 } } } },
     sections: [
       {
@@ -890,10 +926,11 @@ export async function exportSocioEconomicWord(
   });
 
   const blob = await Packer.toBlob(doc);
+  const baseSlug = variant === 'nq57' ? 'chi-tieu-nq57' : 'chi-tieu-kinh-te-xa-hoi';
   const filename =
     mode === 'template'
-      ? `mau-chi-tieu-kinh-te-xa-hoi-${dataset.nam}.docx`
-      : `chi-tieu-kinh-te-xa-hoi-${dataset.nam}_${ngayTep(isoHomNay())}.docx`;
+      ? `mau-${baseSlug}-${dataset.nam}.docx`
+      : `${baseSlug}-${dataset.nam}_${ngayTep(isoHomNay())}.docx`;
 
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

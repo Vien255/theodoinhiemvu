@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Award,
+  Check,
+  ChevronDown,
   ClipboardList,
+  Cpu,
   Flag,
   HardDrive,
   History,
@@ -50,6 +53,7 @@ import {
   resolveAuthorizedUser,
   resolvePhoneAccess,
   saveFirestoreDriveState,
+  saveFirestoreNq57,
   saveFirestorePartyDriveState,
   saveFirestoreSocioEconomic,
   saveFirestoreTasks,
@@ -97,7 +101,9 @@ import {
   p2,
 } from './utils/missionHelpers';
 import {
+  createDefaultNq57Dataset,
   createDefaultSocioEconomicDataset,
+  normalizeNq57Dataset,
   normalizeSocioEconomicDataset,
 } from './utils/socioEconomic';
 
@@ -116,6 +122,7 @@ const VALID_TABS: TabId[] = [
   'xep-hang',
   'to-chuc-dang',
   'chi-tieu-ktxh',
+  'chi-tieu-nq57',
   'lien-ket-drive',
   'quan-tri',
   'nhat-ky',
@@ -234,6 +241,9 @@ export default function App() {
   const [socioEconomic, setSocioEconomic] = useState<SocioEconomicDataset>(() =>
     createDefaultSocioEconomicDataset()
   );
+  const [nq57, setNq57] = useState<SocioEconomicDataset>(() =>
+    createDefaultNq57Dataset()
+  );
   const [deepLinkXa, setDeepLinkXa] = useState<string | undefined>(initialHash.xa);
 
   const [selectedNguon, setSelectedNguon] = useState<string>(() => {
@@ -254,6 +264,7 @@ export default function App() {
   const [externalKetQuaDraft, setExternalKetQuaDraft] = useState<ExternalKetQuaDraft | null>(null);
   const [addTaskOpen, setAddTaskOpen] = useState(false);
   const [addTaskDecomposeMode, setAddTaskDecomposeMode] = useState(false);
+  const [openNavMenu, setOpenNavMenu] = useState<'chi-tieu' | 'he-thong' | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [todayTick, setTodayTick] = useState(() => new Date());
 
@@ -360,8 +371,73 @@ export default function App() {
     return () => clearInterval(id);
   }, []);
 
+  const indicatorsBtnRef = useRef<HTMLButtonElement>(null);
+  const systemBtnRef = useRef<HTMLButtonElement>(null);
+  const navDropdownRef = useRef<HTMLDivElement>(null);
+  const isIndicatorTabActive =
+    activeTab === 'chi-tieu-ktxh' || activeTab === 'chi-tieu-nq57';
+  const isSystemTabActive =
+    activeTab === 'lien-ket-drive' || activeTab === 'nhat-ky' || activeTab === 'quan-tri';
+
+  const positionNavDropdown = useCallback(() => {
+    const btn =
+      openNavMenu === 'chi-tieu'
+        ? indicatorsBtnRef.current
+        : openNavMenu === 'he-thong'
+          ? systemBtnRef.current
+          : null;
+    const menu = navDropdownRef.current;
+    if (!btn || !menu) return;
+    const rect = btn.getBoundingClientRect();
+    const menuWidth = menu.offsetWidth || 308;
+    const left = Math.max(12, Math.min(rect.left, window.innerWidth - menuWidth - 12));
+    menu.style.top = `${Math.round(rect.bottom + 4)}px`;
+    menu.style.left = `${Math.round(left)}px`;
+  }, [openNavMenu]);
+
+  useEffect(() => {
+    if (!openNavMenu) return;
+    positionNavDropdown();
+
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        indicatorsBtnRef.current?.contains(target) ||
+        systemBtnRef.current?.contains(target) ||
+        navDropdownRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setOpenNavMenu(null);
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        const trigger =
+          openNavMenu === 'chi-tieu' ? indicatorsBtnRef.current : systemBtnRef.current;
+        setOpenNavMenu(null);
+        trigger?.focus();
+      }
+    };
+
+    const handleReposition = () => positionNavDropdown();
+
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('resize', handleReposition);
+    window.addEventListener('scroll', handleReposition, true);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('resize', handleReposition);
+      window.removeEventListener('scroll', handleReposition, true);
+    };
+  }, [openNavMenu, positionNavDropdown]);
+
   const switchTab = useCallback((tab: TabId) => {
     setActiveTab(tab);
+    setOpenNavMenu(null);
     try {
       history.replaceState(null, '', `#${tab}`);
     } catch {
@@ -529,6 +605,10 @@ export default function App() {
       onSocioEconomic: (dataset) => {
         if (!active) return;
         setSocioEconomic(normalizeSocioEconomicDataset(dataset));
+      },
+      onNq57: (dataset) => {
+        if (!active) return;
+        setNq57(normalizeNq57Dataset(dataset));
       },
       onDrive: (drive) => {
         if (!active) return;
@@ -1913,6 +1993,23 @@ export default function App() {
     [canEditTasks, currentAdmin, taskWriter]
   );
 
+  const handleSaveNq57 = useCallback(
+    async (next: SocioEconomicDataset) => {
+      if (!canEditTasks || !currentAdmin || !taskWriter) return;
+      try {
+        const res = await saveFirestoreNq57(taskWriter, next);
+        setNq57(normalizeNq57Dataset(res.nq57));
+        if (res.luuLuc) setSavedAt(res.luuLuc);
+        setSyncError(null);
+      } catch (err) {
+        const msg = formatFirestoreSyncError(err);
+        setSyncError(msg);
+        throw new Error(msg);
+      }
+    },
+    [canEditTasks, currentAdmin, taskWriter]
+  );
+
   const handleJumpToList = useCallback(
     (overrides: Partial<ListFilters>) => {
       setFilters({
@@ -2132,55 +2229,47 @@ export default function App() {
             <span>Chỉ số tổ chức cơ sở Đảng</span>
           </button>
           <button
+            ref={indicatorsBtnRef}
             type="button"
-            className="tab"
+            className={`tab tab-menu-trigger${openNavMenu === 'chi-tieu' ? ' is-open' : ''}`}
             role="tab"
-            data-tab="chi-tieu-ktxh"
-            aria-selected={activeTab === 'chi-tieu-ktxh'}
-            onClick={() => switchTab('chi-tieu-ktxh')}
+            data-tab="chi-tieu"
+            aria-selected={isIndicatorTabActive}
+            aria-haspopup="menu"
+            aria-expanded={openNavMenu === 'chi-tieu'}
+            onClick={() =>
+              setOpenNavMenu((prev) => (prev === 'chi-tieu' ? null : 'chi-tieu'))
+            }
           >
             <TrendingUp className="tab-ico" aria-hidden="true" />
-            <span>Chỉ tiêu KT-XH</span>
-            <span className="dem num">{socioEconomic.rows.length}</span>
+            <span>
+              {activeTab === 'chi-tieu-nq57'
+                ? 'Chỉ tiêu: NQ 57'
+                : activeTab === 'chi-tieu-ktxh'
+                  ? 'Chỉ tiêu: KT-XH'
+                  : 'Chỉ tiêu'}
+            </span>
+            <span className="dem num">{socioEconomic.rows.length + nq57.rows.length}</span>
+            <ChevronDown className="tab-caret" aria-hidden="true" />
           </button>
-          {isAdmin && (
-            <button
-              type="button"
-              className="tab"
-              role="tab"
-              data-tab="lien-ket-drive"
-              aria-selected={activeTab === 'lien-ket-drive'}
-              onClick={() => switchTab('lien-ket-drive')}
-            >
+          <button
+            ref={systemBtnRef}
+            type="button"
+            className={`tab tab-menu-trigger${openNavMenu === 'he-thong' ? ' is-open' : ''}`}
+            role="tab"
+            data-tab="he-thong"
+            aria-selected={isSystemTabActive}
+            aria-haspopup="menu"
+            aria-expanded={openNavMenu === 'he-thong'}
+            onClick={() =>
+              setOpenNavMenu((prev) => (prev === 'he-thong' ? null : 'he-thong'))
+            }
+          >
+            {activeTab === 'lien-ket-drive' && isAdmin ? (
               <HardDrive className="tab-ico" aria-hidden="true" />
-              <span>Liên kết Drive</span>
-              {driveSummary || partyDriveSummary ? (
-                <span className="dem num">
-                  {(driveSummary?.matchedFiles || 0) + (partyDriveSummary?.matchedFiles || 0)}
-                </span>
-              ) : null}
-            </button>
-          )}
-          <button
-            type="button"
-            className="tab"
-            role="tab"
-            data-tab="nhat-ky"
-            aria-selected={activeTab === 'nhat-ky'}
-            onClick={() => switchTab('nhat-ky')}
-          >
-            <History className="tab-ico" aria-hidden="true" />
-            <span>Nhật ký cập nhật</span>
-          </button>
-          <button
-            type="button"
-            className="tab"
-            role="tab"
-            data-tab="quan-tri"
-            aria-selected={activeTab === 'quan-tri'}
-            onClick={() => switchTab('quan-tri')}
-          >
-            {isAdmin ? (
+            ) : activeTab === 'nhat-ky' ? (
+              <History className="tab-ico" aria-hidden="true" />
+            ) : isAdmin ? (
               <ShieldCheck className="tab-ico" aria-hidden="true" />
             ) : currentAdmin ? (
               <UserCheck className="tab-ico" aria-hidden="true" />
@@ -2188,10 +2277,164 @@ export default function App() {
               <LogIn className="tab-ico" aria-hidden="true" />
             )}
             <span>
-              {isAdmin ? 'Quản trị & Phân quyền' : currentAdmin ? 'Tài khoản' : 'Đăng nhập Gmail'}
+              {activeTab === 'lien-ket-drive' && isAdmin
+                ? 'Quản trị: Liên kết Drive'
+                : activeTab === 'nhat-ky'
+                  ? isAdmin
+                    ? 'Quản trị: Nhật ký'
+                    : 'Nhật ký cập nhật'
+                  : activeTab === 'quan-tri'
+                    ? isAdmin
+                      ? 'Quản trị & Phân quyền'
+                      : currentAdmin
+                        ? 'Tài khoản'
+                        : 'Đăng nhập Gmail'
+                    : isAdmin
+                      ? 'Quản trị hệ thống'
+                      : 'Nhật ký & Tài khoản'}
             </span>
+            <ChevronDown className="tab-caret" aria-hidden="true" />
           </button>
         </div>
+        {openNavMenu === 'chi-tieu' && (
+          <div
+            ref={navDropdownRef}
+            className="tab-dropdown"
+            role="menu"
+            aria-label="Chọn loại chỉ tiêu"
+          >
+            <button
+              type="button"
+              className={`tab-dropdown-item${activeTab === 'chi-tieu-ktxh' ? ' is-active' : ''}`}
+              role="menuitemradio"
+              aria-checked={activeTab === 'chi-tieu-ktxh'}
+              onClick={() => switchTab('chi-tieu-ktxh')}
+            >
+              <TrendingUp className="tab-dropdown-ico" aria-hidden="true" />
+              <span className="tab-dropdown-text">
+                <span className="tab-dropdown-title">Chỉ tiêu KT-XH</span>
+                <span className="tab-dropdown-sub">Chỉ tiêu phát triển Kinh tế - Xã hội</span>
+              </span>
+              <span className="tab-dropdown-meta">
+                <span className="dem num">{socioEconomic.rows.length}</span>
+                {activeTab === 'chi-tieu-ktxh' && (
+                  <Check className="tab-dropdown-check" aria-hidden="true" />
+                )}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`tab-dropdown-item${activeTab === 'chi-tieu-nq57' ? ' is-active' : ''}`}
+              role="menuitemradio"
+              aria-checked={activeTab === 'chi-tieu-nq57'}
+              onClick={() => switchTab('chi-tieu-nq57')}
+            >
+              <Cpu className="tab-dropdown-ico" aria-hidden="true" />
+              <span className="tab-dropdown-text">
+                <span className="tab-dropdown-title">Chỉ tiêu NQ 57</span>
+                <span className="tab-dropdown-sub">Chỉ tiêu thực hiện Nghị quyết 57-NQ/TW</span>
+              </span>
+              <span className="tab-dropdown-meta">
+                <span className="dem num">{nq57.rows.length}</span>
+                {activeTab === 'chi-tieu-nq57' && (
+                  <Check className="tab-dropdown-check" aria-hidden="true" />
+                )}
+              </span>
+            </button>
+          </div>
+        )}
+        {openNavMenu === 'he-thong' && (
+          <div
+            ref={navDropdownRef}
+            className="tab-dropdown"
+            role="menu"
+            aria-label="Quản trị hệ thống và nhật ký"
+          >
+            {isAdmin && (
+              <button
+                type="button"
+                className={`tab-dropdown-item${activeTab === 'lien-ket-drive' ? ' is-active' : ''}`}
+                role="menuitemradio"
+                aria-checked={activeTab === 'lien-ket-drive'}
+                onClick={() => switchTab('lien-ket-drive')}
+              >
+                <HardDrive className="tab-dropdown-ico" aria-hidden="true" />
+                <span className="tab-dropdown-text">
+                  <span className="tab-dropdown-title">Liên kết Drive</span>
+                  <span className="tab-dropdown-sub">
+                    Đồng bộ văn bản & minh chứng Google Drive
+                  </span>
+                </span>
+                <span className="tab-dropdown-meta">
+                  {driveSummary || partyDriveSummary ? (
+                    <span className="dem num">
+                      {(driveSummary?.matchedFiles || 0) + (partyDriveSummary?.matchedFiles || 0)}
+                    </span>
+                  ) : null}
+                  {activeTab === 'lien-ket-drive' && (
+                    <Check className="tab-dropdown-check" aria-hidden="true" />
+                  )}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              className={`tab-dropdown-item${activeTab === 'nhat-ky' ? ' is-active' : ''}`}
+              role="menuitemradio"
+              aria-checked={activeTab === 'nhat-ky'}
+              onClick={() => switchTab('nhat-ky')}
+            >
+              <History className="tab-dropdown-ico" aria-hidden="true" />
+              <span className="tab-dropdown-text">
+                <span className="tab-dropdown-title">Nhật ký cập nhật</span>
+                <span className="tab-dropdown-sub">
+                  Lịch sử thay đổi trạng thái và tiến độ nhiệm vụ
+                </span>
+              </span>
+              <span className="tab-dropdown-meta">
+                {activeTab === 'nhat-ky' && (
+                  <Check className="tab-dropdown-check" aria-hidden="true" />
+                )}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`tab-dropdown-item${activeTab === 'quan-tri' ? ' is-active' : ''}`}
+              role="menuitemradio"
+              aria-checked={activeTab === 'quan-tri'}
+              onClick={() => switchTab('quan-tri')}
+            >
+              {isAdmin ? (
+                <ShieldCheck className="tab-dropdown-ico" aria-hidden="true" />
+              ) : currentAdmin ? (
+                <UserCheck className="tab-dropdown-ico" aria-hidden="true" />
+              ) : (
+                <LogIn className="tab-dropdown-ico" aria-hidden="true" />
+              )}
+              <span className="tab-dropdown-text">
+                <span className="tab-dropdown-title">
+                  {isAdmin
+                    ? 'Quản trị & Phân quyền'
+                    : currentAdmin
+                      ? 'Tài khoản'
+                      : 'Đăng nhập Gmail'}
+                </span>
+                <span className="tab-dropdown-sub">
+                  {isAdmin
+                    ? 'Quản lý tài khoản và phân quyền nhập liệu'
+                    : currentAdmin
+                      ? 'Thông tin tài khoản đang sử dụng'
+                      : 'Đăng nhập bằng Gmail được cấp quyền'}
+                </span>
+              </span>
+              <span className="tab-dropdown-meta">
+                {activeTab === 'quan-tri' && (
+                  <Check className="tab-dropdown-check" aria-hidden="true" />
+                )}
+              </span>
+            </button>
+          </div>
+        )}
       </nav>
 
       <main className="wrap">
@@ -2297,10 +2540,24 @@ export default function App() {
 
         {activeTab === 'chi-tieu-ktxh' && (
           <SocioEconomicTab
+            key="ktxh"
+            variant="ktxh"
             dataset={socioEconomic}
             loaded={loaded}
             canEdit={canEditTasks}
             onSaveDataset={handleSaveSocioEconomic}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'chi-tieu-nq57' && (
+          <SocioEconomicTab
+            key="nq57"
+            variant="nq57"
+            dataset={nq57}
+            loaded={loaded}
+            canEdit={canEditTasks}
+            onSaveDataset={handleSaveNq57}
             onNotify={notify}
           />
         )}

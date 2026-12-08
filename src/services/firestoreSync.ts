@@ -25,7 +25,14 @@ import type {
   VanBanDoc,
 } from '../types/mission';
 import { DEFAULT_COMMUNE_UNIT_DEFS, PARTY_ORG_DEFS } from '../utils/missionHelpers';
-import { createDefaultSocioEconomicDataset, normalizeSocioEconomicDataset } from '../utils/socioEconomic';
+import {
+  createDefaultNq57Dataset,
+  createDefaultSocioEconomicDataset,
+  getDefaultIndicatorTitle,
+  normalizeNq57Dataset,
+  normalizeSocioEconomicDataset,
+  type IndicatorTabVariant,
+} from '../utils/socioEconomic';
 import {
   db,
   handleFirestoreError,
@@ -587,11 +594,13 @@ export interface WorkspaceDriveState {
 export async function ensureInitialWorkspaceSeed(adminUid: string): Promise<void> {
   const tasksRef = doc(db, 'workspace', 'tasks');
   const socioRef = doc(db, 'workspace', 'socioEconomic');
+  const nq57Ref = doc(db, 'workspace', 'nq57');
 
   try {
-    const [tasksSnap, socioSnap] = await Promise.all([
+    const [tasksSnap, socioSnap, nq57Snap] = await Promise.all([
       getDoc(tasksRef),
       getDoc(socioRef),
+      getDoc(nq57Ref),
     ]);
 
     if (!tasksSnap.exists()) {
@@ -618,6 +627,10 @@ export async function ensureInitialWorkspaceSeed(adminUid: string): Promise<void
 
     if (!socioSnap.exists()) {
       await saveFirestoreSocioEconomic(adminUid, createDefaultSocioEconomicDataset());
+    }
+
+    if (!nq57Snap.exists()) {
+      await saveFirestoreNq57(adminUid, createDefaultNq57Dataset());
     }
 
     await ensureViewerMirrorSync(adminUid);
@@ -670,21 +683,25 @@ export async function ensureViewerMirrorSync(adminUid: string): Promise<void> {
     const [
       wsTasksSnap,
       wsSocioSnap,
+      wsNq57Snap,
       wsDriveSnap,
       wsPartyDriveSnap,
       wsRosterSnap,
       vTasksSnap,
       vSocioSnap,
+      vNq57Snap,
       vDriveSnap,
       vPartyDriveSnap,
     ] = await Promise.all([
       getDoc(doc(db, 'workspace', 'tasks')),
       getDoc(doc(db, 'workspace', 'socioEconomic')),
+      getDoc(doc(db, 'workspace', 'nq57')),
       getDoc(doc(db, 'workspace', 'drive')),
       getDoc(doc(db, 'workspace', 'partyDrive')),
       getDoc(doc(db, 'workspace', 'roster')),
       getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks')),
       getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'socioEconomic')),
+      getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'nq57')),
       getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'drive')),
       getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'partyDrive')),
     ]);
@@ -744,6 +761,35 @@ export async function ensureViewerMirrorSync(adminUid: string): Promise<void> {
           socioPayload.tepNguon = d.tepNguon.slice(0, 200);
         }
         batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'socioEconomic'), socioPayload);
+        hasWrites = true;
+      }
+    }
+
+    if (wsNq57Snap.exists()) {
+      const d = wsNq57Snap.data();
+      const wsRows = Array.isArray(d.rows) ? d.rows : [];
+      const wsCapNhat = String(d.capNhatLuc || '').slice(0, 64);
+      const vd = vNq57Snap.exists() ? vNq57Snap.data() : null;
+      const vRows = vd && Array.isArray(vd.rows) ? vd.rows : [];
+      const nq57NeedSync =
+        !vNq57Snap.exists() ||
+        String(vd?.capNhatLuc || '') !== wsCapNhat ||
+        vRows.length !== wsRows.length ||
+        timestampSeconds(d.updatedAt) > timestampSeconds(vd?.updatedAt);
+
+      if (nq57NeedSync) {
+        const nq57Payload: Record<string, unknown> = {
+          nam: typeof d.nam === 'number' ? Math.round(d.nam) : 2027,
+          tieuDe: String(d.tieuDe || 'TỔNG HỢP CÁC CHỈ TIÊU THỰC HIỆN NGHỊ QUYẾT 57-NQ/TW').slice(0, 260),
+          capNhatLuc: (wsCapNhat || new Date().toISOString()).slice(0, 64),
+          rows: sanitizeForFirestore(wsRows.slice(0, 500)),
+          updatedByUid: adminUid,
+          updatedAt: serverTimestamp(),
+        };
+        if (typeof d.tepNguon === 'string' && d.tepNguon) {
+          nq57Payload.tepNguon = d.tepNguon.slice(0, 200);
+        }
+        batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'nq57'), nq57Payload);
         hasWrites = true;
       }
     }
@@ -932,6 +978,7 @@ export function subscribeWorkspace(
   handlers: {
     onTasks: (state: WorkspaceTasksState) => void;
     onSocioEconomic: (dataset: SocioEconomicDataset) => void;
+    onNq57?: (dataset: SocioEconomicDataset) => void;
     onDrive: (drive: WorkspaceDriveState) => void;
     onPartyDrive?: (drive: WorkspaceDriveState) => void;
     onError: (err: unknown) => void;
@@ -944,6 +991,9 @@ export function subscribeWorkspace(
   const socioDocRef = viewerKey
     ? doc(db, 'viewerSpaces', viewerKey, 'docs', 'socioEconomic')
     : doc(db, 'workspace', 'socioEconomic');
+  const nq57DocRef = viewerKey
+    ? doc(db, 'viewerSpaces', viewerKey, 'docs', 'nq57')
+    : doc(db, 'workspace', 'nq57');
   const driveDocRef = viewerKey
     ? doc(db, 'viewerSpaces', viewerKey, 'docs', 'drive')
     : doc(db, 'workspace', 'drive');
@@ -953,6 +1003,7 @@ export function subscribeWorkspace(
 
   const tasksPath = viewerKey ? `viewerSpaces/${viewerKey}/docs/tasks` : 'workspace/tasks';
   const socioPath = viewerKey ? `viewerSpaces/${viewerKey}/docs/socioEconomic` : 'workspace/socioEconomic';
+  const nq57Path = viewerKey ? `viewerSpaces/${viewerKey}/docs/nq57` : 'workspace/nq57';
   const drivePath = viewerKey ? `viewerSpaces/${viewerKey}/docs/drive` : 'workspace/drive';
   const partyDrivePath = viewerKey
     ? `viewerSpaces/${viewerKey}/docs/partyDrive`
@@ -998,6 +1049,26 @@ export function subscribeWorkspace(
       }
     }
   );
+
+  const unsubNq57 = handlers.onNq57
+    ? onSnapshot(
+        nq57DocRef,
+        (snap) => {
+          if (!snap.exists()) {
+            handlers.onNq57?.(createDefaultNq57Dataset());
+            return;
+          }
+          handlers.onNq57?.(normalizeNq57Dataset(snap.data()));
+        },
+        (error) => {
+          try {
+            handleFirestoreError(error, OperationType.GET, nq57Path);
+          } catch (wrapped) {
+            handlers.onError(wrapped);
+          }
+        }
+      )
+    : () => {};
 
   const unsubDrive = onSnapshot(
     driveDocRef,
@@ -1091,6 +1162,7 @@ export function subscribeWorkspace(
   return () => {
     unsubTasks();
     unsubSocio();
+    unsubNq57();
     unsubDrive();
     unsubPartyDrive();
   };
@@ -1145,20 +1217,20 @@ export async function saveFirestoreTasks(
   }
 }
 
-export async function saveFirestoreSocioEconomic(
+async function saveFirestoreIndicatorDoc(
+  docId: 'socioEconomic' | 'nq57',
+  variant: IndicatorTabVariant,
   writerInput: TaskWriterContext | string,
   dataset: SocioEconomicDataset
-): Promise<{ luuLuc: string; socioEconomic: SocioEconomicDataset }> {
+): Promise<{ luuLuc: string; dataset: SocioEconomicDataset }> {
   const writer = normalizeTaskWriter(writerInput);
   const luuLuc = new Date().toISOString().slice(0, 64);
-  const path = 'workspace/socioEconomic';
+  const path = `workspace/${docId}`;
   const nam =
     typeof dataset.nam === 'number' && dataset.nam >= 2020 && dataset.nam <= 2050
       ? Math.round(dataset.nam)
       : 2027;
-  const tieuDe = (
-    dataset.tieuDe || `TỔNG HỢP CÁC CHỈ TIÊU PHÁT TRIỂN KINH TẾ - XÃ HỘI NĂM ${nam}`
-  )
+  const tieuDe = (dataset.tieuDe || getDefaultIndicatorTitle(nam, variant))
     .trim()
     .slice(0, 260);
   const rows = sanitizeForFirestore(dataset.rows.slice(0, 500));
@@ -1193,14 +1265,14 @@ export async function saveFirestoreSocioEconomic(
       payload.tepNguon = dataset.tepNguon.trim().slice(0, 200);
     }
 
-    batch.set(doc(db, 'workspace', 'socioEconomic'), payload);
+    batch.set(doc(db, 'workspace', docId), payload);
     if (viewerKey) {
-      batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'socioEconomic'), payload);
+      batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', docId), payload);
     }
     await batch.commit();
     return {
       luuLuc,
-      socioEconomic: {
+      dataset: {
         nam,
         tieuDe,
         capNhatLuc: luuLuc,
@@ -1214,6 +1286,22 @@ export async function saveFirestoreSocioEconomic(
     }
     handleFirestoreError(err, OperationType.WRITE, path);
   }
+}
+
+export async function saveFirestoreSocioEconomic(
+  writerInput: TaskWriterContext | string,
+  dataset: SocioEconomicDataset
+): Promise<{ luuLuc: string; socioEconomic: SocioEconomicDataset }> {
+  const res = await saveFirestoreIndicatorDoc('socioEconomic', 'ktxh', writerInput, dataset);
+  return { luuLuc: res.luuLuc, socioEconomic: res.dataset };
+}
+
+export async function saveFirestoreNq57(
+  writerInput: TaskWriterContext | string,
+  dataset: SocioEconomicDataset
+): Promise<{ luuLuc: string; nq57: SocioEconomicDataset }> {
+  const res = await saveFirestoreIndicatorDoc('nq57', 'nq57', writerInput, dataset);
+  return { luuLuc: res.luuLuc, nq57: res.dataset };
 }
 
 export async function saveFirestoreDriveState(

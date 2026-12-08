@@ -224,6 +224,7 @@ export type TabId =
   | 'xep-hang'
   | 'to-chuc-dang'
   | 'chi-tieu-ktxh'
+  | 'chi-tieu-nq57'
   | 'lien-ket-drive'
   | 'quan-tri'
   | 'nhat-ky';

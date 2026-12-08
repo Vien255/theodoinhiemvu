@@ -485,6 +485,10 @@
       "schema": { "$ref": "#/entities/WorkspaceSocioEconomicDoc" },
       "description": "Shared socio-economic indicators table (public read-only via app link; verified Gmail admin/editor writes)"
     },
+    "/workspace/nq57": {
+      "schema": { "$ref": "#/entities/WorkspaceSocioEconomicDoc" },
+      "description": "Shared Resolution 57 (NQ 57) indicators table (public read-only via app link; verified Gmail admin/editor writes)"
+    },
     "/workspace/drive": {
       "schema": { "$ref": "#/entities/WorkspaceDriveDoc" },
       "description": "Shared Google Drive folder mapping and scan state (public read-only summary via app link; admin writes)"
@@ -520,6 +524,10 @@
     "/viewerSpaces/{viewerKey}/docs/socioEconomic": {
       "schema": { "$ref": "#/entities/WorkspaceSocioEconomicDoc" },
       "description": "Read-only socio-economic indicators mirror for authorized phone viewers"
+    },
+    "/viewerSpaces/{viewerKey}/docs/nq57": {
+      "schema": { "$ref": "#/entities/WorkspaceSocioEconomicDoc" },
+      "description": "Read-only Resolution 57 (NQ 57) indicators mirror for authorized phone viewers"
     },
     "/viewerSpaces/{viewerKey}/docs/drive": {
       "schema": { "$ref": "#/entities/WorkspaceDriveDoc" },
