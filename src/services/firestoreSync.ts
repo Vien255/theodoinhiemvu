@@ -18,6 +18,7 @@ import type {
   DriveFolderInfo,
   DriveScannedFile,
   DriveSyncSummary,
+  PublicInvestmentDataset,
   SocioEconomicDataset,
   Task,
   TaskAssignmentFileMeta,
@@ -26,10 +27,17 @@ import type {
 } from '../types/mission';
 import { DEFAULT_COMMUNE_UNIT_DEFS, PARTY_ORG_DEFS } from '../utils/missionHelpers';
 import {
+  createDefaultPublicInvestmentDataset,
+  getDefaultPublicInvestmentTitle,
+  normalizePublicInvestmentDataset,
+} from '../utils/publicInvestment';
+import {
   createDefaultNq57Dataset,
+  createDefaultPartyDevelopmentDataset,
   createDefaultSocioEconomicDataset,
   getDefaultIndicatorTitle,
   normalizeNq57Dataset,
+  normalizePartyDevelopmentDataset,
   normalizeSocioEconomicDataset,
   type IndicatorTabVariant,
 } from '../utils/socioEconomic';
@@ -595,12 +603,16 @@ export async function ensureInitialWorkspaceSeed(adminUid: string): Promise<void
   const tasksRef = doc(db, 'workspace', 'tasks');
   const socioRef = doc(db, 'workspace', 'socioEconomic');
   const nq57Ref = doc(db, 'workspace', 'nq57');
+  const partyDevRef = doc(db, 'workspace', 'partyDevelopment');
+  const publicInvRef = doc(db, 'workspace', 'publicInvestment');
 
   try {
-    const [tasksSnap, socioSnap, nq57Snap] = await Promise.all([
+    const [tasksSnap, socioSnap, nq57Snap, partyDevSnap, publicInvSnap] = await Promise.all([
       getDoc(tasksRef),
       getDoc(socioRef),
       getDoc(nq57Ref),
+      getDoc(partyDevRef),
+      getDoc(publicInvRef),
     ]);
 
     if (!tasksSnap.exists()) {
@@ -631,6 +643,14 @@ export async function ensureInitialWorkspaceSeed(adminUid: string): Promise<void
 
     if (!nq57Snap.exists()) {
       await saveFirestoreNq57(adminUid, createDefaultNq57Dataset());
+    }
+
+    if (!partyDevSnap.exists()) {
+      await saveFirestorePartyDevelopment(adminUid, createDefaultPartyDevelopmentDataset());
+    }
+
+    if (!publicInvSnap.exists()) {
+      await saveFirestorePublicInvestment(adminUid, createDefaultPublicInvestmentDataset());
     }
 
     await ensureViewerMirrorSync(adminUid);
@@ -684,24 +704,32 @@ export async function ensureViewerMirrorSync(adminUid: string): Promise<void> {
       wsTasksSnap,
       wsSocioSnap,
       wsNq57Snap,
+      wsPartyDevSnap,
+      wsPublicInvSnap,
       wsDriveSnap,
       wsPartyDriveSnap,
       wsRosterSnap,
       vTasksSnap,
       vSocioSnap,
       vNq57Snap,
+      vPartyDevSnap,
+      vPublicInvSnap,
       vDriveSnap,
       vPartyDriveSnap,
     ] = await Promise.all([
       getDoc(doc(db, 'workspace', 'tasks')),
       getDoc(doc(db, 'workspace', 'socioEconomic')),
       getDoc(doc(db, 'workspace', 'nq57')),
+      getDoc(doc(db, 'workspace', 'partyDevelopment')),
+      getDoc(doc(db, 'workspace', 'publicInvestment')),
       getDoc(doc(db, 'workspace', 'drive')),
       getDoc(doc(db, 'workspace', 'partyDrive')),
       getDoc(doc(db, 'workspace', 'roster')),
       getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'tasks')),
       getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'socioEconomic')),
       getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'nq57')),
+      getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'partyDevelopment')),
+      getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'publicInvestment')),
       getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'drive')),
       getDoc(doc(db, 'viewerSpaces', viewerKey, 'docs', 'partyDrive')),
     ]);
@@ -790,6 +818,64 @@ export async function ensureViewerMirrorSync(adminUid: string): Promise<void> {
           nq57Payload.tepNguon = d.tepNguon.slice(0, 200);
         }
         batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'nq57'), nq57Payload);
+        hasWrites = true;
+      }
+    }
+
+    if (wsPartyDevSnap.exists()) {
+      const d = wsPartyDevSnap.data();
+      const wsRows = Array.isArray(d.rows) ? d.rows : [];
+      const wsCapNhat = String(d.capNhatLuc || '').slice(0, 64);
+      const vd = vPartyDevSnap.exists() ? vPartyDevSnap.data() : null;
+      const vRows = vd && Array.isArray(vd.rows) ? vd.rows : [];
+      const partyDevNeedSync =
+        !vPartyDevSnap.exists() ||
+        String(vd?.capNhatLuc || '') !== wsCapNhat ||
+        vRows.length !== wsRows.length ||
+        timestampSeconds(d.updatedAt) > timestampSeconds(vd?.updatedAt);
+
+      if (partyDevNeedSync) {
+        const partyDevPayload: Record<string, unknown> = {
+          nam: typeof d.nam === 'number' ? Math.round(d.nam) : 2027,
+          tieuDe: String(d.tieuDe || 'TỔNG HỢP CHỈ TIÊU KẾT NẠP ĐẢNG VIÊN MỚI').slice(0, 260),
+          capNhatLuc: (wsCapNhat || new Date().toISOString()).slice(0, 64),
+          rows: sanitizeForFirestore(wsRows.slice(0, 500)),
+          updatedByUid: adminUid,
+          updatedAt: serverTimestamp(),
+        };
+        if (typeof d.tepNguon === 'string' && d.tepNguon) {
+          partyDevPayload.tepNguon = d.tepNguon.slice(0, 200);
+        }
+        batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'partyDevelopment'), partyDevPayload);
+        hasWrites = true;
+      }
+    }
+
+    if (wsPublicInvSnap.exists()) {
+      const d = wsPublicInvSnap.data();
+      const wsRows = Array.isArray(d.rows) ? d.rows : [];
+      const wsCapNhat = String(d.capNhatLuc || '').slice(0, 64);
+      const vd = vPublicInvSnap.exists() ? vPublicInvSnap.data() : null;
+      const vRows = vd && Array.isArray(vd.rows) ? vd.rows : [];
+      const publicInvNeedSync =
+        !vPublicInvSnap.exists() ||
+        String(vd?.capNhatLuc || '') !== wsCapNhat ||
+        vRows.length !== wsRows.length ||
+        timestampSeconds(d.updatedAt) > timestampSeconds(vd?.updatedAt);
+
+      if (publicInvNeedSync) {
+        const publicInvPayload: Record<string, unknown> = {
+          nam: typeof d.nam === 'number' ? Math.round(d.nam) : 2027,
+          tieuDe: String(d.tieuDe || getDefaultPublicInvestmentTitle(2027)).slice(0, 260),
+          capNhatLuc: (wsCapNhat || new Date().toISOString()).slice(0, 64),
+          rows: sanitizeForFirestore(wsRows.slice(0, 500)),
+          updatedByUid: adminUid,
+          updatedAt: serverTimestamp(),
+        };
+        if (typeof d.tepNguon === 'string' && d.tepNguon) {
+          publicInvPayload.tepNguon = d.tepNguon.slice(0, 200);
+        }
+        batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'publicInvestment'), publicInvPayload);
         hasWrites = true;
       }
     }
@@ -979,6 +1065,8 @@ export function subscribeWorkspace(
     onTasks: (state: WorkspaceTasksState) => void;
     onSocioEconomic: (dataset: SocioEconomicDataset) => void;
     onNq57?: (dataset: SocioEconomicDataset) => void;
+    onPartyDevelopment?: (dataset: SocioEconomicDataset) => void;
+    onPublicInvestment?: (dataset: PublicInvestmentDataset) => void;
     onDrive: (drive: WorkspaceDriveState) => void;
     onPartyDrive?: (drive: WorkspaceDriveState) => void;
     onError: (err: unknown) => void;
@@ -994,6 +1082,12 @@ export function subscribeWorkspace(
   const nq57DocRef = viewerKey
     ? doc(db, 'viewerSpaces', viewerKey, 'docs', 'nq57')
     : doc(db, 'workspace', 'nq57');
+  const partyDevDocRef = viewerKey
+    ? doc(db, 'viewerSpaces', viewerKey, 'docs', 'partyDevelopment')
+    : doc(db, 'workspace', 'partyDevelopment');
+  const publicInvDocRef = viewerKey
+    ? doc(db, 'viewerSpaces', viewerKey, 'docs', 'publicInvestment')
+    : doc(db, 'workspace', 'publicInvestment');
   const driveDocRef = viewerKey
     ? doc(db, 'viewerSpaces', viewerKey, 'docs', 'drive')
     : doc(db, 'workspace', 'drive');
@@ -1004,6 +1098,12 @@ export function subscribeWorkspace(
   const tasksPath = viewerKey ? `viewerSpaces/${viewerKey}/docs/tasks` : 'workspace/tasks';
   const socioPath = viewerKey ? `viewerSpaces/${viewerKey}/docs/socioEconomic` : 'workspace/socioEconomic';
   const nq57Path = viewerKey ? `viewerSpaces/${viewerKey}/docs/nq57` : 'workspace/nq57';
+  const partyDevPath = viewerKey
+    ? `viewerSpaces/${viewerKey}/docs/partyDevelopment`
+    : 'workspace/partyDevelopment';
+  const publicInvPath = viewerKey
+    ? `viewerSpaces/${viewerKey}/docs/publicInvestment`
+    : 'workspace/publicInvestment';
   const drivePath = viewerKey ? `viewerSpaces/${viewerKey}/docs/drive` : 'workspace/drive';
   const partyDrivePath = viewerKey
     ? `viewerSpaces/${viewerKey}/docs/partyDrive`
@@ -1063,6 +1163,46 @@ export function subscribeWorkspace(
         (error) => {
           try {
             handleFirestoreError(error, OperationType.GET, nq57Path);
+          } catch (wrapped) {
+            handlers.onError(wrapped);
+          }
+        }
+      )
+    : () => {};
+
+  const unsubPartyDev = handlers.onPartyDevelopment
+    ? onSnapshot(
+        partyDevDocRef,
+        (snap) => {
+          if (!snap.exists()) {
+            handlers.onPartyDevelopment?.(createDefaultPartyDevelopmentDataset());
+            return;
+          }
+          handlers.onPartyDevelopment?.(normalizePartyDevelopmentDataset(snap.data()));
+        },
+        (error) => {
+          try {
+            handleFirestoreError(error, OperationType.GET, partyDevPath);
+          } catch (wrapped) {
+            handlers.onError(wrapped);
+          }
+        }
+      )
+    : () => {};
+
+  const unsubPublicInv = handlers.onPublicInvestment
+    ? onSnapshot(
+        publicInvDocRef,
+        (snap) => {
+          if (!snap.exists()) {
+            handlers.onPublicInvestment?.(createDefaultPublicInvestmentDataset());
+            return;
+          }
+          handlers.onPublicInvestment?.(normalizePublicInvestmentDataset(snap.data()));
+        },
+        (error) => {
+          try {
+            handleFirestoreError(error, OperationType.GET, publicInvPath);
           } catch (wrapped) {
             handlers.onError(wrapped);
           }
@@ -1163,6 +1303,8 @@ export function subscribeWorkspace(
     unsubTasks();
     unsubSocio();
     unsubNq57();
+    unsubPartyDev();
+    unsubPublicInv();
     unsubDrive();
     unsubPartyDrive();
   };
@@ -1218,7 +1360,7 @@ export async function saveFirestoreTasks(
 }
 
 async function saveFirestoreIndicatorDoc(
-  docId: 'socioEconomic' | 'nq57',
+  docId: 'socioEconomic' | 'nq57' | 'partyDevelopment',
   variant: IndicatorTabVariant,
   writerInput: TaskWriterContext | string,
   dataset: SocioEconomicDataset
@@ -1302,6 +1444,83 @@ export async function saveFirestoreNq57(
 ): Promise<{ luuLuc: string; nq57: SocioEconomicDataset }> {
   const res = await saveFirestoreIndicatorDoc('nq57', 'nq57', writerInput, dataset);
   return { luuLuc: res.luuLuc, nq57: res.dataset };
+}
+
+export async function saveFirestorePartyDevelopment(
+  writerInput: TaskWriterContext | string,
+  dataset: SocioEconomicDataset
+): Promise<{ luuLuc: string; partyDevelopment: SocioEconomicDataset }> {
+  const res = await saveFirestoreIndicatorDoc('partyDevelopment', 'dangvien', writerInput, dataset);
+  return { luuLuc: res.luuLuc, partyDevelopment: res.dataset };
+}
+
+export async function saveFirestorePublicInvestment(
+  writerInput: TaskWriterContext | string,
+  dataset: PublicInvestmentDataset
+): Promise<{ luuLuc: string; publicInvestment: PublicInvestmentDataset }> {
+  const writer = normalizeTaskWriter(writerInput);
+  const luuLuc = new Date().toISOString().slice(0, 64);
+  const path = 'workspace/publicInvestment';
+  const nam =
+    typeof dataset.nam === 'number' && dataset.nam >= 2020 && dataset.nam <= 2050
+      ? Math.round(dataset.nam)
+      : 2027;
+  const tieuDe = (dataset.tieuDe || getDefaultPublicInvestmentTitle(nam))
+    .trim()
+    .slice(0, 260);
+  const rows = sanitizeForFirestore(dataset.rows.slice(0, 500));
+  try {
+    const batch = writeBatch(db);
+    let viewerKey: string | null = writer.viewerKey || null;
+    let actorRefId = writer.uid;
+
+    if (writer.authMethod === 'phone') {
+      if (!writer.editorKey || !viewerKey) {
+        throw new Error('Số điện thoại này chưa được phân quyền nhập dữ liệu.');
+      }
+      const proofId = generateProofId();
+      actorRefId = proofId;
+      batch.set(doc(db, 'editorSpaces', writer.editorKey, 'activity', proofId), {
+        proofId,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      viewerKey = await getOrEnsureViewerKey(writer.uid);
+    }
+
+    const payload: Record<string, unknown> = {
+      nam,
+      tieuDe,
+      capNhatLuc: luuLuc,
+      rows,
+      updatedByUid: actorRefId,
+      updatedAt: serverTimestamp(),
+    };
+    if (dataset.tepNguon && dataset.tepNguon.trim()) {
+      payload.tepNguon = dataset.tepNguon.trim().slice(0, 200);
+    }
+
+    batch.set(doc(db, 'workspace', 'publicInvestment'), payload);
+    if (viewerKey) {
+      batch.set(doc(db, 'viewerSpaces', viewerKey, 'docs', 'publicInvestment'), payload);
+    }
+    await batch.commit();
+    return {
+      luuLuc,
+      publicInvestment: {
+        nam,
+        tieuDe,
+        capNhatLuc: luuLuc,
+        ...(dataset.tepNguon ? { tepNguon: dataset.tepNguon.trim().slice(0, 200) } : {}),
+        rows,
+      },
+    };
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('chưa được phân quyền')) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
 }
 
 export async function saveFirestoreDriveState(

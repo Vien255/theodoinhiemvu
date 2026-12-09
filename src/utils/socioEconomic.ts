@@ -19,18 +19,22 @@ import {
 import JSZip from 'jszip';
 import type { SocioEconomicDataset, SocioEconomicIndicator } from '../types/mission';
 import { getFirebaseIdToken } from '../services/firebaseAuth';
-import { boDau, isoHomNay, ngayTep, p2 } from './missionHelpers';
+import { boDau, isoHomNay, ngayTep, p2, PARTY_ORG_NAMES } from './missionHelpers';
 
 export const DEFAULT_SOCIO_ECONOMIC_YEAR = 2027;
-export type IndicatorTabVariant = 'ktxh' | 'nq57';
+export type IndicatorTabVariant = 'ktxh' | 'nq57' | 'dangvien';
 
 export function getDefaultIndicatorTitle(
   nam = DEFAULT_SOCIO_ECONOMIC_YEAR,
   variant: IndicatorTabVariant = 'ktxh'
 ): string {
-  return variant === 'nq57'
-    ? `TỔNG HỢP CÁC CHỈ TIÊU THỰC HIỆN NGHỊ QUYẾT 57-NQ/TW NĂM ${nam}`
-    : `TỔNG HỢP CÁC CHỈ TIÊU PHÁT TRIỂN KINH TẾ - XÃ HỘI NĂM ${nam}`;
+  if (variant === 'nq57') {
+    return `TỔNG HỢP CÁC CHỈ TIÊU THỰC HIỆN NGHỊ QUYẾT 57-NQ/TW NĂM ${nam}`;
+  }
+  if (variant === 'dangvien') {
+    return `TỔNG HỢP CHỈ TIÊU KẾT NẠP ĐẢNG VIÊN MỚI NĂM ${nam}`;
+  }
+  return `TỔNG HỢP CÁC CHỈ TIÊU PHÁT TRIỂN KINH TẾ - XÃ HỘI NĂM ${nam}`;
 }
 
 const TEMPLATE_INDICATORS: Array<{ stt: string; chiTieu: string }> = [
@@ -104,6 +108,38 @@ export function createDefaultNq57Dataset(
   return createDefaultSocioEconomicDataset(nam, 'nq57');
 }
 
+export function createDefaultPartyDevelopmentDataset(
+  nam = DEFAULT_SOCIO_ECONOMIC_YEAR
+): SocioEconomicDataset {
+  return createDefaultSocioEconomicDataset(nam, 'dangvien');
+}
+
+export function buildPartyOrgStarterRows(): SocioEconomicIndicator[] {
+  const rows: SocioEconomicIndicator[] = [
+    {
+      id: `dangvien-starter-total-${Date.now()}`,
+      stt: '1',
+      chiTieu: 'Tổng số Đảng viên mới kết nạp toàn Đảng bộ xã',
+      chiTieuKeHoach: '',
+      chiTieuHoanThanh: '',
+      tyLeDat: '',
+      ghiChu: '',
+    },
+  ];
+  PARTY_ORG_NAMES.forEach((name, idx) => {
+    rows.push({
+      id: `dangvien-starter-${idx + 1}-${Date.now()}`,
+      stt: String(idx + 2),
+      chiTieu: name,
+      chiTieuKeHoach: '',
+      chiTieuHoanThanh: '',
+      tyLeDat: '',
+      ghiChu: '',
+    });
+  });
+  return rows;
+}
+
 export function normalizeSocioEconomicDataset(
   raw: unknown,
   variant: IndicatorTabVariant = 'ktxh'
@@ -149,6 +185,10 @@ export function normalizeSocioEconomicDataset(
 
 export function normalizeNq57Dataset(raw: unknown): SocioEconomicDataset {
   return normalizeSocioEconomicDataset(raw, 'nq57');
+}
+
+export function normalizePartyDevelopmentDataset(raw: unknown): SocioEconomicDataset {
+  return normalizeSocioEconomicDataset(raw, 'dangvien');
 }
 
 /**
@@ -233,8 +273,13 @@ function isHeaderRow(cells: string[]): boolean {
   const joined = boDau(cells.join(' '));
   return (
     (joined.includes('stt') || joined.includes('tt')) &&
-    joined.includes('chi tieu') &&
-    (joined.includes('ty le') || joined.includes('hoan thanh') || joined.includes('ghi chu'))
+    (joined.includes('chi tieu') ||
+      joined.includes('to chuc dang') ||
+      joined.includes('chi bo')) &&
+    (joined.includes('ty le') ||
+      joined.includes('hoan thanh') ||
+      joined.includes('ket nap') ||
+      joined.includes('ghi chu'))
   );
 }
 
@@ -270,7 +315,8 @@ function detectColumnMap(headerRow: string[]): ColumnMap {
       norm.includes('hoan thanh') ||
       norm.includes('thuc hien') ||
       norm.includes('ket qua') ||
-      norm.includes('uoc dat')
+      norm.includes('uoc dat') ||
+      norm.includes('da ket nap')
     ) {
       map.chiTieuHoanThanh = idx;
     } else if (
@@ -280,7 +326,12 @@ function detectColumnMap(headerRow: string[]): ColumnMap {
       norm.includes('giao')
     ) {
       map.chiTieuKeHoach = idx;
-    } else if (norm.includes('chi tieu') || norm.includes('noi dung')) {
+    } else if (
+      norm.includes('chi tieu') ||
+      norm.includes('noi dung') ||
+      norm.includes('to chuc dang') ||
+      norm.includes('chi bo')
+    ) {
       map.chiTieu = idx;
     }
   });
@@ -324,15 +375,18 @@ function buildRowsFromTableMatrix(
     throw new Error(
       variant === 'nq57'
         ? 'Không tìm thấy bảng chỉ tiêu Nghị quyết 57 hợp lệ trong tệp Word.'
-        : 'Không tìm thấy bảng chỉ tiêu kinh tế - xã hội hợp lệ trong tệp Word.'
+        : variant === 'dangvien'
+          ? 'Không tìm thấy bảng chỉ tiêu kết nạp Đảng viên mới hợp lệ trong tệp Word.'
+          : 'Không tìm thấy bảng chỉ tiêu kinh tế - xã hội hợp lệ trong tệp Word.'
     );
   }
 
   let headerIdx = bestTable.findIndex((r) => isHeaderRow(r));
   if (headerIdx === -1) {
-    headerIdx = bestTable.findIndex((r) =>
-      boDau(r.join(' ')).includes('chi tieu')
-    );
+    headerIdx = bestTable.findIndex((r) => {
+      const joined = boDau(r.join(' '));
+      return joined.includes('chi tieu') || joined.includes('to chuc dang');
+    });
   }
   const headerRow = headerIdx >= 0 ? bestTable[headerIdx] : [];
   const colMap = detectColumnMap(headerRow);
@@ -343,9 +397,13 @@ function buildRowsFromTableMatrix(
 
   const detectedTitleRaw = paragraphTexts.find((p) => {
     const norm = boDau(p);
-    return variant === 'nq57'
-      ? norm.includes('chi tieu') || norm.includes('nghi quyet 57') || norm.includes('nq 57')
-      : norm.includes('chi tieu');
+    if (variant === 'nq57') {
+      return norm.includes('chi tieu') || norm.includes('nghi quyet 57') || norm.includes('nq 57');
+    }
+    if (variant === 'dangvien') {
+      return norm.includes('chi tieu') || norm.includes('dang vien') || norm.includes('ket nap');
+    }
+    return norm.includes('chi tieu');
   });
   const tieuDe =
     detectedTitleRaw && detectedTitleRaw.length >= 12
@@ -604,7 +662,13 @@ export async function parseWordSocioEconomicFile(
   totalParsed: number;
   warnings: string[];
 }> {
-  const name = file.name || (variant === 'nq57' ? 'mau-chi-tieu-nq57.docx' : 'mau-chi-tieu.docx');
+  const name =
+    file.name ||
+    (variant === 'nq57'
+      ? 'mau-chi-tieu-nq57.docx'
+      : variant === 'dangvien'
+        ? 'mau-chi-tieu-ket-nap-dang-vien.docx'
+        : 'mau-chi-tieu.docx');
   const ext = name.split('.').pop()?.toLowerCase() || '';
   const buf = await file.arrayBuffer();
   const bytes = new Uint8Array(buf);
@@ -896,7 +960,9 @@ export async function exportSocioEconomicWord(
     title:
       variant === 'nq57'
         ? `Chỉ tiêu thực hiện Nghị quyết 57-NQ/TW năm ${dataset.nam}`
-        : `Chỉ tiêu phát triển Kinh tế - Xã hội năm ${dataset.nam}`,
+        : variant === 'dangvien'
+          ? `Chỉ tiêu Kết nạp Đảng viên mới năm ${dataset.nam}`
+          : `Chỉ tiêu phát triển Kinh tế - Xã hội năm ${dataset.nam}`,
     styles: { default: { document: { run: { font: F, size: 24 } } } },
     sections: [
       {
@@ -926,7 +992,12 @@ export async function exportSocioEconomicWord(
   });
 
   const blob = await Packer.toBlob(doc);
-  const baseSlug = variant === 'nq57' ? 'chi-tieu-nq57' : 'chi-tieu-kinh-te-xa-hoi';
+  const baseSlug =
+    variant === 'nq57'
+      ? 'chi-tieu-nq57'
+      : variant === 'dangvien'
+        ? 'chi-tieu-ket-nap-dang-vien'
+        : 'chi-tieu-kinh-te-xa-hoi';
   const filename =
     mode === 'template'
       ? `mau-${baseSlug}-${dataset.nam}.docx`

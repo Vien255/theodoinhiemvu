@@ -29,6 +29,7 @@ interface CommuneRankingTabProps {
   isSyncingDrive?: boolean;
   onSyncDriveNow?: () => void;
   onConnectDrive?: () => void;
+  onOpenDriveConfig?: () => void;
   discoveredFolders?: DriveFolderInfo[];
   customOverrides?: Record<string, string>;
   onChangeUnitOverride?: (unitName: string, folderId: string) => void;
@@ -77,6 +78,7 @@ export function CommuneRankingTab({
   isSyncingDrive = false,
   onSyncDriveNow,
   onConnectDrive,
+  onOpenDriveConfig,
   discoveredFolders = [],
   customOverrides = {},
   onChangeUnitOverride,
@@ -186,7 +188,7 @@ export function CommuneRankingTab({
         {discoveredFolders.length > 0 && (
           <select
             aria-label={`Chọn thư mục Drive cho ${unitName}`}
-            value={discoveredFolders.some((f) => f.id === currentFolderId) ? currentFolderId : ''}
+            value={currentFolderId}
             onChange={(e) => {
               const nextId = e.target.value;
               onChangeUnitOverride(unitName, nextId);
@@ -198,6 +200,9 @@ export function CommuneRankingTab({
             style={{ fontSize: '12.5px' }}
           >
             <option value="">-- Tự động khớp theo tên thư mục --</option>
+            {currentFolderId && !discoveredFolders.some((f) => f.id === currentFolderId) ? (
+              <option value={currentFolderId}>{mp?.folderName || unitName}</option>
+            ) : null}
             {discoveredFolders.map((f) => (
               <option key={f.id} value={f.id}>
                 {f.name}
@@ -605,6 +610,15 @@ export function CommuneRankingTab({
                 onClick={onSyncDriveNow}
               >
                 {isSyncingDrive ? 'Đang đồng bộ…' : 'Đồng bộ Drive'}
+              </button>
+            ) : null}
+            {canManageDrive && onOpenDriveConfig ? (
+              <button
+                type="button"
+                className="btn nho"
+                onClick={onOpenDriveConfig}
+              >
+                Quản lý liên kết Drive
               </button>
             ) : null}
             <span className="chuthich" id="xh-moc">

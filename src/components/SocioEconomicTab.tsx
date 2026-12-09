@@ -3,6 +3,7 @@ import { FileDown, FileUp, Plus, Save, Trash2, X } from 'lucide-react';
 import type { SocioEconomicDataset, SocioEconomicIndicator } from '../types/mission';
 import { boDau, gioVN } from '../utils/missionHelpers';
 import {
+  buildPartyOrgStarterRows,
   computeRateFromValues,
   exportSocioEconomicWord,
   getDefaultIndicatorTitle,
@@ -32,8 +33,13 @@ export function SocioEconomicTab({
   onNotify,
 }: SocioEconomicTabProps) {
   const isNq57 = variant === 'nq57';
-  const topicLabel = isNq57 ? 'Nghị quyết 57' : 'kinh tế - xã hội';
-  const shortLabel = isNq57 ? 'NQ 57' : 'KT-XH';
+  const isDangVien = variant === 'dangvien';
+  const topicLabel = isNq57
+    ? 'Nghị quyết 57'
+    : isDangVien
+      ? 'kết nạp Đảng viên mới'
+      : 'kinh tế - xã hội';
+  const shortLabel = isNq57 ? 'NQ 57' : isDangVien ? 'Kết nạp Đảng viên' : 'KT-XH';
   const [draft, setDraft] = useState<SocioEconomicDataset>(dataset);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -367,13 +373,24 @@ export function SocioEconomicTab({
   }, [draft.capNhatLuc]);
 
   return (
-    <section id={isNq57 ? 'tab-chi-tieu-nq57' : 'tab-chi-tieu-ktxh'} className="tq">
+    <section
+      id={
+        isNq57
+          ? 'tab-chi-tieu-nq57'
+          : isDangVien
+            ? 'tab-chi-tieu-dang-vien'
+            : 'tab-chi-tieu-ktxh'
+      }
+      className="tq"
+    >
       <div className="tq-dau">
         <div style={{ minWidth: 0 }}>
           <h2 className="tq-h">
             {isNq57
               ? 'Chỉ tiêu thực hiện Nghị quyết 57-NQ/TW'
-              : 'Chỉ tiêu phát triển Kinh tế - Xã hội'}
+              : isDangVien
+                ? 'Chỉ tiêu Kết nạp Đảng viên mới'
+                : 'Chỉ tiêu phát triển Kinh tế - Xã hội'}
           </h2>
           <p className="tq-phu">
             {!loaded
@@ -534,7 +551,9 @@ export function SocioEconomicTab({
                   placeholder={
                     isNq57
                       ? 'Ví dụ: Tỷ lệ dịch vụ công trực tuyến toàn trình, Tỷ lệ hồ sơ xử lý qua môi trường số…'
-                      : 'Ví dụ: Tổng thu ngân sách trên địa bàn, Tỷ lệ hộ nghèo giảm…'
+                      : isDangVien
+                        ? 'Ví dụ: Tổng số Đảng viên mới kết nạp toàn Đảng bộ, Chi bộ Thôn A Xóc - Cha Lỳ…'
+                        : 'Ví dụ: Tổng thu ngân sách trên địa bàn, Tỷ lệ hộ nghèo giảm…'
                   }
                   onChange={(e) => {
                     setNewChiTieu(e.target.value);
@@ -547,7 +566,7 @@ export function SocioEconomicTab({
                 <input
                   type="text"
                   value={newKeHoach}
-                  placeholder="Ví dụ: 95%"
+                  placeholder={isDangVien ? 'Ví dụ: 15 đảng viên' : 'Ví dụ: 95%'}
                   onChange={(e) => handleNewValueChange('kehoach', e.target.value)}
                 />
               </label>
@@ -556,7 +575,7 @@ export function SocioEconomicTab({
                 <input
                   type="text"
                   value={newHoanThanh}
-                  placeholder="Ví dụ: 96,5%"
+                  placeholder={isDangVien ? 'Ví dụ: 12 đảng viên' : 'Ví dụ: 96,5%'}
                   onChange={(e) => handleNewValueChange('hoanthanh', e.target.value)}
                 />
               </label>
@@ -589,6 +608,26 @@ export function SocioEconomicTab({
                 <Plus size={14} aria-hidden="true" />
                 <span>{saving ? 'Đang lưu…' : 'Thêm vào bảng & Lưu'}</span>
               </button>
+              {isDangVien && draft.rows.length === 0 && (
+                <button
+                  type="button"
+                  className="btn nho"
+                  disabled={saving}
+                  onClick={() => {
+                    const starter = buildPartyOrgStarterRows();
+                    setDraft((prev) => ({
+                      ...prev,
+                      rows: starter,
+                    }));
+                    setDirty(true);
+                    onNotify(
+                      'Đã tạo danh sách mẫu theo 18 tổ chức cơ sở Đảng. Hãy nhập số liệu và bấm "Lưu thay đổi".'
+                    );
+                  }}
+                >
+                  Tạo mẫu theo 18 tổ chức Đảng
+                </button>
+              )}
               {addFormOpen && draft.rows.length > 0 && (
                 <button
                   type="button"

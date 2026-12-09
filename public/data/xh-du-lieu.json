@@ -195,6 +195,36 @@
       "qh_ngay": 0,
       "tre_ngay": 0,
       "xep_loai": ""
+    },
+    {
+      "hang": 14,
+      "xa": "Trạm Y tế",
+      "loai": "Y tế - Lực lượng vũ trang",
+      "giao": 0,
+      "ht": 0,
+      "ht_tre": 0,
+      "dth": 0,
+      "qh": 0,
+      "tl": 0,
+      "diem": 0,
+      "qh_ngay": 0,
+      "tre_ngay": 0,
+      "xep_loai": ""
+    },
+    {
+      "hang": 15,
+      "xa": "Công an xã",
+      "loai": "Y tế - Lực lượng vũ trang",
+      "giao": 0,
+      "ht": 0,
+      "ht_tre": 0,
+      "dth": 0,
+      "qh": 0,
+      "tl": 0,
+      "diem": 0,
+      "qh_ngay": 0,
+      "tre_ngay": 0,
+      "xep_loai": ""
     }
   ],
   "nv": {},
@@ -211,6 +241,8 @@
     "Hội Nông dân": { "ht": [], "tre": [], "dth": [], "qh": [] },
     "Văn phòng Đảng ủy": { "ht": [], "tre": [], "dth": [], "qh": [] },
     "Ban Xây dựng Đảng": { "ht": [], "tre": [], "dth": [], "qh": [] },
-    "Ủy ban kiểm tra Đảng ủy": { "ht": [], "tre": [], "dth": [], "qh": [] }
+    "Ủy ban kiểm tra Đảng ủy": { "ht": [], "tre": [], "dth": [], "qh": [] },
+    "Trạm Y tế": { "ht": [], "tre": [], "dth": [], "qh": [] },
+    "Công an xã": { "ht": [], "tre": [], "dth": [], "qh": [] }
   }
 }

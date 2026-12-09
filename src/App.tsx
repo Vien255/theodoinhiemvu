@@ -9,11 +9,13 @@ import {
   Flag,
   HardDrive,
   History,
+  Landmark,
   LayoutDashboard,
   LogIn,
   ShieldCheck,
   TrendingUp,
   UserCheck,
+  UserPlus,
 } from 'lucide-react';
 import { AddTaskModal } from './components/AddTaskModal';
 import { AdminTab } from './components/AdminTab';
@@ -26,6 +28,7 @@ import { CommuneRankingTab } from './components/CommuneRankingTab';
 import { DriveSyncTab } from './components/DriveSyncTab';
 import { FloatingTooltip } from './components/FloatingTooltip';
 import { OverviewTab } from './components/OverviewTab';
+import { PublicInvestmentTab } from './components/PublicInvestmentTab';
 import { SocioEconomicTab } from './components/SocioEconomicTab';
 import {
   TaskDetailModal,
@@ -54,7 +57,9 @@ import {
   resolvePhoneAccess,
   saveFirestoreDriveState,
   saveFirestoreNq57,
+  saveFirestorePartyDevelopment,
   saveFirestorePartyDriveState,
+  saveFirestorePublicInvestment,
   saveFirestoreSocioEconomic,
   saveFirestoreTasks,
   subscribePhoneAccessStatus,
@@ -84,6 +89,7 @@ import type {
   DriveScannedFile,
   DriveSyncSummary,
   ListFilters,
+  PublicInvestmentDataset,
   SocioEconomicDataset,
   TabId,
   Task,
@@ -101,9 +107,15 @@ import {
   p2,
 } from './utils/missionHelpers';
 import {
+  createDefaultPublicInvestmentDataset,
+  normalizePublicInvestmentDataset,
+} from './utils/publicInvestment';
+import {
   createDefaultNq57Dataset,
+  createDefaultPartyDevelopmentDataset,
   createDefaultSocioEconomicDataset,
   normalizeNq57Dataset,
+  normalizePartyDevelopmentDataset,
   normalizeSocioEconomicDataset,
 } from './utils/socioEconomic';
 
@@ -123,6 +135,8 @@ const VALID_TABS: TabId[] = [
   'to-chuc-dang',
   'chi-tieu-ktxh',
   'chi-tieu-nq57',
+  'chi-tieu-dang-vien',
+  'theo-doi-dau-tu-cong',
   'lien-ket-drive',
   'quan-tri',
   'nhat-ky',
@@ -243,6 +257,12 @@ export default function App() {
   );
   const [nq57, setNq57] = useState<SocioEconomicDataset>(() =>
     createDefaultNq57Dataset()
+  );
+  const [partyDevelopment, setPartyDevelopment] = useState<SocioEconomicDataset>(() =>
+    createDefaultPartyDevelopmentDataset()
+  );
+  const [publicInvestment, setPublicInvestment] = useState<PublicInvestmentDataset>(() =>
+    createDefaultPublicInvestmentDataset()
   );
   const [deepLinkXa, setDeepLinkXa] = useState<string | undefined>(initialHash.xa);
 
@@ -375,7 +395,10 @@ export default function App() {
   const systemBtnRef = useRef<HTMLButtonElement>(null);
   const navDropdownRef = useRef<HTMLDivElement>(null);
   const isIndicatorTabActive =
-    activeTab === 'chi-tieu-ktxh' || activeTab === 'chi-tieu-nq57';
+    activeTab === 'chi-tieu-ktxh' ||
+    activeTab === 'chi-tieu-nq57' ||
+    activeTab === 'chi-tieu-dang-vien' ||
+    activeTab === 'theo-doi-dau-tu-cong';
   const isSystemTabActive =
     activeTab === 'lien-ket-drive' || activeTab === 'nhat-ky' || activeTab === 'quan-tri';
 
@@ -609,6 +632,14 @@ export default function App() {
       onNq57: (dataset) => {
         if (!active) return;
         setNq57(normalizeNq57Dataset(dataset));
+      },
+      onPartyDevelopment: (dataset) => {
+        if (!active) return;
+        setPartyDevelopment(normalizePartyDevelopmentDataset(dataset));
+      },
+      onPublicInvestment: (dataset) => {
+        if (!active) return;
+        setPublicInvestment(normalizePublicInvestmentDataset(dataset));
       },
       onDrive: (drive) => {
         if (!active) return;
@@ -1502,6 +1533,11 @@ export default function App() {
           .then((savedIso) => {
             if (savedIso) setSavedAt(savedIso);
             setSyncError(null);
+            notify(
+              folderId
+                ? `Đã lưu liên kết Drive cho ${unitName}.`
+                : `Đã gỡ liên kết Drive của ${unitName}.`
+            );
           })
           .catch((err) => {
             const msg = formatFirestoreSyncError(err);
@@ -2010,6 +2046,40 @@ export default function App() {
     [canEditTasks, currentAdmin, taskWriter]
   );
 
+  const handleSavePartyDevelopment = useCallback(
+    async (next: SocioEconomicDataset) => {
+      if (!canEditTasks || !currentAdmin || !taskWriter) return;
+      try {
+        const res = await saveFirestorePartyDevelopment(taskWriter, next);
+        setPartyDevelopment(normalizePartyDevelopmentDataset(res.partyDevelopment));
+        if (res.luuLuc) setSavedAt(res.luuLuc);
+        setSyncError(null);
+      } catch (err) {
+        const msg = formatFirestoreSyncError(err);
+        setSyncError(msg);
+        throw new Error(msg);
+      }
+    },
+    [canEditTasks, currentAdmin, taskWriter]
+  );
+
+  const handleSavePublicInvestment = useCallback(
+    async (next: PublicInvestmentDataset) => {
+      if (!canEditTasks || !currentAdmin || !taskWriter) return;
+      try {
+        const res = await saveFirestorePublicInvestment(taskWriter, next);
+        setPublicInvestment(normalizePublicInvestmentDataset(res.publicInvestment));
+        if (res.luuLuc) setSavedAt(res.luuLuc);
+        setSyncError(null);
+      } catch (err) {
+        const msg = formatFirestoreSyncError(err);
+        setSyncError(msg);
+        throw new Error(msg);
+      }
+    },
+    [canEditTasks, currentAdmin, taskWriter]
+  );
+
   const handleJumpToList = useCallback(
     (overrides: Partial<ListFilters>) => {
       setFilters({
@@ -2241,15 +2311,32 @@ export default function App() {
               setOpenNavMenu((prev) => (prev === 'chi-tieu' ? null : 'chi-tieu'))
             }
           >
-            <TrendingUp className="tab-ico" aria-hidden="true" />
+            {activeTab === 'theo-doi-dau-tu-cong' ? (
+              <Landmark className="tab-ico" aria-hidden="true" />
+            ) : activeTab === 'chi-tieu-dang-vien' ? (
+              <UserPlus className="tab-ico" aria-hidden="true" />
+            ) : activeTab === 'chi-tieu-nq57' ? (
+              <Cpu className="tab-ico" aria-hidden="true" />
+            ) : (
+              <TrendingUp className="tab-ico" aria-hidden="true" />
+            )}
             <span>
-              {activeTab === 'chi-tieu-nq57'
-                ? 'Chỉ tiêu: NQ 57'
-                : activeTab === 'chi-tieu-ktxh'
-                  ? 'Chỉ tiêu: KT-XH'
-                  : 'Chỉ tiêu'}
+              {activeTab === 'theo-doi-dau-tu-cong'
+                ? 'Chỉ tiêu: Đầu tư công'
+                : activeTab === 'chi-tieu-dang-vien'
+                  ? 'Chỉ tiêu: Kết nạp Đảng viên'
+                  : activeTab === 'chi-tieu-nq57'
+                    ? 'Chỉ tiêu: NQ 57'
+                    : activeTab === 'chi-tieu-ktxh'
+                      ? 'Chỉ tiêu: KT-XH'
+                      : 'Chỉ tiêu'}
             </span>
-            <span className="dem num">{socioEconomic.rows.length + nq57.rows.length}</span>
+            <span className="dem num">
+              {socioEconomic.rows.length +
+                nq57.rows.length +
+                partyDevelopment.rows.length +
+                publicInvestment.rows.length}
+            </span>
             <ChevronDown className="tab-caret" aria-hidden="true" />
           </button>
           <button
@@ -2337,6 +2424,46 @@ export default function App() {
               <span className="tab-dropdown-meta">
                 <span className="dem num">{nq57.rows.length}</span>
                 {activeTab === 'chi-tieu-nq57' && (
+                  <Check className="tab-dropdown-check" aria-hidden="true" />
+                )}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`tab-dropdown-item${activeTab === 'chi-tieu-dang-vien' ? ' is-active' : ''}`}
+              role="menuitemradio"
+              aria-checked={activeTab === 'chi-tieu-dang-vien'}
+              onClick={() => switchTab('chi-tieu-dang-vien')}
+            >
+              <UserPlus className="tab-dropdown-ico" aria-hidden="true" />
+              <span className="tab-dropdown-text">
+                <span className="tab-dropdown-title">Chỉ tiêu Kết nạp Đảng viên mới</span>
+                <span className="tab-dropdown-sub">
+                  Theo dõi chỉ tiêu phát triển Đảng viên mới theo năm & chi bộ
+                </span>
+              </span>
+              <span className="tab-dropdown-meta">
+                <span className="dem num">{partyDevelopment.rows.length}</span>
+                {activeTab === 'chi-tieu-dang-vien' && (
+                  <Check className="tab-dropdown-check" aria-hidden="true" />
+                )}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`tab-dropdown-item${activeTab === 'theo-doi-dau-tu-cong' ? ' is-active' : ''}`}
+              role="menuitemradio"
+              aria-checked={activeTab === 'theo-doi-dau-tu-cong'}
+              onClick={() => switchTab('theo-doi-dau-tu-cong')}
+            >
+              <Landmark className="tab-dropdown-ico" aria-hidden="true" />
+              <span className="tab-dropdown-text">
+                <span className="tab-dropdown-title">Theo dõi đầu tư công</span>
+                <span className="tab-dropdown-sub">Tiến độ dự án và giải ngân vốn đầu tư công</span>
+              </span>
+              <span className="tab-dropdown-meta">
+                <span className="dem num">{publicInvestment.rows.length}</span>
+                {activeTab === 'theo-doi-dau-tu-cong' && (
                   <Check className="tab-dropdown-check" aria-hidden="true" />
                 )}
               </span>
@@ -2506,6 +2633,10 @@ export default function App() {
             isSyncingDrive={isSyncingDrive}
             onSyncDriveNow={() => void runDriveSync(undefined, false)}
             onConnectDrive={() => void handleGoogleSignInForScope('commune')}
+            onOpenDriveConfig={() => {
+              setDriveScope('commune');
+              switchTab('lien-ket-drive');
+            }}
             discoveredFolders={discoveredFolders}
             customOverrides={customOverrides}
             onChangeUnitOverride={handleChangeUnitOverride}
@@ -2532,6 +2663,10 @@ export default function App() {
             isSyncingDrive={isSyncingPartyDrive}
             onSyncDriveNow={() => void runPartyDriveSync(undefined, false)}
             onConnectDrive={() => void handleGoogleSignInForScope('party')}
+            onOpenDriveConfig={() => {
+              setDriveScope('party');
+              switchTab('lien-ket-drive');
+            }}
             discoveredFolders={partyDiscoveredFolders}
             customOverrides={partyCustomOverrides}
             onChangeUnitOverride={handleChangePartyUnitOverride}
@@ -2558,6 +2693,28 @@ export default function App() {
             loaded={loaded}
             canEdit={canEditTasks}
             onSaveDataset={handleSaveNq57}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'chi-tieu-dang-vien' && (
+          <SocioEconomicTab
+            key="dangvien"
+            variant="dangvien"
+            dataset={partyDevelopment}
+            loaded={loaded}
+            canEdit={canEditTasks}
+            onSaveDataset={handleSavePartyDevelopment}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'theo-doi-dau-tu-cong' && (
+          <PublicInvestmentTab
+            dataset={publicInvestment}
+            loaded={loaded}
+            canEdit={canEditTasks}
+            onSaveDataset={handleSavePublicInvestment}
             onNotify={notify}
           />
         )}

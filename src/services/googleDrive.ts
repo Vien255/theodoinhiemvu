@@ -191,14 +191,38 @@ export async function analyzeDriveFileWithAI(options: {
     };
   }
 
-  const apiRes = await fetch('/api/drive/analyze-document', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${adminToken}`,
-    },
-    body: JSON.stringify(payload),
-  });
+  const bodyJson = JSON.stringify(payload);
+  let apiRes: Response | null = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    apiRes = await fetch('/api/drive/analyze-document', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: bodyJson,
+    });
+    if (
+      (apiRes.status === 502 || apiRes.status === 503 || apiRes.status === 504) &&
+      attempt < 3
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 1100 * attempt));
+      continue;
+    }
+    break;
+  }
+
+  if (!apiRes) {
+    throw new Error('Không thể kết nối tới máy chủ phân tích tài liệu.');
+  }
+
+  const contentType = apiRes.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    if (apiRes.status === 413) {
+      throw new Error(`Tệp "${fileName}" quá lớn vượt ngưỡng truyền tải của máy chủ.`);
+    }
+    throw new Error(`Máy chủ phân tích tài liệu tạm thời không phản hồi hợp lệ (${apiRes.status}).`);
+  }
 
   const data = (await apiRes.json().catch(() => ({}))) as Partial<DriveDocumentAnalysisResult> & {
     error?: string;
@@ -595,6 +619,20 @@ const UNIT_ALIASES: Record<string, string[]> = {
     'mot cua',
     'hcc',
   ],
+  'tram y te': [
+    'tram y te xa huong lap',
+    'tram y te xa',
+    'tram y te',
+    'y te xa',
+    'y te',
+    'tyt',
+  ],
+  'cong an xa': [
+    'cong an xa huong lap',
+    'cong an xa',
+    'cong an',
+    'cax',
+  ],
   // 18 Tổ chức cơ sở Đảng
   'chi bo thon a xoc cha ly': [
     'thon a xoc cha ly',
@@ -719,7 +757,7 @@ export const DEFAULT_UNIT_DRIVE_FOLDERS: Record<
   string,
   { folderId: string; folderName: string }
 > = {
-  // 13 Đơn vị cấp xã
+  // 15 Đơn vị cấp xã
   'Ủy ban nhân dân xã': {
     folderId: '1vo4AeUsdnJk9qoR9NTbGOFQ6ekID9BEW',
     folderName: 'Ủy ban nhân dân xã',
@@ -771,6 +809,14 @@ export const DEFAULT_UNIT_DRIVE_FOLDERS: Record<
   'Ủy ban kiểm tra Đảng ủy': {
     folderId: '1BxaXtt2p0TeKjHDwMzIPWvDYCGBmp-HG',
     folderName: 'Ủy ban kiểm tra Đảng ủy',
+  },
+  'Trạm Y tế': {
+    folderId: '1ny2wqN198TKACabUR2k-QL7OiqegvXQW',
+    folderName: 'Trạm Y tế',
+  },
+  'Công an xã': {
+    folderId: '1sAaSWgB4pdf3PDmwoMi_X8VKuHCXO-7J',
+    folderName: 'Công an xã',
   },
   // 18 Tổ chức cơ sở Đảng
   'Chi bộ Thôn A Xóc - Cha Lỳ': {
@@ -882,6 +928,17 @@ function passesMutualExclusionGuard(candidateNorm: string, targetNorm: string): 
     ) {
       return false;
     }
+  }
+  if (targetNorm === 'tram y te' || targetNorm === 'cong an xa') {
+    if (candidateNorm.startsWith('chi bo ') || candidateNorm.startsWith('dang bo ')) {
+      return false;
+    }
+  }
+  if (targetNorm === 'chi bo tram y te' && candidateNorm === 'tram y te') {
+    return false;
+  }
+  if (targetNorm === 'dang bo cong an xa' && candidateNorm === 'cong an xa') {
+    return false;
   }
   return true;
 }

@@ -838,7 +838,27 @@ async function generateContentWithRetry(
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  const largeUploadPaths = new Set([
+    '/api/socio-economic/parse-word',
+    '/api/drive/analyze-document',
+    '/api/tasks/decompose-document',
+  ]);
+  const standardJsonParser = express.json({ limit: '2mb' });
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (largeUploadPaths.has(req.path)) {
+      next();
+      return;
+    }
+    standardJsonParser(req, res, next);
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      service: 'task-tracker-api',
+      timestamp: new Date().toISOString(),
+    });
+  });
 
   // Auth status
   app.get('/api/auth/status', (_req: Request, res: Response) => {
@@ -1309,7 +1329,7 @@ async function startServer() {
   // Admin-only legacy .doc text/table extraction fallback
   app.post(
     '/api/socio-economic/parse-word',
-    express.json({ limit: '20mb' }),
+    express.json({ limit: '25mb' }),
     requireAdmin,
     async (req: AuthenticatedRequest, res: Response) => {
       const body = req.body as {
@@ -1443,7 +1463,7 @@ async function startServer() {
   // Task-editor and admin AI document analysis for Drive evidence/official documents
   app.post(
     '/api/drive/analyze-document',
-    express.json({ limit: '20mb' }),
+    express.json({ limit: '25mb' }),
     requireTaskEditor,
     async (req: AuthenticatedRequest, res: Response) => {
       const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -1511,26 +1531,40 @@ async function startServer() {
           { text: string } | { inlineData: { mimeType: string; data: string } }
         > = [{ text: promptText }];
 
+        const preExtractedText =
+          typeof body.textContent === 'string' ? body.textContent.trim() : '';
+
         if (
           mimeType === 'text/plain' ||
           mimeType === 'text/csv' ||
           mimeType === 'text/html'
         ) {
-          let textData = typeof body.textContent === 'string' ? body.textContent : '';
+          let textData = preExtractedText;
           if (!textData && typeof body.base64Data === 'string') {
             const buf = Buffer.from(body.base64Data, 'base64');
             if (buf.byteLength > MAX_ANALYZE_BYTES) {
               res.status(413).json({ error: 'Tài liệu vượt quá giới hạn 15MB.' });
               return;
             }
-            textData = buf.toString('utf8');
+            textData = buf.toString('utf8').trim();
           }
-          if (!textData.trim()) {
+          if (!textData) {
             res.status(400).json({ error: 'Tài liệu văn bản trống, không có nội dung để phân tích.' });
             return;
           }
           contentParts.push({
             text: `\n--- NỘI DUNG TÀI LIỆU ---\n${textData.slice(0, 80000)}`,
+          });
+        } else if (
+          preExtractedText &&
+          (mimeType ===
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+            mimeType ===
+              'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+            mimeType === 'application/pdf')
+        ) {
+          contentParts.push({
+            text: `\n--- NỘI DUNG TÀI LIỆU ĐÃ TRÍCH XUẤT ---\n${preExtractedText.slice(0, 85000)}`,
           });
         } else {
           const b64 = typeof body.base64Data === 'string' ? body.base64Data.trim() : '';
@@ -1641,8 +1675,12 @@ async function startServer() {
           },
         });
 
-        const rawText = response.text || '';
-        const parsed = JSON.parse(rawText) as {
+        const rawText = (response.text || '')
+          .trim()
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        const parsed = JSON.parse(rawText || '{}') as {
           docDate?: string;
           docDateRaw?: string;
           docSymbol?: string;
@@ -1697,7 +1735,7 @@ async function startServer() {
   // Full verbatim document reading & per-agency task decomposition endpoint
   app.post(
     '/api/tasks/decompose-document',
-    express.json({ limit: '20mb' }),
+    express.json({ limit: '25mb' }),
     requireTaskEditor,
     async (req: AuthenticatedRequest, res: Response) => {
       const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -1754,25 +1792,37 @@ async function startServer() {
           { text: string } | { inlineData: { mimeType: string; data: string } }
         > = [];
 
+        const preExtractedText =
+          typeof body.textContent === 'string' ? body.textContent.trim() : '';
+
         if (
           mimeType === 'text/plain' ||
           mimeType === 'text/csv' ||
           mimeType === 'text/html'
         ) {
-          let textData = typeof body.textContent === 'string' ? body.textContent : '';
+          let textData = preExtractedText;
           if (!textData && typeof body.base64Data === 'string') {
             const buf = Buffer.from(body.base64Data, 'base64');
             if (buf.byteLength > MAX_ANALYZE_BYTES) {
               res.status(413).json({ error: 'Tài liệu vượt quá giới hạn 15MB.' });
               return;
             }
-            textData = buf.toString('utf8');
+            textData = buf.toString('utf8').trim();
           }
-          if (!textData.trim()) {
+          if (!textData) {
             res.status(400).json({ error: 'Tài liệu văn bản trống, không có nội dung để đọc.' });
             return;
           }
-          directExtractedText = textData.trim();
+          directExtractedText = textData;
+        } else if (
+          preExtractedText &&
+          (mimeType ===
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+            mimeType ===
+              'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+            mimeType === 'application/pdf')
+        ) {
+          directExtractedText = preExtractedText;
         } else {
           const b64 = typeof body.base64Data === 'string' ? body.base64Data.trim() : '';
           if (!b64) {
@@ -1922,8 +1972,12 @@ async function startServer() {
           },
         });
 
-        const rawText = response.text || '';
-        const parsed = JSON.parse(rawText) as {
+        const rawText = (response.text || '')
+          .trim()
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        const parsed = JSON.parse(rawText || '{}') as {
           docSymbol?: string;
           docDate?: string;
           docDateRaw?: string;
@@ -1980,6 +2034,40 @@ async function startServer() {
       }
     }
   );
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'Không tìm thấy endpoint API yêu cầu.' });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    if (!req.path.startsWith('/api')) {
+      next(err);
+      return;
+    }
+
+    const errObj = err as { type?: string; status?: number; statusCode?: number; message?: string };
+    const statusCode = Number(errObj?.statusCode || errObj?.status || 500);
+    if (errObj?.type === 'entity.too.large' || statusCode === 413) {
+      res.status(413).json({
+        error: 'Tài liệu vượt quá dung lượng truyền tải cho phép (tối đa 15 MB). Vui lòng nén nhỏ tệp hoặc chia bớt trang.',
+      });
+      return;
+    }
+    if (errObj?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+      res.status(400).json({
+        error: 'Dữ liệu gửi lên máy chủ không đúng định dạng JSON hợp lệ.',
+      });
+      return;
+    }
+
+    res.status(statusCode >= 400 && statusCode < 600 ? statusCode : 500).json({
+      error: errObj?.message || 'Lỗi máy chủ nội bộ khi xử lý yêu cầu API.',
+    });
+  });
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

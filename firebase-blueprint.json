@@ -200,6 +200,48 @@
       },
       "required": ["nam", "tieuDe", "rows", "updatedByUid", "updatedAt"]
     },
+    "WorkspacePublicInvestmentDoc": {
+      "title": "WorkspacePublicInvestmentDoc",
+      "description": "Public investment projects and disbursement tracking table document.",
+      "type": "object",
+      "properties": {
+        "nam": {
+          "type": "integer",
+          "description": "Target fiscal year (e.g. 2027)"
+        },
+        "tieuDe": {
+          "type": "string",
+          "description": "Table title",
+          "maxLength": 260
+        },
+        "capNhatLuc": {
+          "type": "string",
+          "description": "ISO timestamp of last update",
+          "maxLength": 64
+        },
+        "tepNguon": {
+          "type": "string",
+          "description": "Source Word filename if imported",
+          "maxLength": 200
+        },
+        "rows": {
+          "type": "array",
+          "description": "Public investment project tracking rows"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Admin UID or editor proof ID who updated the document",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated"
+        }
+      },
+      "required": ["nam", "tieuDe", "rows", "updatedByUid", "updatedAt"]
+    },
     "WorkspaceDriveDoc": {
       "title": "WorkspaceDriveDoc",
       "description": "Google Drive sync configuration, folder mappings, and scanned files.",
@@ -489,6 +531,14 @@
       "schema": { "$ref": "#/entities/WorkspaceSocioEconomicDoc" },
       "description": "Shared Resolution 57 (NQ 57) indicators table (public read-only via app link; verified Gmail admin/editor writes)"
     },
+    "/workspace/partyDevelopment": {
+      "schema": { "$ref": "#/entities/WorkspaceSocioEconomicDoc" },
+      "description": "Shared new Party member admission indicators table (public read-only via app link; verified Gmail admin/editor writes)"
+    },
+    "/workspace/publicInvestment": {
+      "schema": { "$ref": "#/entities/WorkspacePublicInvestmentDoc" },
+      "description": "Shared public investment tracking table (public read-only via app link; verified Gmail admin/editor writes)"
+    },
     "/workspace/drive": {
       "schema": { "$ref": "#/entities/WorkspaceDriveDoc" },
       "description": "Shared Google Drive folder mapping and scan state (public read-only summary via app link; admin writes)"
@@ -528,6 +578,14 @@
     "/viewerSpaces/{viewerKey}/docs/nq57": {
       "schema": { "$ref": "#/entities/WorkspaceSocioEconomicDoc" },
       "description": "Read-only Resolution 57 (NQ 57) indicators mirror for authorized phone viewers"
+    },
+    "/viewerSpaces/{viewerKey}/docs/partyDevelopment": {
+      "schema": { "$ref": "#/entities/WorkspaceSocioEconomicDoc" },
+      "description": "Read-only new Party member admission indicators mirror for authorized phone viewers"
+    },
+    "/viewerSpaces/{viewerKey}/docs/publicInvestment": {
+      "schema": { "$ref": "#/entities/WorkspacePublicInvestmentDoc" },
+      "description": "Read-only public investment tracking mirror for authorized phone viewers"
     },
     "/viewerSpaces/{viewerKey}/docs/drive": {
       "schema": { "$ref": "#/entities/WorkspaceDriveDoc" },

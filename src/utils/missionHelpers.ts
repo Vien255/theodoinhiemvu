@@ -97,6 +97,8 @@ export const CO_QUAN_DAU_MOI = [
   'Hội Phụ nữ',
   'Hội Cựu chiến binh',
   'Hội Nông dân',
+  'Trạm Y tế',
+  'Công an xã',
 ];
 
 export const DEFAULT_COMMUNE_UNIT_DEFS: Array<{ xa: string; loai: string }> = [
@@ -113,6 +115,8 @@ export const DEFAULT_COMMUNE_UNIT_DEFS: Array<{ xa: string; loai: string }> = [
   { xa: 'Văn phòng Đảng ủy', loai: 'Cơ quan tham mưu, giúp việc Đảng ủy' },
   { xa: 'Ban Xây dựng Đảng', loai: 'Cơ quan tham mưu, giúp việc Đảng ủy' },
   { xa: 'Ủy ban kiểm tra Đảng ủy', loai: 'Cơ quan tham mưu, giúp việc Đảng ủy' },
+  { xa: 'Trạm Y tế', loai: 'Y tế - Lực lượng vũ trang' },
+  { xa: 'Công an xã', loai: 'Y tế - Lực lượng vũ trang' },
 ];
 
 export const DEFAULT_COMMUNE_UNIT_NAMES = DEFAULT_COMMUNE_UNIT_DEFS.map((u) => u.xa);
@@ -260,6 +264,7 @@ const GOV_COMMUNE_UNIT_SET = new Set([
   'Phòng Kinh tế',
   'Phòng Văn hóa - Xã hội',
   'Trung tâm PVHCC',
+  'Trạm Y tế',
   'Chi bộ Văn phòng HĐND và UBND',
   'Chi bộ Phòng Văn hóa - Xã hội',
   'Chi bộ Phòng Kinh tế',
@@ -340,13 +345,14 @@ export function suggestLeadershipForTask(params: {
     };
   }
 
-  // 3. Khối Đảng / Tổ chức cơ sở Đảng / Cơ quan tham mưu giúp việc Đảng ủy
-  if (isPartyUnit || isStrategicPartyField) {
+  // 3. Khối Đảng / Tổ chức cơ sở Đảng / Cơ quan tham mưu giúp việc Đảng ủy / Lực lượng vũ trang
+  if (isPartyUnit || isStrategicPartyField || donVi === 'Công an xã') {
     if (
       donVi === 'Ban Xây dựng Đảng' ||
       donVi === 'Ủy ban kiểm tra Đảng ủy' ||
       donVi === 'Chi bộ quân sự' ||
       donVi === 'Đảng bộ Công an xã' ||
+      donVi === 'Công an xã' ||
       isStrategicPartyField
     ) {
       return {

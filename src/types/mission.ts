@@ -225,6 +225,8 @@ export type TabId =
   | 'to-chuc-dang'
   | 'chi-tieu-ktxh'
   | 'chi-tieu-nq57'
+  | 'chi-tieu-dang-vien'
+  | 'theo-doi-dau-tu-cong'
   | 'lien-ket-drive'
   | 'quan-tri'
   | 'nhat-ky';
@@ -312,5 +314,26 @@ export interface SocioEconomicDataset {
   tepNguon?: string;
   rows: SocioEconomicIndicator[];
 }
+
+export interface PublicInvestmentProject {
+  id: string;
+  stt: string;
+  tenDuAn: string;
+  nguonVonChuDauTu: string;
+  keHoachVon: string;
+  daGiaiNgan: string;
+  tyLeGiaiNgan: string;
+  tienDoThucHien: string;
+  ghiChu: string;
+}
+
+export interface PublicInvestmentDataset {
+  nam: number;
+  tieuDe: string;
+  capNhatLuc?: string;
+  tepNguon?: string;
+  rows: PublicInvestmentProject[];
+}
+
 
 

@@ -751,6 +751,8 @@ function UnitMappingRow({
                 <option value={overrideId}>
                   {m.folderName || `Link Drive riêng (${overrideId.slice(0, 10)}…)`}
                 </option>
+              ) : m.folderId && !discoveredFolders.some((f) => f.id === m.folderId) ? (
+                <option value={m.folderId}>{m.folderName || m.unitName}</option>
               ) : null}
               {discoveredFolders.map((f) => (
                 <option key={f.id} value={f.id}>

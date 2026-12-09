@@ -696,6 +696,160 @@ function inferSupportedAnalyzeMime(fileName: string, rawMime?: string): string {
   return '';
 }
 
+async function extractPreprocessedTextForServer(options: {
+  fileName: string;
+  targetMime: string;
+  bytes: Uint8Array;
+  maxPdfPages?: number;
+}): Promise<string> {
+  const { fileName, targetMime, bytes, maxPdfPages = 40 } = options;
+  try {
+    if (targetMime === 'application/pdf') {
+      const text = await extractPdfTextFromBytes(bytes, maxPdfPages);
+      return text.trim();
+    }
+    const info = await extractAssignmentDocDetails({
+      name: fileName,
+      mimeType: targetMime,
+      bytes,
+    });
+    return info.extractedText.trim();
+  } catch {
+    return '';
+  }
+}
+
+async function isApiServerReachable(): Promise<boolean> {
+  try {
+    const healthRes = await fetch('/api/health', { cache: 'no-store' });
+    const ct = healthRes.headers.get('content-type') || '';
+    return healthRes.ok && ct.includes('application/json');
+  } catch {
+    return false;
+  }
+}
+
+async function postDocumentAiEndpoint<T>(options: {
+  endpoint: string;
+  token: string;
+  fileName: string;
+  targetMime: string;
+  bytes: Uint8Array;
+  basePayload: Record<string, unknown>;
+  fallbackErrorPrefix: string;
+}): Promise<T> {
+  const { endpoint, token, fileName, targetMime, bytes, basePayload, fallbackErrorPrefix } =
+    options;
+
+  const payload: Record<string, unknown> = { ...basePayload };
+  let sentBinaryBase64 = false;
+
+  if (targetMime === 'text/plain' || targetMime === 'text/csv' || targetMime === 'text/html') {
+    payload.textContent = new TextDecoder('utf-8', { fatal: false }).decode(bytes).slice(0, 85000);
+  } else if (targetMime === DOCX_MIME || targetMime === XLSX_MIME) {
+    const extracted = await extractPreprocessedTextForServer({
+      fileName,
+      targetMime,
+      bytes,
+    });
+    if (extracted.length >= 20) {
+      payload.textContent = extracted.slice(0, 85000);
+    } else {
+      payload.base64Data = bytesToBase64(bytes);
+      sentBinaryBase64 = true;
+    }
+  } else {
+    payload.base64Data = bytesToBase64(bytes);
+    sentBinaryBase64 = true;
+  }
+
+  const sendRequest = async (bodyPayload: Record<string, unknown>): Promise<Response> => {
+    const bodyJson = JSON.stringify(bodyPayload);
+    const maxAttempts = 3;
+    let lastNetworkErr: unknown;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: bodyJson,
+        });
+
+        if (
+          (res.status === 502 || res.status === 503 || res.status === 504) &&
+          attempt < maxAttempts
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 1100 * attempt));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        lastNetworkErr = err;
+        if (attempt < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 900 * attempt));
+          continue;
+        }
+      }
+    }
+
+    throw lastNetworkErr instanceof Error
+      ? lastNetworkErr
+      : new Error('Không thể kết nối tới máy chủ xử lý văn bản.');
+  };
+
+  let res = await sendRequest(payload);
+
+  // If an upstream gateway rejected a large PDF binary payload with 413, fall back to client-extracted PDF text layer
+  if (res.status === 413 && sentBinaryBase64 && targetMime === 'application/pdf') {
+    const pdfText = await extractPreprocessedTextForServer({
+      fileName,
+      targetMime,
+      bytes,
+      maxPdfPages: 60,
+    });
+    if (pdfText.length >= 40) {
+      const textOnlyPayload = {
+        ...basePayload,
+        textContent: pdfText.slice(0, 85000),
+      };
+      res = await sendRequest(textOnlyPayload);
+    }
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    if (res.status === 413) {
+      throw new Error(
+        'Tệp tài liệu có dung lượng vượt ngưỡng truyền tải của máy chủ (413). Vui lòng nén nhỏ tệp hoặc chia bớt trang trước khi tải lên.'
+      );
+    }
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw new Error(
+        `Máy chủ đọc và phân rả văn bản đang quá tải hoặc phản hồi chậm (${res.status}). Vui lòng bấm thử lại sau vài giây.`
+      );
+    }
+    const reachable = await isApiServerReachable();
+    if (!reachable) {
+      throw new Error(
+        'Không kết nối được máy chủ xử lý AI trên địa chỉ hiện tại. Vui lòng mở đúng địa chỉ ứng dụng có máy chủ API đang hoạt động.'
+      );
+    }
+    throw new Error(
+      `${fallbackErrorPrefix} (máy chủ trả về phản hồi không hợp lệ HTTP ${res.status}). Vui lòng thử lại.`
+    );
+  }
+
+  const data = (await res.json()) as T & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `${fallbackErrorPrefix} (${res.status}).`);
+  }
+  return data;
+}
+
 export async function analyzeAssignmentDocWithAI(options: {
   fileName: string;
   mimeType?: string;
@@ -715,49 +869,28 @@ export async function analyzeAssignmentDocWithAI(options: {
   const adminToken = await getFirebaseIdToken();
   if (!adminToken) {
     if (throwOnError) {
-      throw new Error('Chỉ tài khoản Gmail được phân quyền (Quản trị viên hoặc Nhập nhiệm vụ) mới có quyền phân tích bằng AI.');
+      throw new Error(
+        'Chỉ tài khoản Gmail được phân quyền (Quản trị viên hoặc Nhập nhiệm vụ) mới có quyền phân tích bằng AI.'
+      );
     }
     return null;
   }
 
   try {
-    const payload: Record<string, unknown> = {
+    const data = await postDocumentAiEndpoint<Partial<AssignmentDocAiAnalysis>>({
+      endpoint: '/api/drive/analyze-document',
+      token: adminToken,
       fileName,
-      mimeType: targetMime,
-      includeContent: true,
-      knownCodes: knownCodes.slice(0, 150),
-    };
-
-    if (targetMime === 'text/plain' || targetMime === 'text/csv' || targetMime === 'text/html') {
-      payload.textContent = new TextDecoder('utf-8', { fatal: false }).decode(bytes).slice(0, 80000);
-    } else {
-      payload.base64Data = bytesToBase64(bytes);
-    }
-
-    const res = await fetch('/api/drive/analyze-document', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminToken}`,
+      targetMime,
+      bytes,
+      basePayload: {
+        fileName,
+        mimeType: targetMime,
+        includeContent: true,
+        knownCodes: knownCodes.slice(0, 150),
       },
-      body: JSON.stringify(payload),
+      fallbackErrorPrefix: 'Không phân tích được văn bản',
     });
-
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      if (throwOnError) {
-        throw new Error('Máy chủ phân tích AI hiện không khả dụng trên địa chỉ này.');
-      }
-      return null;
-    }
-
-    const data = (await res.json()) as Partial<AssignmentDocAiAnalysis> & { error?: string };
-    if (!res.ok) {
-      if (throwOnError) {
-        throw new Error(data.error || `Không phân tích được văn bản (${res.status}).`);
-      }
-      return null;
-    }
 
     const docSymbol = String(data.docSymbol || '').trim();
     const docDate = String(data.docDate || '').trim();
@@ -799,6 +932,8 @@ const UNIT_ALIAS_RULES: Array<[RegExp, string]> = [
   [/\bvan phong dang uy\b|\bvp\s*dang uy\b/i, 'Văn phòng Đảng ủy'],
   [/\bban xay dung dang\b/i, 'Ban Xây dựng Đảng'],
   [/\bubkt\b|\buy ban kiem tra\b/i, 'Ủy ban kiểm tra Đảng ủy'],
+  [/\btram y te\b|\by te xa\b/i, 'Trạm Y tế'],
+  [/\bcong an xa\b|\bcong an\b/i, 'Công an xã'],
 ];
 
 export function matchCanonicalOption(raw: string, options: string[]): string {
@@ -865,52 +1000,22 @@ export async function decomposeAssignmentDocWithAI(options: {
     );
   }
 
-  const payload: Record<string, unknown> = {
+  const data = await postDocumentAiEndpoint<Partial<DecomposedAssignmentDocResult>>({
+    endpoint: '/api/tasks/decompose-document',
+    token,
     fileName,
-    mimeType: targetMime,
-    unitOptions,
-    linhVucOptions,
-    dauMoiOptions,
-    nguonOptions,
-  };
-
-  if (targetMime === 'text/plain' || targetMime === 'text/csv' || targetMime === 'text/html') {
-    payload.textContent = new TextDecoder('utf-8', { fatal: false }).decode(bytes).slice(0, 80000);
-  } else {
-    payload.base64Data = bytesToBase64(bytes);
-  }
-
-  const bodyJson = JSON.stringify(payload);
-  let res = await fetch('/api/tasks/decompose-document', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
+    targetMime,
+    bytes,
+    basePayload: {
+      fileName,
+      mimeType: targetMime,
+      unitOptions,
+      linhVucOptions,
+      dauMoiOptions,
+      nguonOptions,
     },
-    body: bodyJson,
+    fallbackErrorPrefix: 'Không thể đọc nguyên văn và phân rả nhiệm vụ',
   });
-
-  if (res.status === 503) {
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    res = await fetch('/api/tasks/decompose-document', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: bodyJson,
-    });
-  }
-
-  const contentType = res.headers.get('content-type') || '';
-  if (!contentType.includes('application/json')) {
-    throw new Error('Máy chủ đọc và phân rả văn bản hiện không khả dụng trên địa chỉ này.');
-  }
-
-  const data = (await res.json()) as Partial<DecomposedAssignmentDocResult> & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || `Không thể đọc nguyên văn và phân rả nhiệm vụ (${res.status}).`);
-  }
 
   const docSymbol = String(data.docSymbol || '').trim();
   const docDate = String(data.docDate || '').trim();
