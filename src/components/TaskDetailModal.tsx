@@ -41,6 +41,7 @@ import {
   formatVanBanSymbolAndDate,
 } from '../utils/assignmentDocParser';
 import type { DocViewerKind } from './AssignmentDocViewerModal';
+import { CoordinatingUnitsField } from './CoordinatingUnitsField';
 import { LeadershipAssignmentField } from './LeadershipAssignmentField';
 import { StatusPill } from './StatusPill';
 
@@ -851,23 +852,11 @@ export function TaskDetailModal({
           </label>
 
           <label className="o">
-            <span>Đơn vị phối hợp</span>
-            <input
-              type="text"
-              id="d-phoiHop"
-              value={editing ? phoiHop : task.phoiHop || ''}
-              onChange={(e) => setPhoiHop(e.target.value)}
-              readOnly={!editing}
-              disabled={!editing}
-            />
-          </label>
-
-          <label className="o">
             <span>Chủ trì thực hiện</span>
             <input type="text" id="d-chuTriUB" value={task.chuTriUB || ''} readOnly disabled />
           </label>
 
-          <label className="o">
+          <label className="o nua">
             <span>Tên cơ quan đầu mối</span>
             {editing ? (
               <select
@@ -889,10 +878,20 @@ export function TaskDetailModal({
             )}
           </label>
 
-          <label className="o">
+          <label className="o nua">
             <span>Văn bản phân công đầu mối</span>
             <input type="text" id="d-vbPhanCong" value={task.vbPhanCong || ''} readOnly disabled />
           </label>
+
+          <CoordinatingUnitsField
+            id="d-phoiHop"
+            value={editing ? phoiHop : task.phoiHop || ''}
+            editable={editing}
+            unitNames={unitNames}
+            partyUnitNames={partyUnitNames}
+            leadUnit={editing ? donVi : task.donVi || ''}
+            onChange={setPhoiHop}
+          />
 
           <LeadershipAssignmentField
             assignments={editing ? lanhDaoPhuTrach : normalizeLeadershipAssignments(task.lanhDaoPhuTrach)}

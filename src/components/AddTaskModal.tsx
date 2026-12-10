@@ -23,6 +23,7 @@ import {
   NGUON,
   suggestLeadershipForTask,
 } from '../utils/missionHelpers';
+import { CoordinatingUnitsField } from './CoordinatingUnitsField';
 import { LeadershipAssignmentField } from './LeadershipAssignmentField';
 
 interface DecomposedTaskRow {
@@ -1152,7 +1153,7 @@ export function AddTaskModal({
                             ) : null}
                           </label>
 
-                          <label className="o">
+                          <label className="o nua">
                             <span>Lĩnh vực</span>
                             <select
                               value={row.linhVuc}
@@ -1172,7 +1173,7 @@ export function AddTaskModal({
                             </select>
                           </label>
 
-                          <label className="o">
+                          <label className="o nua">
                             <span>Cơ quan đầu mối</span>
                             <select
                               value={row.dauMoi}
@@ -1192,20 +1193,19 @@ export function AddTaskModal({
                             </select>
                           </label>
 
-                          <label className="o">
-                            <span>Đơn vị phối hợp</span>
-                            <input
-                              type="text"
-                              value={row.phoiHop}
-                              onChange={(e) =>
-                                updateDecomposedRow(row.rowId, (r) => ({
-                                  ...r,
-                                  phoiHop: e.target.value,
-                                }))
-                              }
-                              placeholder="Ví dụ: Văn phòng Đảng ủy; Phòng Kinh tế"
-                            />
-                          </label>
+                          <CoordinatingUnitsField
+                            value={row.phoiHop}
+                            editable={true}
+                            unitNames={unitNames}
+                            partyUnitNames={partyUnitNames}
+                            leadUnit={row.donVi}
+                            onChange={(next) =>
+                              updateDecomposedRow(row.rowId, (r) => ({
+                                ...r,
+                                phoiHop: next,
+                              }))
+                            }
+                          />
 
                           <label className="o day">
                             <span>Nội dung nhiệm vụ giao cho cơ quan này *</span>
@@ -1380,7 +1380,7 @@ export function AddTaskModal({
                 </select>
               </label>
 
-              <label className="o">
+              <label className="o day">
                 <span>Tên cơ quan đầu mối</span>
                 <select value={dauMoi} onChange={(e) => setDauMoi(e.target.value)}>
                   <option value="">-- Chọn cơ quan đầu mối --</option>
@@ -1392,15 +1392,14 @@ export function AddTaskModal({
                 </select>
               </label>
 
-              <label className="o">
-                <span>Đơn vị phối hợp</span>
-                <input
-                  type="text"
-                  value={phoiHop}
-                  onChange={(e) => setPhoiHop(e.target.value)}
-                  placeholder="Ví dụ: Văn phòng Đảng ủy; Ủy ban nhân dân xã"
-                />
-              </label>
+              <CoordinatingUnitsField
+                value={phoiHop}
+                editable={true}
+                unitNames={unitNames}
+                partyUnitNames={partyUnitNames}
+                leadUnit={donVi}
+                onChange={setPhoiHop}
+              />
 
               <label className="o day">
                 <span>Nội dung nhiệm vụ *</span>
