@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Award,
-  Check,
   ChevronDown,
   ClipboardList,
   Cpu,
@@ -12,10 +11,12 @@ import {
   Landmark,
   LayoutDashboard,
   LogIn,
+  Menu,
   ShieldCheck,
   TrendingUp,
   UserCheck,
   UserPlus,
+  X,
 } from 'lucide-react';
 import { AddTaskModal } from './components/AddTaskModal';
 import { AdminTab } from './components/AdminTab';
@@ -25,10 +26,12 @@ import {
   type LocalAssignmentDocPreview,
 } from './components/AssignmentDocViewerModal';
 import { CommuneRankingTab } from './components/CommuneRankingTab';
+import { DongSonBackdrop } from './components/DongSonBackdrop';
 import { DriveSyncTab } from './components/DriveSyncTab';
 import { FloatingTooltip } from './components/FloatingTooltip';
 import { OverviewTab } from './components/OverviewTab';
 import { PublicInvestmentTab } from './components/PublicInvestmentTab';
+import { SidebarVideoPanel } from './components/SidebarVideoPanel';
 import { SocioEconomicTab } from './components/SocioEconomicTab';
 import {
   TaskDetailModal,
@@ -284,7 +287,21 @@ export default function App() {
   const [externalKetQuaDraft, setExternalKetQuaDraft] = useState<ExternalKetQuaDraft | null>(null);
   const [addTaskOpen, setAddTaskOpen] = useState(false);
   const [addTaskDecomposeMode, setAddTaskDecomposeMode] = useState(false);
-  const [openNavMenu, setOpenNavMenu] = useState<'chi-tieu' | 'he-thong' | null>(null);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [expandedNavGroups, setExpandedNavGroups] = useState<{
+    'chi-tieu': boolean;
+    'he-thong': boolean;
+  }>(() => ({
+    'chi-tieu':
+      initialHash.tab === 'chi-tieu-ktxh' ||
+      initialHash.tab === 'chi-tieu-nq57' ||
+      initialHash.tab === 'chi-tieu-dang-vien' ||
+      initialHash.tab === 'theo-doi-dau-tu-cong',
+    'he-thong':
+      initialHash.tab === 'lien-ket-drive' ||
+      initialHash.tab === 'nhat-ky' ||
+      initialHash.tab === 'quan-tri',
+  }));
   const [toast, setToast] = useState<string | null>(null);
   const [todayTick, setTodayTick] = useState(() => new Date());
 
@@ -391,9 +408,6 @@ export default function App() {
     return () => clearInterval(id);
   }, []);
 
-  const indicatorsBtnRef = useRef<HTMLButtonElement>(null);
-  const systemBtnRef = useRef<HTMLButtonElement>(null);
-  const navDropdownRef = useRef<HTMLDivElement>(null);
   const isIndicatorTabActive =
     activeTab === 'chi-tieu-ktxh' ||
     activeTab === 'chi-tieu-nq57' ||
@@ -402,65 +416,31 @@ export default function App() {
   const isSystemTabActive =
     activeTab === 'lien-ket-drive' || activeTab === 'nhat-ky' || activeTab === 'quan-tri';
 
-  const positionNavDropdown = useCallback(() => {
-    const btn =
-      openNavMenu === 'chi-tieu'
-        ? indicatorsBtnRef.current
-        : openNavMenu === 'he-thong'
-          ? systemBtnRef.current
-          : null;
-    const menu = navDropdownRef.current;
-    if (!btn || !menu) return;
-    const rect = btn.getBoundingClientRect();
-    const menuWidth = menu.offsetWidth || 308;
-    const left = Math.max(12, Math.min(rect.left, window.innerWidth - menuWidth - 12));
-    menu.style.top = `${Math.round(rect.bottom + 4)}px`;
-    menu.style.left = `${Math.round(left)}px`;
-  }, [openNavMenu]);
+  useEffect(() => {
+    if (isIndicatorTabActive) {
+      setExpandedNavGroups((prev) => (prev['chi-tieu'] ? prev : { ...prev, 'chi-tieu': true }));
+    }
+  }, [isIndicatorTabActive]);
 
   useEffect(() => {
-    if (!openNavMenu) return;
-    positionNavDropdown();
-
-    const handlePointerDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (
-        indicatorsBtnRef.current?.contains(target) ||
-        systemBtnRef.current?.contains(target) ||
-        navDropdownRef.current?.contains(target)
-      ) {
-        return;
-      }
-      setOpenNavMenu(null);
-    };
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        const trigger =
-          openNavMenu === 'chi-tieu' ? indicatorsBtnRef.current : systemBtnRef.current;
-        setOpenNavMenu(null);
-        trigger?.focus();
-      }
-    };
-
-    const handleReposition = () => positionNavDropdown();
-
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('resize', handleReposition);
-    window.addEventListener('scroll', handleReposition, true);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('resize', handleReposition);
-      window.removeEventListener('scroll', handleReposition, true);
-    };
-  }, [openNavMenu, positionNavDropdown]);
+    if (isSystemTabActive) {
+      setExpandedNavGroups((prev) => (prev['he-thong'] ? prev : { ...prev, 'he-thong': true }));
+    }
+  }, [isSystemTabActive]);
 
   const switchTab = useCallback((tab: TabId) => {
     setActiveTab(tab);
-    setOpenNavMenu(null);
+    setMobileNavOpen(false);
+    if (
+      tab === 'chi-tieu-ktxh' ||
+      tab === 'chi-tieu-nq57' ||
+      tab === 'chi-tieu-dang-vien' ||
+      tab === 'theo-doi-dau-tu-cong'
+    ) {
+      setExpandedNavGroups((prev) => (prev['chi-tieu'] ? prev : { ...prev, 'chi-tieu': true }));
+    } else if (tab === 'lien-ket-drive' || tab === 'nhat-ky' || tab === 'quan-tri') {
+      setExpandedNavGroups((prev) => (prev['he-thong'] ? prev : { ...prev, 'he-thong': true }));
+    }
     try {
       history.replaceState(null, '', `#${tab}`);
     } catch {
@@ -2119,6 +2099,7 @@ export default function App() {
 
   return (
     <>
+      <DongSonBackdrop />
       <header className="mast">
         <div className="mast-backdrop" aria-hidden="true">
           <div className="mast-waterfall-slot">
@@ -2249,322 +2230,294 @@ export default function App() {
         </div>
       </header>
 
-      <nav className="tabs" aria-label="Các mục">
-        <div className="wrap" role="tablist">
-          <button
-            type="button"
-            className="tab"
-            role="tab"
-            data-tab="tong-quan"
-            aria-selected={activeTab === 'tong-quan'}
-            onClick={() => switchTab('tong-quan')}
-          >
-            <LayoutDashboard className="tab-ico" aria-hidden="true" />
-            <span>Tổng quan</span>
-          </button>
-          <button
-            type="button"
-            className="tab"
-            role="tab"
-            data-tab="danh-sach"
-            aria-selected={activeTab === 'danh-sach'}
-            onClick={() => switchTab('danh-sach')}
-          >
-            <ClipboardList className="tab-ico" aria-hidden="true" />
-            <span>Danh sách nhiệm vụ</span>
-            <span className="dem num" id="dem-ds">
-              {tasks.length}
+      <div className="workspace-shell">
+        <nav className="tabs" aria-label="Các mục">
+          <div className="tabs-mobile-bar">
+            <span className="tabs-mobile-current">
+              {activeTab === 'tong-quan'
+                ? 'Tổng quan'
+                : activeTab === 'danh-sach'
+                  ? 'Danh sách nhiệm vụ'
+                  : activeTab === 'xep-hang'
+                    ? 'Chỉ số hoàn thành cấp xã'
+                    : activeTab === 'to-chuc-dang'
+                      ? 'Chỉ số tổ chức cơ sở Đảng'
+                      : activeTab === 'chi-tieu-ktxh'
+                        ? 'Chỉ tiêu KT-XH'
+                        : activeTab === 'chi-tieu-nq57'
+                          ? 'Chỉ tiêu NQ 57'
+                          : activeTab === 'chi-tieu-dang-vien'
+                            ? 'Kết nạp Đảng viên mới'
+                            : activeTab === 'theo-doi-dau-tu-cong'
+                              ? 'Theo dõi đầu tư công'
+                              : activeTab === 'lien-ket-drive'
+                                ? 'Liên kết Drive'
+                                : activeTab === 'nhat-ky'
+                                  ? 'Nhật ký cập nhật'
+                                  : isAdmin
+                                    ? 'Quản trị & Phân quyền'
+                                    : currentAdmin
+                                      ? 'Tài khoản'
+                                      : 'Đăng nhập Gmail'}
             </span>
-          </button>
-          <button
-            type="button"
-            className="tab"
-            role="tab"
-            data-tab="xep-hang"
-            aria-selected={activeTab === 'xep-hang'}
-            onClick={() => switchTab('xep-hang')}
-          >
-            <Award className="tab-ico" aria-hidden="true" />
-            <span>Chỉ số hoàn thành cấp xã</span>
-          </button>
-          <button
-            type="button"
-            className="tab"
-            role="tab"
-            data-tab="to-chuc-dang"
-            aria-selected={activeTab === 'to-chuc-dang'}
-            onClick={() => switchTab('to-chuc-dang')}
-          >
-            <Flag className="tab-ico" aria-hidden="true" />
-            <span>Chỉ số tổ chức cơ sở Đảng</span>
-          </button>
-          <button
-            ref={indicatorsBtnRef}
-            type="button"
-            className={`tab tab-menu-trigger${openNavMenu === 'chi-tieu' ? ' is-open' : ''}`}
-            role="tab"
-            data-tab="chi-tieu"
-            aria-selected={isIndicatorTabActive}
-            aria-haspopup="menu"
-            aria-expanded={openNavMenu === 'chi-tieu'}
-            onClick={() =>
-              setOpenNavMenu((prev) => (prev === 'chi-tieu' ? null : 'chi-tieu'))
-            }
-          >
-            {activeTab === 'theo-doi-dau-tu-cong' ? (
-              <Landmark className="tab-ico" aria-hidden="true" />
-            ) : activeTab === 'chi-tieu-dang-vien' ? (
-              <UserPlus className="tab-ico" aria-hidden="true" />
-            ) : activeTab === 'chi-tieu-nq57' ? (
-              <Cpu className="tab-ico" aria-hidden="true" />
-            ) : (
-              <TrendingUp className="tab-ico" aria-hidden="true" />
-            )}
-            <span>
-              {activeTab === 'theo-doi-dau-tu-cong'
-                ? 'Chỉ tiêu: Đầu tư công'
-                : activeTab === 'chi-tieu-dang-vien'
-                  ? 'Chỉ tiêu: Kết nạp Đảng viên'
-                  : activeTab === 'chi-tieu-nq57'
-                    ? 'Chỉ tiêu: NQ 57'
-                    : activeTab === 'chi-tieu-ktxh'
-                      ? 'Chỉ tiêu: KT-XH'
-                      : 'Chỉ tiêu'}
-            </span>
-            <span className="dem num">
-              {socioEconomic.rows.length +
-                nq57.rows.length +
-                partyDevelopment.rows.length +
-                publicInvestment.rows.length}
-            </span>
-            <ChevronDown className="tab-caret" aria-hidden="true" />
-          </button>
-          <button
-            ref={systemBtnRef}
-            type="button"
-            className={`tab tab-menu-trigger${openNavMenu === 'he-thong' ? ' is-open' : ''}`}
-            role="tab"
-            data-tab="he-thong"
-            aria-selected={isSystemTabActive}
-            aria-haspopup="menu"
-            aria-expanded={openNavMenu === 'he-thong'}
-            onClick={() =>
-              setOpenNavMenu((prev) => (prev === 'he-thong' ? null : 'he-thong'))
-            }
-          >
-            {activeTab === 'lien-ket-drive' && isAdmin ? (
-              <HardDrive className="tab-ico" aria-hidden="true" />
-            ) : activeTab === 'nhat-ky' ? (
-              <History className="tab-ico" aria-hidden="true" />
-            ) : isAdmin ? (
-              <ShieldCheck className="tab-ico" aria-hidden="true" />
-            ) : currentAdmin ? (
-              <UserCheck className="tab-ico" aria-hidden="true" />
-            ) : (
-              <LogIn className="tab-ico" aria-hidden="true" />
-            )}
-            <span>
-              {activeTab === 'lien-ket-drive' && isAdmin
-                ? 'Quản trị: Liên kết Drive'
-                : activeTab === 'nhat-ky'
-                  ? isAdmin
-                    ? 'Quản trị: Nhật ký'
-                    : 'Nhật ký cập nhật'
-                  : activeTab === 'quan-tri'
-                    ? isAdmin
-                      ? 'Quản trị & Phân quyền'
-                      : currentAdmin
-                        ? 'Tài khoản'
-                        : 'Đăng nhập Gmail'
-                    : isAdmin
-                      ? 'Quản trị hệ thống'
-                      : 'Nhật ký & Tài khoản'}
-            </span>
-            <ChevronDown className="tab-caret" aria-hidden="true" />
-          </button>
-        </div>
-        {openNavMenu === 'chi-tieu' && (
-          <div
-            ref={navDropdownRef}
-            className="tab-dropdown"
-            role="menu"
-            aria-label="Chọn loại chỉ tiêu"
-          >
             <button
               type="button"
-              className={`tab-dropdown-item${activeTab === 'chi-tieu-ktxh' ? ' is-active' : ''}`}
-              role="menuitemradio"
-              aria-checked={activeTab === 'chi-tieu-ktxh'}
-              onClick={() => switchTab('chi-tieu-ktxh')}
+              className="tabs-mobile-toggle"
+              aria-expanded={mobileNavOpen}
+              aria-controls="sidebar-menu-list"
+              onClick={() => setMobileNavOpen((prev) => !prev)}
             >
-              <TrendingUp className="tab-dropdown-ico" aria-hidden="true" />
-              <span className="tab-dropdown-text">
-                <span className="tab-dropdown-title">Chỉ tiêu KT-XH</span>
-                <span className="tab-dropdown-sub">Chỉ tiêu phát triển Kinh tế - Xã hội</span>
-              </span>
-              <span className="tab-dropdown-meta">
-                <span className="dem num">{socioEconomic.rows.length}</span>
-                {activeTab === 'chi-tieu-ktxh' && (
-                  <Check className="tab-dropdown-check" aria-hidden="true" />
-                )}
-              </span>
-            </button>
-            <button
-              type="button"
-              className={`tab-dropdown-item${activeTab === 'chi-tieu-nq57' ? ' is-active' : ''}`}
-              role="menuitemradio"
-              aria-checked={activeTab === 'chi-tieu-nq57'}
-              onClick={() => switchTab('chi-tieu-nq57')}
-            >
-              <Cpu className="tab-dropdown-ico" aria-hidden="true" />
-              <span className="tab-dropdown-text">
-                <span className="tab-dropdown-title">Chỉ tiêu NQ 57</span>
-                <span className="tab-dropdown-sub">Chỉ tiêu thực hiện Nghị quyết 57-NQ/TW</span>
-              </span>
-              <span className="tab-dropdown-meta">
-                <span className="dem num">{nq57.rows.length}</span>
-                {activeTab === 'chi-tieu-nq57' && (
-                  <Check className="tab-dropdown-check" aria-hidden="true" />
-                )}
-              </span>
-            </button>
-            <button
-              type="button"
-              className={`tab-dropdown-item${activeTab === 'chi-tieu-dang-vien' ? ' is-active' : ''}`}
-              role="menuitemradio"
-              aria-checked={activeTab === 'chi-tieu-dang-vien'}
-              onClick={() => switchTab('chi-tieu-dang-vien')}
-            >
-              <UserPlus className="tab-dropdown-ico" aria-hidden="true" />
-              <span className="tab-dropdown-text">
-                <span className="tab-dropdown-title">Chỉ tiêu Kết nạp Đảng viên mới</span>
-                <span className="tab-dropdown-sub">
-                  Theo dõi chỉ tiêu phát triển Đảng viên mới theo năm & chi bộ
-                </span>
-              </span>
-              <span className="tab-dropdown-meta">
-                <span className="dem num">{partyDevelopment.rows.length}</span>
-                {activeTab === 'chi-tieu-dang-vien' && (
-                  <Check className="tab-dropdown-check" aria-hidden="true" />
-                )}
-              </span>
-            </button>
-            <button
-              type="button"
-              className={`tab-dropdown-item${activeTab === 'theo-doi-dau-tu-cong' ? ' is-active' : ''}`}
-              role="menuitemradio"
-              aria-checked={activeTab === 'theo-doi-dau-tu-cong'}
-              onClick={() => switchTab('theo-doi-dau-tu-cong')}
-            >
-              <Landmark className="tab-dropdown-ico" aria-hidden="true" />
-              <span className="tab-dropdown-text">
-                <span className="tab-dropdown-title">Theo dõi đầu tư công</span>
-                <span className="tab-dropdown-sub">Tiến độ dự án và giải ngân vốn đầu tư công</span>
-              </span>
-              <span className="tab-dropdown-meta">
-                <span className="dem num">{publicInvestment.rows.length}</span>
-                {activeTab === 'theo-doi-dau-tu-cong' && (
-                  <Check className="tab-dropdown-check" aria-hidden="true" />
-                )}
-              </span>
+              {mobileNavOpen ? (
+                <X className="tab-ico" aria-hidden="true" />
+              ) : (
+                <Menu className="tab-ico" aria-hidden="true" />
+              )}
+              <span>{mobileNavOpen ? 'Đóng menu' : 'Danh mục'}</span>
             </button>
           </div>
-        )}
-        {openNavMenu === 'he-thong' && (
+
           <div
-            ref={navDropdownRef}
-            className="tab-dropdown"
-            role="menu"
-            aria-label="Quản trị hệ thống và nhật ký"
+            id="sidebar-menu-list"
+            className={`tabs-sticky${mobileNavOpen ? ' is-open' : ''}`}
           >
-            {isAdmin && (
+            <div className="tabs-heading">Danh mục chức năng</div>
+            <div className="tabs-list" role="tablist" aria-orientation="vertical">
               <button
                 type="button"
-                className={`tab-dropdown-item${activeTab === 'lien-ket-drive' ? ' is-active' : ''}`}
-                role="menuitemradio"
-                aria-checked={activeTab === 'lien-ket-drive'}
-                onClick={() => switchTab('lien-ket-drive')}
+                className="tab"
+                role="tab"
+                data-tab="tong-quan"
+                aria-selected={activeTab === 'tong-quan'}
+                onClick={() => switchTab('tong-quan')}
               >
-                <HardDrive className="tab-dropdown-ico" aria-hidden="true" />
-                <span className="tab-dropdown-text">
-                  <span className="tab-dropdown-title">Liên kết Drive</span>
-                  <span className="tab-dropdown-sub">
-                    Đồng bộ văn bản & minh chứng Google Drive
-                  </span>
-                </span>
-                <span className="tab-dropdown-meta">
-                  {driveSummary || partyDriveSummary ? (
-                    <span className="dem num">
-                      {(driveSummary?.matchedFiles || 0) + (partyDriveSummary?.matchedFiles || 0)}
-                    </span>
-                  ) : null}
-                  {activeTab === 'lien-ket-drive' && (
-                    <Check className="tab-dropdown-check" aria-hidden="true" />
-                  )}
+                <LayoutDashboard className="tab-ico" aria-hidden="true" />
+                <span className="tab-label">Tổng quan</span>
+              </button>
+              <button
+                type="button"
+                className="tab"
+                role="tab"
+                data-tab="danh-sach"
+                aria-selected={activeTab === 'danh-sach'}
+                onClick={() => switchTab('danh-sach')}
+              >
+                <ClipboardList className="tab-ico" aria-hidden="true" />
+                <span className="tab-label">Danh sách nhiệm vụ</span>
+                <span className="dem num" id="dem-ds">
+                  {tasks.length}
                 </span>
               </button>
-            )}
-            <button
-              type="button"
-              className={`tab-dropdown-item${activeTab === 'nhat-ky' ? ' is-active' : ''}`}
-              role="menuitemradio"
-              aria-checked={activeTab === 'nhat-ky'}
-              onClick={() => switchTab('nhat-ky')}
-            >
-              <History className="tab-dropdown-ico" aria-hidden="true" />
-              <span className="tab-dropdown-text">
-                <span className="tab-dropdown-title">Nhật ký cập nhật</span>
-                <span className="tab-dropdown-sub">
-                  Lịch sử thay đổi trạng thái và tiến độ nhiệm vụ
-                </span>
-              </span>
-              <span className="tab-dropdown-meta">
-                {activeTab === 'nhat-ky' && (
-                  <Check className="tab-dropdown-check" aria-hidden="true" />
-                )}
-              </span>
-            </button>
-            <button
-              type="button"
-              className={`tab-dropdown-item${activeTab === 'quan-tri' ? ' is-active' : ''}`}
-              role="menuitemradio"
-              aria-checked={activeTab === 'quan-tri'}
-              onClick={() => switchTab('quan-tri')}
-            >
-              {isAdmin ? (
-                <ShieldCheck className="tab-dropdown-ico" aria-hidden="true" />
-              ) : currentAdmin ? (
-                <UserCheck className="tab-dropdown-ico" aria-hidden="true" />
-              ) : (
-                <LogIn className="tab-dropdown-ico" aria-hidden="true" />
-              )}
-              <span className="tab-dropdown-text">
-                <span className="tab-dropdown-title">
-                  {isAdmin
-                    ? 'Quản trị & Phân quyền'
-                    : currentAdmin
-                      ? 'Tài khoản'
-                      : 'Đăng nhập Gmail'}
-                </span>
-                <span className="tab-dropdown-sub">
-                  {isAdmin
-                    ? 'Quản lý tài khoản và phân quyền nhập liệu'
-                    : currentAdmin
-                      ? 'Thông tin tài khoản đang sử dụng'
-                      : 'Đăng nhập bằng Gmail được cấp quyền'}
-                </span>
-              </span>
-              <span className="tab-dropdown-meta">
-                {activeTab === 'quan-tri' && (
-                  <Check className="tab-dropdown-check" aria-hidden="true" />
-                )}
-              </span>
-            </button>
-          </div>
-        )}
-      </nav>
+              <button
+                type="button"
+                className="tab"
+                role="tab"
+                data-tab="xep-hang"
+                aria-selected={activeTab === 'xep-hang'}
+                onClick={() => switchTab('xep-hang')}
+              >
+                <Award className="tab-ico" aria-hidden="true" />
+                <span className="tab-label">Chỉ số hoàn thành cấp xã</span>
+              </button>
+              <button
+                type="button"
+                className="tab"
+                role="tab"
+                data-tab="to-chuc-dang"
+                aria-selected={activeTab === 'to-chuc-dang'}
+                onClick={() => switchTab('to-chuc-dang')}
+              >
+                <Flag className="tab-ico" aria-hidden="true" />
+                <span className="tab-label">Chỉ số tổ chức cơ sở Đảng</span>
+              </button>
 
-      <main className="wrap">
+              <div className="tab-group">
+                <button
+                  type="button"
+                  className={`tab tab-menu-trigger${expandedNavGroups['chi-tieu'] ? ' is-open' : ''}`}
+                  role="tab"
+                  data-tab="chi-tieu"
+                  aria-selected={isIndicatorTabActive}
+                  aria-expanded={expandedNavGroups['chi-tieu']}
+                  onClick={() =>
+                    setExpandedNavGroups((prev) => ({
+                      ...prev,
+                      'chi-tieu': !prev['chi-tieu'],
+                    }))
+                  }
+                >
+                  {activeTab === 'theo-doi-dau-tu-cong' ? (
+                    <Landmark className="tab-ico" aria-hidden="true" />
+                  ) : activeTab === 'chi-tieu-dang-vien' ? (
+                    <UserPlus className="tab-ico" aria-hidden="true" />
+                  ) : activeTab === 'chi-tieu-nq57' ? (
+                    <Cpu className="tab-ico" aria-hidden="true" />
+                  ) : (
+                    <TrendingUp className="tab-ico" aria-hidden="true" />
+                  )}
+                  <span className="tab-label">Chỉ tiêu</span>
+                  <span className="dem num">
+                    {socioEconomic.rows.length +
+                      nq57.rows.length +
+                      partyDevelopment.rows.length +
+                      publicInvestment.rows.length}
+                  </span>
+                  <ChevronDown className="tab-caret" aria-hidden="true" />
+                </button>
+                {expandedNavGroups['chi-tieu'] && (
+                  <div className="tab-submenu" role="group" aria-label="Danh mục chỉ tiêu">
+                    <button
+                      type="button"
+                      className={`tab-subitem${activeTab === 'chi-tieu-ktxh' ? ' is-active' : ''}`}
+                      role="tab"
+                      aria-selected={activeTab === 'chi-tieu-ktxh'}
+                      onClick={() => switchTab('chi-tieu-ktxh')}
+                    >
+                      <TrendingUp className="tab-subitem-ico" aria-hidden="true" />
+                      <span className="tab-subitem-label">Chỉ tiêu KT-XH</span>
+                      <span className="dem num">{socioEconomic.rows.length}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`tab-subitem${activeTab === 'chi-tieu-nq57' ? ' is-active' : ''}`}
+                      role="tab"
+                      aria-selected={activeTab === 'chi-tieu-nq57'}
+                      onClick={() => switchTab('chi-tieu-nq57')}
+                    >
+                      <Cpu className="tab-subitem-ico" aria-hidden="true" />
+                      <span className="tab-subitem-label">Chỉ tiêu NQ 57</span>
+                      <span className="dem num">{nq57.rows.length}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`tab-subitem${activeTab === 'chi-tieu-dang-vien' ? ' is-active' : ''}`}
+                      role="tab"
+                      aria-selected={activeTab === 'chi-tieu-dang-vien'}
+                      onClick={() => switchTab('chi-tieu-dang-vien')}
+                    >
+                      <UserPlus className="tab-subitem-ico" aria-hidden="true" />
+                      <span className="tab-subitem-label">Kết nạp Đảng viên mới</span>
+                      <span className="dem num">{partyDevelopment.rows.length}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`tab-subitem${activeTab === 'theo-doi-dau-tu-cong' ? ' is-active' : ''}`}
+                      role="tab"
+                      aria-selected={activeTab === 'theo-doi-dau-tu-cong'}
+                      onClick={() => switchTab('theo-doi-dau-tu-cong')}
+                    >
+                      <Landmark className="tab-subitem-ico" aria-hidden="true" />
+                      <span className="tab-subitem-label">Theo dõi đầu tư công</span>
+                      <span className="dem num">{publicInvestment.rows.length}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="tab-group">
+                <button
+                  type="button"
+                  className={`tab tab-menu-trigger${expandedNavGroups['he-thong'] ? ' is-open' : ''}`}
+                  role="tab"
+                  data-tab="he-thong"
+                  aria-selected={isSystemTabActive}
+                  aria-expanded={expandedNavGroups['he-thong']}
+                  onClick={() =>
+                    setExpandedNavGroups((prev) => ({
+                      ...prev,
+                      'he-thong': !prev['he-thong'],
+                    }))
+                  }
+                >
+                  {activeTab === 'lien-ket-drive' && isAdmin ? (
+                    <HardDrive className="tab-ico" aria-hidden="true" />
+                  ) : activeTab === 'nhat-ky' ? (
+                    <History className="tab-ico" aria-hidden="true" />
+                  ) : isAdmin ? (
+                    <ShieldCheck className="tab-ico" aria-hidden="true" />
+                  ) : currentAdmin ? (
+                    <UserCheck className="tab-ico" aria-hidden="true" />
+                  ) : (
+                    <LogIn className="tab-ico" aria-hidden="true" />
+                  )}
+                  <span className="tab-label">
+                    {isAdmin ? 'Quản trị hệ thống' : 'Nhật ký & Tài khoản'}
+                  </span>
+                  <ChevronDown className="tab-caret" aria-hidden="true" />
+                </button>
+                {expandedNavGroups['he-thong'] && (
+                  <div
+                    className="tab-submenu"
+                    role="group"
+                    aria-label="Quản trị hệ thống và nhật ký"
+                  >
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        className={`tab-subitem${activeTab === 'lien-ket-drive' ? ' is-active' : ''}`}
+                        role="tab"
+                        aria-selected={activeTab === 'lien-ket-drive'}
+                        onClick={() => switchTab('lien-ket-drive')}
+                      >
+                        <HardDrive className="tab-subitem-ico" aria-hidden="true" />
+                        <span className="tab-subitem-label">Liên kết Drive</span>
+                        {driveSummary || partyDriveSummary ? (
+                          <span className="dem num">
+                            {(driveSummary?.matchedFiles || 0) +
+                              (partyDriveSummary?.matchedFiles || 0)}
+                          </span>
+                        ) : null}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`tab-subitem${activeTab === 'nhat-ky' ? ' is-active' : ''}`}
+                      role="tab"
+                      aria-selected={activeTab === 'nhat-ky'}
+                      onClick={() => switchTab('nhat-ky')}
+                    >
+                      <History className="tab-subitem-ico" aria-hidden="true" />
+                      <span className="tab-subitem-label">Nhật ký cập nhật</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`tab-subitem${activeTab === 'quan-tri' ? ' is-active' : ''}`}
+                      role="tab"
+                      aria-selected={activeTab === 'quan-tri'}
+                      onClick={() => switchTab('quan-tri')}
+                    >
+                      {isAdmin ? (
+                        <ShieldCheck className="tab-subitem-ico" aria-hidden="true" />
+                      ) : currentAdmin ? (
+                        <UserCheck className="tab-subitem-ico" aria-hidden="true" />
+                      ) : (
+                        <LogIn className="tab-subitem-ico" aria-hidden="true" />
+                      )}
+                      <span className="tab-subitem-label">
+                        {isAdmin
+                          ? 'Quản trị & Phân quyền'
+                          : currentAdmin
+                            ? 'Tài khoản'
+                            : 'Đăng nhập Gmail'}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <SidebarVideoPanel
+              canUpload={canEditTasks && Boolean(authUser)}
+              isAdmin={isAdmin}
+              currentUserId={authUser?.uid || currentAdmin?.uid || currentAdmin?.id || ''}
+              isPhoneOnlyEditor={canEditTasks && !authUser}
+              onRequestGoogleLogin={() => void handleAppGoogleLogin()}
+              onNotify={notify}
+            />
+          </div>
+        </nav>
+
+        <div className="workspace-main">
+          <main className="wrap">
         {activeTab === 'tong-quan' && (
           <OverviewTab
             tasks={tasks}
@@ -2799,7 +2752,9 @@ export default function App() {
             onSelectTask={setSelectedTaskId}
           />
         )}
-      </main>
+          </main>
+        </div>
+      </div>
 
       <TaskDetailModal
         task={selectedTask}
