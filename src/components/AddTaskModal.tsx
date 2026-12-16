@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import type { LeadershipAssignment, Task, TaskWeight } from '../types/mission';
+import type {
+  LeadershipAssignment,
+  Task,
+  TaskHistoryItem,
+  TaskWeight,
+} from '../types/mission';
 import {
   formatFileSize,
   MAX_TASK_FILE_BYTES,
@@ -8,6 +13,7 @@ import {
 } from '../services/firestoreSync';
 import {
   analyzeAssignmentDocWithAI,
+  buildEvidenceResultText,
   decomposeAssignmentDocWithAI,
   extractAssignmentDocDetails,
   formatVanBanSymbolAndDate,
@@ -19,30 +25,13 @@ import {
   formatLeadershipSummary,
   generateNextTaskCode,
   hopLeISO,
+  khoaVB,
   LINH_VUC,
   NGUON,
   suggestLeadershipForTask,
 } from '../utils/missionHelpers';
-import { CoordinatingUnitsField } from './CoordinatingUnitsField';
+import { CoordinatingUnitsField, formatUnitList, parseUnitList } from './CoordinatingUnitsField';
 import { LeadershipAssignmentField } from './LeadershipAssignmentField';
-
-interface DecomposedTaskRow {
-  rowId: string;
-  selected: boolean;
-  ma: string;
-  isManualMa: boolean;
-  donVi: string;
-  phoiHop: string;
-  dauMoi: string;
-  noiDung: string;
-  linhVuc: string;
-  han: string;
-  hanRaw: string;
-  sourceQuote: string;
-  lanhDaoPhuTrach: LeadershipAssignment[];
-  manualLeadership: boolean;
-  trongSo: TaskWeight;
-}
 
 interface AddTaskModalProps {
   open: boolean;
@@ -54,6 +43,7 @@ interface AddTaskModalProps {
   tasks?: Task[];
   onClose: () => void;
   onSave: (task: Task) => void;
+  onUpdateTask?: (updated: Task) => void;
   onSaveMany?: (tasks: Task[]) => void;
   onPreviewFile?: (file: File, context: { ma?: string; vanBan?: string }) => void;
 }
@@ -68,7 +58,7 @@ export function AddTaskModal({
   tasks = [],
   onClose,
   onSave,
-  onSaveMany,
+  onUpdateTask,
   onPreviewFile,
 }: AddTaskModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -76,6 +66,9 @@ export function AddTaskModal({
   const parseRunIdRef = useRef(0);
   const lastAutoVanBanRef = useRef('');
   const lastAutoHanRef = useRef('');
+  const lastAutoKetQuaRef = useRef('');
+  const manualDonViTouchedRef = useRef(false);
+  const lastMatchedTaskIdRef = useRef<string | null>(null);
   const selectedFileBytesRef = useRef<Uint8Array | null>(null);
 
   const [nguon, setNguon] = useState('Ban Thường vụ Đảng ủy');
@@ -89,6 +82,7 @@ export function AddTaskModal({
   const [dauMoi, setDauMoi] = useState('');
   const [phoiHop, setPhoiHop] = useState('');
   const [han, setHan] = useState('');
+  const [ketQua, setKetQua] = useState('');
   const [ghiChu, setGhiChu] = useState('');
   const [lanhDaoPhuTrach, setLanhDaoPhuTrach] = useState<LeadershipAssignment[]>(
     () =>
@@ -110,7 +104,6 @@ export function AddTaskModal({
   const [verbatimText, setVerbatimText] = useState('');
   const [showVerbatim, setShowVerbatim] = useState(false);
   const [copiedVerbatim, setCopiedVerbatim] = useState(false);
-  const [decomposedRows, setDecomposedRows] = useState<DecomposedTaskRow[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -123,23 +116,87 @@ export function AddTaskModal({
     []
   );
 
+  const vanBanKey = useMemo(() => khoaVB(vanBan), [vanBan]);
+  const matchedTaskForVanBan = useMemo(() => {
+    if (!vanBanKey) return null;
+    return tasks.find((t) => khoaVB(t.vanBan) === vanBanKey) || null;
+  }, [tasks, vanBanKey]);
+
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
     if (open) {
       setError('');
-      if (!donVi && unitNames.length > 0) setDonVi(unitNames[0]);
+      if (!donVi && !manualDonViTouchedRef.current && unitNames.length > 0) {
+        setDonVi(unitNames[0]);
+      }
       if (!dlg.open) dlg.showModal();
     } else if (dlg.open) {
       dlg.close();
     }
   }, [open, donVi, unitNames]);
 
+  // Enforce 1 assignment document -> 1 task code automatically
   useEffect(() => {
-    if (open && !isManualMa) {
+    if (!open) return;
+    if (matchedTaskForVanBan) {
+      setMa(matchedTaskForVanBan.ma);
+      setIsManualMa(false);
+      if (lastMatchedTaskIdRef.current !== matchedTaskForVanBan.id) {
+        lastMatchedTaskIdRef.current = matchedTaskForVanBan.id;
+        const existingUnits = parseUnitList(matchedTaskForVanBan.donVi);
+        setDonVi((prev) => {
+          const merged = manualDonViTouchedRef.current
+            ? formatUnitList([...existingUnits, ...parseUnitList(prev)])
+            : formatUnitList(existingUnits);
+          return merged;
+        });
+        setPhoiHop((prev) => {
+          const existingCoord = parseUnitList(matchedTaskForVanBan.phoiHop);
+          const mergedCoord = formatUnitList([...existingCoord, ...parseUnitList(prev)]);
+          const leadKeys = new Set(existingUnits.map((u) => u.toLowerCase()));
+          return formatUnitList(
+            parseUnitList(mergedCoord).filter((u) => !leadKeys.has(u.toLowerCase()))
+          );
+        });
+        if (!noiDung.trim() && matchedTaskForVanBan.noiDung) {
+          setNoiDung(matchedTaskForVanBan.noiDung);
+        }
+        if (!linhVuc && matchedTaskForVanBan.linhVuc) {
+          setLinhVuc(matchedTaskForVanBan.linhVuc);
+        }
+        if (!dauMoi && matchedTaskForVanBan.dauMoi) {
+          setDauMoi(matchedTaskForVanBan.dauMoi);
+        }
+        if (!han && matchedTaskForVanBan.han) {
+          setHan(matchedTaskForVanBan.han);
+        }
+        if (!ketQua.trim() && matchedTaskForVanBan.ketQua) {
+          setKetQua(matchedTaskForVanBan.ketQua);
+        }
+        if (!ghiChu.trim() && matchedTaskForVanBan.ghiChu) {
+          setGhiChu(matchedTaskForVanBan.ghiChu);
+        }
+      }
+      return;
+    }
+
+    lastMatchedTaskIdRef.current = null;
+    if (!isManualMa) {
       setMa(suggestedMa);
     }
-  }, [open, isManualMa, suggestedMa]);
+  }, [
+    open,
+    matchedTaskForVanBan,
+    isManualMa,
+    suggestedMa,
+    noiDung,
+    linhVuc,
+    dauMoi,
+    han,
+    ketQua,
+    ghiChu,
+  ]);
 
   useEffect(() => {
     if (!manualLeadershipTouched) {
@@ -147,56 +204,30 @@ export function AddTaskModal({
     }
   }, [linhVuc, donVi, nguon, manualLeadershipTouched]);
 
-  const applyNguonToBatchRows = (nextNguon: string) => {
-    setDecomposedRows((prev) => {
-      if (prev.length === 0) return prev;
-      const virtualTasks: Task[] = [...tasks];
-      return prev.map((row) => {
-        const nextMa = row.isManualMa
-          ? row.ma
-          : generateNextTaskCode(nextNguon, virtualTasks);
-        virtualTasks.push({
-          id: `virtual-${row.rowId}`,
-          ma: nextMa,
-          nguon: nextNguon,
-          vanBan: '',
-          linhVuc: '',
-          noiDung: '',
-          donVi: '',
-          trangThai: 'Đang thực hiện',
-        });
-        const nextLeadership = row.manualLeadership
-          ? row.lanhDaoPhuTrach
-          : suggestLeadershipForTask({
-              linhVuc: row.linhVuc,
-              donVi: row.donVi,
-              nguon: nextNguon,
-            }).assignments;
-        return {
-          ...row,
-          ma: nextMa,
-          lanhDaoPhuTrach: nextLeadership,
-        };
-      });
-    });
-  };
-
   const normalizedMa = ma.trim().toUpperCase();
-  const isDuplicateMa = useMemo(
-    () =>
-      Boolean(normalizedMa) &&
-      tasks.some((t) => String(t.ma || '').trim().toUpperCase() === normalizedMa),
-    [normalizedMa, tasks]
-  );
+  const isDuplicateMa = useMemo(() => {
+    if (!normalizedMa) return false;
+    return tasks.some(
+      (t) =>
+        String(t.ma || '').trim().toUpperCase() === normalizedMa &&
+        t.id !== matchedTaskForVanBan?.id
+    );
+  }, [normalizedMa, tasks, matchedTaskForVanBan]);
 
-  const selectedDecomposedCount = useMemo(
-    () => decomposedRows.filter((r) => r.selected).length,
-    [decomposedRows]
-  );
-  const isBatchMode = decomposedRows.length > 0;
   const canAttachSelectedFile = Boolean(
     selectedFile && selectedFile.size > 0 && selectedFile.size <= MAX_TASK_FILE_BYTES
   );
+  const implementingUnitsCount = useMemo(() => parseUnitList(donVi).length, [donVi]);
+
+  const handleDonViChange = (nextDonVi: string) => {
+    manualDonViTouchedRef.current = true;
+    setDonVi(nextDonVi);
+    const nextLeadKeys = new Set(parseUnitList(nextDonVi).map((u) => u.toLowerCase()));
+    setPhoiHop((prev) => {
+      const filtered = parseUnitList(prev).filter((u) => !nextLeadKeys.has(u.toLowerCase()));
+      return formatUnitList(filtered);
+    });
+  };
 
   const resetDetectedDocState = () => {
     parseRunIdRef.current += 1;
@@ -209,7 +240,6 @@ export function AddTaskModal({
     setVerbatimText('');
     setShowVerbatim(false);
     setCopiedVerbatim(false);
-    setDecomposedRows([]);
   };
 
   const applyDetectedVanBan = (formatted: string) => {
@@ -236,6 +266,19 @@ export function AddTaskModal({
     });
   };
 
+  const applyDetectedKetQua = (snippet: string, mode: 'auto' | 'replace' = 'auto') => {
+    const clean = snippet.trim();
+    if (!clean) return;
+    setKetQua((prev) => {
+      const current = prev.trim();
+      if (mode === 'replace' || !current || current === lastAutoKetQuaRef.current) {
+        lastAutoKetQuaRef.current = clean;
+        return clean;
+      }
+      return prev;
+    });
+  };
+
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] || null;
     e.target.value = '';
@@ -256,10 +299,9 @@ export function AddTaskModal({
     selectedFileBytesRef.current = null;
     setSelectedFile(file);
     setReadingDoc(true);
-    setDecomposedRows([]);
     setVerbatimText('');
     setShowVerbatim(false);
-    setDocReadNote('Đang đọc số, ký hiệu và trích xuất nội dung văn bản từ tệp…');
+    setDocReadNote('Đang đọc số, ký hiệu và trích xuất tóm tắt nội dung từ tệp…');
     setDetectedSymbolValue('');
     setDetectedSubject('');
 
@@ -286,17 +328,25 @@ export function AddTaskModal({
         if (localInfo.extractedDeadline) {
           applyDetectedDeadline(localInfo.extractedDeadline);
         }
-
         if (localInfo.formattedVanBan) {
           applyDetectedVanBan(localInfo.formattedVanBan);
-          setDocReadNote(
-            `Đã đọc số, ký hiệu văn bản: ${localInfo.formattedVanBan}. Bấm "Đọc nguyên văn & phân rả nhiệm vụ" để tách nhiệm vụ cho từng cơ quan.`
+        }
+        if (localInfo.keyResults || localInfo.summary || localInfo.docTitle) {
+          applyDetectedKetQua(
+            buildEvidenceResultText({
+              fileName: file.name,
+              docSymbol: localInfo.docSymbol,
+              docDate: localInfo.docDate,
+              docTitle: localInfo.docTitle,
+              keyResults: localInfo.keyResults,
+              summary: localInfo.summary,
+              kind: 'task',
+            }),
+            'auto'
           );
-          setReadingDoc(false);
-          return;
         }
 
-        setDocReadNote('Đang đọc sâu số, ký hiệu văn bản…');
+        setDocReadNote('Đang đọc sâu và trích xuất tóm tắt kết quả từ tệp…');
         const aiResult = await analyzeAssignmentDocWithAI({
           fileName: file.name,
           mimeType: file.type,
@@ -319,12 +369,47 @@ export function AddTaskModal({
           const aiFormatted = formatVanBanSymbolAndDate(aiResult.docSymbol, aiResult.docDate);
           if (aiFormatted) {
             applyDetectedVanBan(aiFormatted);
-            setDocReadNote(
-              `Đã đọc số, ký hiệu văn bản: ${aiFormatted}. Bấm "Đọc nguyên văn & phân rả nhiệm vụ" để tách nhiệm vụ cho từng cơ quan.`
-            );
-            setReadingDoc(false);
-            return;
           }
+          if (aiResult.keyResults || aiResult.summary || aiResult.docTitle) {
+            applyDetectedKetQua(
+              buildEvidenceResultText({
+                fileName: file.name,
+                docSymbol: aiResult.docSymbol || localInfo.docSymbol,
+                docDate: aiResult.docDate || localInfo.docDate,
+                docTitle: aiResult.docTitle || localInfo.docTitle,
+                keyResults: aiResult.keyResults || localInfo.keyResults,
+                summary: aiResult.summary || localInfo.summary,
+                kind: 'task',
+              }),
+              'auto'
+            );
+          }
+          const resolvedVanBan = aiFormatted || localInfo.formattedVanBan;
+          const existingForDoc = resolvedVanBan
+            ? tasks.find((t) => khoaVB(t.vanBan) === khoaVB(resolvedVanBan))
+            : null;
+          setDocReadNote(
+            existingForDoc
+              ? `Văn bản (${resolvedVanBan}) đã có mã ${existingForDoc.ma} — hệ thống tự động giữ 1 mã nhiệm vụ này và cho phép thêm nhiều đơn vị thực hiện.`
+              : resolvedVanBan
+                ? `Đã đọc tệp (${resolvedVanBan}) và trích xuất tóm tắt vào ô Kết quả. Bấm "Đọc nguyên văn & tổng hợp đơn vị" để tự điền danh sách đơn vị thực hiện.`
+                : 'Đã tự động đọc tệp và trích xuất tóm tắt kết quả vào ô Kết quả.'
+          );
+          setReadingDoc(false);
+          return;
+        }
+
+        if (localInfo.formattedVanBan) {
+          const existingForDoc = tasks.find(
+            (t) => khoaVB(t.vanBan) === khoaVB(localInfo.formattedVanBan)
+          );
+          setDocReadNote(
+            existingForDoc
+              ? `Văn bản (${localInfo.formattedVanBan}) đã có mã ${existingForDoc.ma} — giữ 1 mã nhiệm vụ duy nhất và có thể thêm nhiều đơn vị thực hiện.`
+              : `Đã đọc số, ký hiệu văn bản: ${localInfo.formattedVanBan}. Bấm "Đọc nguyên văn & tổng hợp đơn vị" để lấy nội dung và các đơn vị thực hiện.`
+          );
+          setReadingDoc(false);
+          return;
         }
 
         const baseName = file.name.replace(/\.[^/.]+$/, '').replace(/[_]+/g, ' ').trim();
@@ -340,13 +425,13 @@ export function AddTaskModal({
         }
         setDocReadNote(
           localInfo.hasTextLayer
-            ? 'Đã đọc nội dung chữ từ tệp. Bấm "Đọc nguyên văn & phân rả nhiệm vụ" để tách nhiệm vụ cho từng cơ quan.'
-            : 'Tệp dạng scan/ảnh chưa có lớp chữ — bấm "Đọc nguyên văn & phân rả nhiệm vụ" để OCR toàn văn và tách nhiệm vụ theo cơ quan.'
+            ? 'Đã đọc nội dung chữ từ tệp và trích tóm tắt. Bấm "Đọc nguyên văn & tổng hợp đơn vị" để tự điền nội dung và các đơn vị thực hiện.'
+            : 'Tệp dạng scan/ảnh chưa có lớp chữ — bấm "Đọc nguyên văn & tổng hợp đơn vị" để OCR toàn văn và tổng hợp đơn vị thực hiện.'
         );
       } catch {
         if (parseRunIdRef.current !== runId) return;
         setDocReadNote(
-          'Vui lòng bấm "Đọc nguyên văn & phân rả nhiệm vụ" hoặc "Đọc văn bản" để kiểm tra tệp.'
+          'Vui lòng bấm "Đọc nguyên văn & tổng hợp đơn vị" hoặc "Đọc văn bản" để kiểm tra tệp.'
         );
       } finally {
         if (parseRunIdRef.current === runId) {
@@ -387,136 +472,132 @@ export function AddTaskModal({
       if (result.formattedVanBan) {
         applyDetectedVanBan(result.formattedVanBan);
       }
-      const nextNguon = result.nguonSuggested || nguon;
+      const nextNguon =
+        result.nguonSuggested && nguonChoices.includes(result.nguonSuggested)
+          ? result.nguonSuggested
+          : nguon;
       if (result.nguonSuggested && nguonChoices.includes(result.nguonSuggested)) {
         setNguon(result.nguonSuggested);
       }
 
+      const resolvedVanBanText = result.formattedVanBan || vanBan;
+      const resolvedVanBanKey = khoaVB(resolvedVanBanText);
+      const existingForDoc = resolvedVanBanKey
+        ? tasks.find((t) => khoaVB(t.vanBan) === resolvedVanBanKey) || null
+        : null;
+
       if (result.tasks.length === 0) {
         setDocReadNote(
-          'Đã đọc nguyên văn văn bản nhưng chưa phát hiện danh sách phân công cụ thể theo từng cơ quan. Bạn có thể tự nhập hoặc thêm dòng phân công thủ công.'
+          'Đã đọc nguyên văn văn bản nhưng chưa phát hiện bảng phân công cụ thể. Bạn có thể tự nhập nội dung và chọn nhiều đơn vị thực hiện.'
         );
         return;
       }
 
-      const virtualTasks: Task[] = [...tasks];
-      const rows: DecomposedTaskRow[] = result.tasks.map((cand, idx) => {
-        const nextMa = generateNextTaskCode(nextNguon, virtualTasks);
-        virtualTasks.push({
-          id: `virtual-init-${idx}`,
-          ma: nextMa,
-          nguon: nextNguon,
-          vanBan: '',
-          linhVuc: '',
-          noiDung: '',
-          donVi: '',
-          trangThai: 'Đang thực hiện',
-        });
-        const cleanDonVi = cand.donVi || unitNames[0] || '';
-        const suggestedLead = suggestLeadershipForTask({
-          linhVuc: cand.linhVuc,
-          donVi: cleanDonVi,
-          nguon: nextNguon,
-        }).assignments;
+      const extractedDonViList: string[] = [];
+      for (const cand of result.tasks) {
+        for (const unit of parseUnitList(cand.donVi)) {
+          extractedDonViList.push(unit);
+        }
+      }
+      const baseExistingDonVi = existingForDoc
+        ? parseUnitList(existingForDoc.donVi)
+        : manualDonViTouchedRef.current
+          ? parseUnitList(donVi)
+          : [];
+      const mergedDonViStr = formatUnitList([...baseExistingDonVi, ...extractedDonViList]);
+      const resolvedDonVi =
+        mergedDonViStr ||
+        formatUnitList(existingForDoc ? parseUnitList(existingForDoc.donVi) : [unitNames[0] || '']);
+      if (resolvedDonVi) {
+        manualDonViTouchedRef.current = true;
+        setDonVi(resolvedDonVi);
+      }
 
-        return {
-          rowId: `dec-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-          selected: true,
-          ma: nextMa,
-          isManualMa: false,
-          donVi: cleanDonVi,
-          phoiHop: cand.phoiHop,
-          dauMoi: cand.dauMoi,
-          noiDung: cand.noiDung,
-          linhVuc: cand.linhVuc,
-          han: cand.han,
-          hanRaw: cand.hanRaw,
-          sourceQuote: cand.sourceQuote,
-          lanhDaoPhuTrach: suggestedLead,
-          manualLeadership: false,
-          trongSo: 1,
-        };
-      });
+      const leadKeySet = new Set(parseUnitList(resolvedDonVi).map((u) => u.toLowerCase()));
+      const extractedPhoiHopList: string[] = [];
+      for (const cand of result.tasks) {
+        for (const unit of parseUnitList(cand.phoiHop)) {
+          if (!leadKeySet.has(unit.toLowerCase())) {
+            extractedPhoiHopList.push(unit);
+          }
+        }
+      }
+      const existingPhoiHop = existingForDoc
+        ? parseUnitList(existingForDoc.phoiHop)
+        : parseUnitList(phoiHop);
+      const mergedPhoiHop = formatUnitList(
+        [...existingPhoiHop, ...extractedPhoiHopList].filter(
+          (u) => !leadKeySet.has(u.toLowerCase())
+        )
+      );
+      setPhoiHop(mergedPhoiHop);
 
-      setDecomposedRows(rows);
+      const contentParts: string[] = [];
+      const seenContent = new Set<string>();
+      for (const cand of result.tasks) {
+        const txt = cand.noiDung.trim();
+        if (!txt) continue;
+        const formatted =
+          result.tasks.length > 1 && cand.donVi && !txt.toLowerCase().includes(cand.donVi.toLowerCase())
+            ? `- ${cand.donVi}: ${txt}`
+            : txt;
+        const key = formatted.toLowerCase();
+        if (!seenContent.has(key)) {
+          seenContent.add(key);
+          contentParts.push(formatted);
+        }
+      }
+      const consolidatedNoiDung = contentParts.join('\n').trim();
+      if (consolidatedNoiDung && !noiDung.trim()) {
+        setNoiDung(consolidatedNoiDung);
+      } else if (consolidatedNoiDung && existingForDoc && noiDung.trim() === existingForDoc.noiDung.trim()) {
+        // Keep existing or append only if useful; leave existing intact unless empty
+      } else if (consolidatedNoiDung) {
+        setNoiDung((prev) => (prev.trim() ? prev : consolidatedNoiDung));
+      }
+
+      const firstLinhVuc = result.tasks.find((t) => t.linhVuc)?.linhVuc || '';
+      if (firstLinhVuc && !linhVuc) {
+        setLinhVuc(firstLinhVuc);
+      }
+      const firstDauMoi = result.tasks.find((t) => t.dauMoi)?.dauMoi || '';
+      if (firstDauMoi && !dauMoi) {
+        setDauMoi(firstDauMoi);
+      }
+      const earliestHan = result.tasks.map((t) => t.han).filter(Boolean).sort()[0] || '';
+      if (earliestHan) {
+        applyDetectedDeadline(earliestHan);
+      }
+      const quoteList = [
+        ...new Set(result.tasks.map((t) => t.sourceQuote.trim()).filter(Boolean)),
+      ];
+      if (quoteList.length > 0 && !ghiChu.trim()) {
+        setGhiChu(`Căn cứ nguyên văn: ${quoteList.join(' | ')}`);
+      }
+
+      const targetCode = existingForDoc
+        ? existingForDoc.ma
+        : generateNextTaskCode(nextNguon, tasks);
+      if (existingForDoc) {
+        setMa(existingForDoc.ma);
+        setIsManualMa(false);
+      }
+
+      const unitCount = parseUnitList(resolvedDonVi).length;
       setDocReadNote(
-        `Đã đọc nguyên văn văn bản (${result.fullText.length.toLocaleString('vi-VN')} ký tự) và phân rả thành ${rows.length} nhiệm vụ theo từng cơ quan.`
+        existingForDoc
+          ? `Đã đọc nguyên văn (${result.fullText.length.toLocaleString('vi-VN')} ký tự). Văn bản này giữ nguyên 1 mã ${targetCode} và đã gộp ${unitCount} đơn vị thực hiện — bạn có thể thêm/bớt đơn vị bên dưới.`
+          : `Đã đọc nguyên văn (${result.fullText.length.toLocaleString('vi-VN')} ký tự), tự động cập nhật 1 mã nhiệm vụ (${targetCode}) với ${unitCount} đơn vị thực hiện.`
       );
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
-          : 'Không thể đọc nguyên văn và phân rả nhiệm vụ từ tệp văn bản.'
+          : 'Không thể đọc nguyên văn và tổng hợp thông tin từ tệp văn bản.'
       );
     } finally {
       setDecomposingDoc(false);
     }
-  };
-
-  const updateDecomposedRow = (
-    rowId: string,
-    updater: (row: DecomposedTaskRow) => DecomposedTaskRow
-  ) => {
-    setDecomposedRows((prev) =>
-      prev.map((row) => {
-        if (row.rowId !== rowId) return row;
-        const next = updater(row);
-        if (
-          !next.manualLeadership &&
-          (next.donVi !== row.donVi || next.linhVuc !== row.linhVuc)
-        ) {
-          return {
-            ...next,
-            lanhDaoPhuTrach: suggestLeadershipForTask({
-              linhVuc: next.linhVuc,
-              donVi: next.donVi,
-              nguon,
-            }).assignments,
-          };
-        }
-        return next;
-      })
-    );
-  };
-
-  const handleAddEmptyDecomposedRow = () => {
-    const virtualTasks: Task[] = [
-      ...tasks,
-      ...decomposedRows.map((r) => ({
-        id: r.rowId,
-        ma: r.ma,
-        nguon,
-        vanBan: '',
-        linhVuc: '',
-        noiDung: '',
-        donVi: '',
-        trangThai: 'Đang thực hiện',
-      })),
-    ];
-    const nextMa = generateNextTaskCode(nguon, virtualTasks);
-    const defaultDonVi = unitNames[0] || '';
-    const newRow: DecomposedTaskRow = {
-      rowId: `dec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      selected: true,
-      ma: nextMa,
-      isManualMa: false,
-      donVi: defaultDonVi,
-      phoiHop: '',
-      dauMoi: '',
-      noiDung: '',
-      linhVuc: '',
-      han: han || '',
-      hanRaw: '',
-      sourceQuote: '',
-      lanhDaoPhuTrach: suggestLeadershipForTask({
-        linhVuc: '',
-        donVi: defaultDonVi,
-        nguon,
-      }).assignments,
-      manualLeadership: false,
-      trongSo: 1,
-    };
-    setDecomposedRows((prev) => [...prev, newRow]);
   };
 
   const handleCopyVerbatim = async () => {
@@ -531,148 +612,58 @@ export function AddTaskModal({
   };
 
   const resetFormAndClose = () => {
+    manualDonViTouchedRef.current = false;
+    lastMatchedTaskIdRef.current = null;
     setIsManualMa(false);
     setMa('');
     setNoiDung('');
     setVanBan('');
+    setDonVi(unitNames[0] || '');
     setDauMoi('');
     setPhoiHop('');
     setHan('');
+    setKetQua('');
     setGhiChu('');
     setManualLeadershipTouched(false);
     setTrongSo(1);
-    setLanhDaoPhuTrach(suggestLeadershipForTask({ linhVuc, donVi, nguon }).assignments);
+    setLanhDaoPhuTrach(
+      suggestLeadershipForTask({ linhVuc, donVi: unitNames[0] || '', nguon }).assignments
+    );
     setSelectedFile(null);
     lastAutoVanBanRef.current = '';
     lastAutoHanRef.current = '';
+    lastAutoKetQuaRef.current = '';
     resetDetectedDocState();
     onClose();
-  };
-
-  const handleSaveDecomposedBatch = async () => {
-    if (saving) return;
-    const chosen = decomposedRows.filter((r) => r.selected);
-    if (chosen.length === 0) {
-      setError('Vui lòng chọn ít nhất 1 nhiệm vụ trong danh sách phân rả để lưu.');
-      return;
-    }
-
-    const seenCodes = new Set(
-      tasks.map((t) => String(t.ma || '').trim().toUpperCase()).filter(Boolean)
-    );
-
-    for (let i = 0; i < chosen.length; i += 1) {
-      const row = chosen[i];
-      const cleanCode = row.ma.trim().toUpperCase();
-      if (!cleanCode) {
-        setError(`Dòng phân rả #${i + 1} chưa có mã nhiệm vụ.`);
-        return;
-      }
-      if (seenCodes.has(cleanCode)) {
-        setError(
-          `Mã nhiệm vụ "${cleanCode}" bị trùng với nhiệm vụ đã có hoặc dòng khác đang chọn.`
-        );
-        return;
-      }
-      if (!row.noiDung.trim()) {
-        setError(`Nhiệm vụ ${cleanCode} chưa có nội dung nhiệm vụ.`);
-        return;
-      }
-      seenCodes.add(cleanCode);
-    }
-
-    setSaving(true);
-    setError('');
-    try {
-      const batchId = `batch-${Date.now()}`;
-      const sharedVbFile =
-        selectedFile && selectedFile.size <= MAX_TASK_FILE_BYTES
-          ? await uploadTaskAssignmentFile(writer || adminUid, selectedFile, batchId)
-          : undefined;
-
-      const nowISO = new Date().toISOString();
-      const createdTasks: Task[] = chosen.map((row, idx) => {
-        const cleanCode = row.ma.trim().toUpperCase();
-        const taskId = `task-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
-        const leadershipSummary = formatLeadershipSummary(row.lanhDaoPhuTrach);
-        return {
-          id: taskId,
-          ma: cleanCode,
-          nguon: nguon.trim(),
-          vanBan: vanBan.trim(),
-          linhVuc: row.linhVuc.trim(),
-          noiDung: row.noiDung.trim(),
-          donVi: row.donVi.trim(),
-          dauMoi: row.dauMoi.trim() || undefined,
-          phoiHop: row.phoiHop.trim() || undefined,
-          lanhDaoPhuTrach: row.lanhDaoPhuTrach.length > 0 ? row.lanhDaoPhuTrach : undefined,
-          trongSo: row.trongSo,
-          han: row.han || undefined,
-          hanGoc: row.han
-            ? `${row.han.slice(8, 10)}/${row.han.slice(5, 7)}/${row.han.slice(0, 4)}`
-            : row.hanRaw || undefined,
-          vbGiaoFile: sharedVbFile,
-          trangThai: 'Đang thực hiện',
-          tienDo: 0,
-          ketQua: '',
-          ghiChu: row.sourceQuote
-            ? `Căn cứ nguyên văn: ${row.sourceQuote}`
-            : ghiChu.trim() || undefined,
-          lichSu: [
-            {
-              luc: nowISO,
-              tt: 'Đang thực hiện',
-              td: 0,
-              nd: `Tạo nhiệm vụ ${cleanCode} (phân rả từ văn bản cho ${
-                row.donVi.trim() || 'chưa rõ đơn vị'
-              })${leadershipSummary ? ` · phụ trách: ${leadershipSummary}` : ''}${
-                row.trongSo > 1 ? ` · trọng số ×${row.trongSo}` : ''
-              }${sharedVbFile ? ` · đính kèm VB giao: ${sharedVbFile.name}` : ''}`,
-            },
-          ],
-          taoLuc: nowISO,
-          capNhat: nowISO,
-        };
-      });
-
-      if (onSaveMany) {
-        onSaveMany(createdTasks);
-      } else {
-        for (const t of createdTasks) {
-          onSave(t);
-        }
-      }
-      resetFormAndClose();
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Không thể lưu danh sách nhiệm vụ đã phân rả.'
-      );
-    } finally {
-      setSaving(false);
-    }
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (saving) return;
 
-    if (isBatchMode) {
-      await handleSaveDecomposedBatch();
-      return;
-    }
-
-    const cleanMa = ma.trim().toUpperCase();
+    const cleanMa = (matchedTaskForVanBan ? matchedTaskForVanBan.ma : ma).trim().toUpperCase();
     const cleanNoiDung = noiDung.trim();
+    const cleanDonVi = formatUnitList(parseUnitList(donVi));
+    const leadKeySet = new Set(parseUnitList(cleanDonVi).map((u) => u.toLowerCase()));
+    const cleanPhoiHop = formatUnitList(
+      parseUnitList(phoiHop).filter((u) => !leadKeySet.has(u.toLowerCase()))
+    );
+
     if (!cleanMa) {
       setError(`Vui lòng nhập mã nhiệm vụ (ví dụ: ${suggestedMa}).`);
       return;
     }
-    if (tasks.some((t) => String(t.ma || '').trim().toUpperCase() === cleanMa)) {
+    if (
+      !matchedTaskForVanBan &&
+      tasks.some((t) => String(t.ma || '').trim().toUpperCase() === cleanMa)
+    ) {
       setError(
         `Mã nhiệm vụ "${cleanMa}" đã tồn tại. Vui lòng nhập mã khác hoặc chọn mã tự động (${suggestedMa}).`
       );
+      return;
+    }
+    if (!cleanDonVi) {
+      setError('Vui lòng chọn hoặc nhập ít nhất 1 đơn vị thực hiện.');
       return;
     }
     if (!cleanNoiDung) {
@@ -682,7 +673,7 @@ export function AddTaskModal({
 
     if (selectedFile && selectedFile.size > MAX_TASK_FILE_BYTES) {
       setError(
-        `Tệp "${selectedFile.name}" (${formatFileSize(selectedFile.size)}) vượt quá giới hạn 700 KB để lưu đính kèm trực tiếp lên Firebase. Bạn có thể bấm "Đọc nguyên văn & phân rả nhiệm vụ" để tách nhiệm vụ trước, hoặc nén nhẹ tệp dưới 700 KB.`
+        `Tệp "${selectedFile.name}" (${formatFileSize(selectedFile.size)}) vượt quá giới hạn 700 KB để lưu đính kèm trực tiếp lên Firebase. Bạn có thể bấm "Đọc nguyên văn & tổng hợp đơn vị" để trích thông tin trước, hoặc nén nhẹ tệp dưới 700 KB.`
       );
       return;
     }
@@ -690,23 +681,68 @@ export function AddTaskModal({
     setSaving(true);
     setError('');
     try {
-      const taskId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const targetTaskId =
+        matchedTaskForVanBan?.id ||
+        `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const vbGiaoFile = selectedFile
-        ? await uploadTaskAssignmentFile(writer || adminUid, selectedFile, taskId)
-        : undefined;
+        ? await uploadTaskAssignmentFile(writer || adminUid, selectedFile, targetTaskId)
+        : matchedTaskForVanBan?.vbGiaoFile;
 
       const nowISO = new Date().toISOString();
       const leadershipSummary = formatLeadershipSummary(lanhDaoPhuTrach);
+
+      if (matchedTaskForVanBan && onUpdateTask) {
+        const existingHistory = Array.isArray(matchedTaskForVanBan.lichSu)
+          ? [...matchedTaskForVanBan.lichSu]
+          : [];
+        const entry: TaskHistoryItem = {
+          luc: nowISO,
+          tt: matchedTaskForVanBan.trangThai || 'Đang thực hiện',
+          td: Number(matchedTaskForVanBan.tienDo ?? 0),
+          nd: `Cập nhật nhiệm vụ ${cleanMa} từ cùng văn bản (${cleanDonVi})${
+            leadershipSummary ? ` · phụ trách: ${leadershipSummary}` : ''
+          }${vbGiaoFile && selectedFile ? ` · đính kèm VB giao: ${vbGiaoFile.name}` : ''}`,
+        };
+        existingHistory.push(entry);
+
+        const updatedTask: Task = {
+          ...matchedTaskForVanBan,
+          ma: cleanMa,
+          nguon: nguon.trim() || matchedTaskForVanBan.nguon,
+          vanBan: vanBan.trim() || matchedTaskForVanBan.vanBan,
+          linhVuc: linhVuc.trim() || matchedTaskForVanBan.linhVuc,
+          noiDung: cleanNoiDung,
+          donVi: cleanDonVi,
+          dauMoi: dauMoi.trim() || undefined,
+          phoiHop: cleanPhoiHop || undefined,
+          lanhDaoPhuTrach: lanhDaoPhuTrach.length > 0 ? lanhDaoPhuTrach : undefined,
+          trongSo,
+          han: han || matchedTaskForVanBan.han || undefined,
+          hanGoc: han
+            ? `${han.slice(8, 10)}/${han.slice(5, 7)}/${han.slice(0, 4)}`
+            : matchedTaskForVanBan.hanGoc,
+          vbGiaoFile,
+          ketQua: ketQua.trim() || matchedTaskForVanBan.ketQua || '',
+          ghiChu: ghiChu.trim() || undefined,
+          lichSu: existingHistory,
+          capNhat: nowISO,
+        };
+
+        onUpdateTask(updatedTask);
+        resetFormAndClose();
+        return;
+      }
+
       const newTask: Task = {
-        id: taskId,
+        id: targetTaskId,
         ma: cleanMa,
         nguon: nguon.trim(),
         vanBan: vanBan.trim(),
         linhVuc: linhVuc.trim(),
         noiDung: cleanNoiDung,
-        donVi: donVi.trim(),
+        donVi: cleanDonVi,
         dauMoi: dauMoi.trim() || undefined,
-        phoiHop: phoiHop.trim() || undefined,
+        phoiHop: cleanPhoiHop || undefined,
         lanhDaoPhuTrach: lanhDaoPhuTrach.length > 0 ? lanhDaoPhuTrach : undefined,
         trongSo,
         han: han || undefined,
@@ -714,14 +750,14 @@ export function AddTaskModal({
         vbGiaoFile,
         trangThai: 'Đang thực hiện',
         tienDo: 0,
-        ketQua: '',
+        ketQua: ketQua.trim(),
         ghiChu: ghiChu.trim() || undefined,
         lichSu: [
           {
             luc: nowISO,
             tt: 'Đang thực hiện',
             td: 0,
-            nd: `Tạo mới nhiệm vụ ${cleanMa} (${donVi.trim() || 'chưa rõ đơn vị'})${
+            nd: `Tạo mới nhiệm vụ ${cleanMa} (${cleanDonVi})${
               leadershipSummary ? ` · phụ trách: ${leadershipSummary}` : ''
             }${trongSo > 1 ? ` · trọng số ×${trongSo}` : ''}${
               vbGiaoFile ? ` · đính kèm VB giao: ${vbGiaoFile.name}` : ''
@@ -753,7 +789,7 @@ export function AddTaskModal({
     <dialog
       ref={dialogRef}
       id="dlg-them"
-      className={isBatchMode || showVerbatim ? 'dlg-wide' : undefined}
+      className={showVerbatim ? 'dlg-wide' : undefined}
       aria-labelledby="dlg-them-tieude"
       onCancel={(e) => {
         e.preventDefault();
@@ -766,10 +802,10 @@ export function AddTaskModal({
       <form onSubmit={(e) => void handleSubmit(e)}>
         <div className="dlg-dau">
           <h2 id="dlg-them-tieude">
-            {openForDecompose && !isBatchMode
-              ? 'Tách & thêm nhiệm vụ từ văn bản'
-              : isBatchMode
-                ? `Phân rả nhiệm vụ theo từng cơ quan (${selectedDecomposedCount}/${decomposedRows.length})`
+            {matchedTaskForVanBan
+              ? `Cập nhật nhiệm vụ ${matchedTaskForVanBan.ma} (theo văn bản đã có)`
+              : openForDecompose
+                ? 'Đọc văn bản & tạo nhiệm vụ'
                 : 'Thêm nhiệm vụ mới'}
           </h2>
           <button
@@ -794,10 +830,10 @@ export function AddTaskModal({
             </div>
           )}
 
-          {/* Upload & verbatim reading + multi-task decomposition section */}
+          {/* Upload & verbatim reading */}
           <div className="o day">
             <span>
-              Tệp văn bản giao nhiệm vụ (tự đọc nguyên văn, số ký hiệu &amp; phân rả nhiệm vụ theo cơ quan)
+              Tệp văn bản giao nhiệm vụ (mỗi văn bản chỉ cập nhật 1 mã nhiệm vụ, tự tổng hợp nhiều đơn vị thực hiện)
             </span>
             <div className={`vb-upload-box${openForDecompose ? ' is-highlight' : ''}`}>
               <input
@@ -814,13 +850,13 @@ export function AddTaskModal({
                     <span className="chuthich">({formatFileSize(selectedFile.size)})</span>
                     {!canAttachSelectedFile && (
                       <span className="chuthich" style={{ color: 'var(--st-warn)' }}>
-                        · Tệp &gt; 700 KB: vẫn đọc nguyên văn &amp; phân rả nhiệm vụ bình thường (không lưu tệp gốc đính kèm)
+                        · Tệp &gt; 700 KB: vẫn đọc nguyên văn &amp; tổng hợp đơn vị bình thường (không lưu tệp gốc đính kèm)
                       </span>
                     )}
                   </>
                 ) : (
                   <span className="chuthich">
-                    Hỗ trợ PDF (kể cả bản scan), Word (.docx), Excel (.xlsx), ảnh chụp (PNG/JPG) hoặc TXT — tối đa 15 MB để đọc &amp; phân rả; tối đa 700 KB nếu lưu đính kèm trực tiếp
+                    Hỗ trợ PDF (kể cả bản scan), Word (.docx), Excel (.xlsx), ảnh chụp (PNG/JPG) hoặc TXT — tối đa 15 MB để đọc &amp; phân tích; tối đa 700 KB nếu lưu đính kèm trực tiếp
                   </span>
                 )}
               </div>
@@ -833,8 +869,8 @@ export function AddTaskModal({
                     onClick={() => void handleDecomposeDocument()}
                   >
                     {decomposingDoc
-                      ? 'Đang đọc nguyên văn & phân rả…'
-                      : 'Đọc nguyên văn & phân rả nhiệm vụ'}
+                      ? 'Đang đọc nguyên văn & tổng hợp…'
+                      : 'Đọc nguyên văn & tổng hợp đơn vị'}
                   </button>
                 ) : null}
                 {selectedFile && onPreviewFile ? (
@@ -892,7 +928,7 @@ export function AddTaskModal({
               <div className="vb-read-status" role="status">
                 <span>
                   {decomposingDoc
-                    ? 'Đang đọc toàn bộ nguyên văn văn bản và tách nhiệm vụ cho từng cơ quan…'
+                    ? 'Đang đọc toàn bộ nguyên văn văn bản và tổng hợp các đơn vị thực hiện…'
                     : docReadNote || 'Đang đọc văn bản…'}
                 </span>
               </div>
@@ -931,16 +967,11 @@ export function AddTaskModal({
             </div>
           )}
 
-          {/* Common document source & symbol (shared in both single & batch modes) */}
-          <label className={isBatchMode ? 'o nua' : 'o'}>
+          <label className="o">
             <span>Nguồn giao</span>
             <select
               value={nguon}
-              onChange={(e) => {
-                const nextNguon = e.target.value;
-                setNguon(nextNguon);
-                applyNguonToBatchRows(nextNguon);
-              }}
+              onChange={(e) => setNguon(e.target.value)}
             >
               {nguonChoices.map((n) => (
                 <option key={n} value={n}>
@@ -950,7 +981,7 @@ export function AddTaskModal({
             </select>
           </label>
 
-          <label className={isBatchMode ? 'o nua' : 'o'}>
+          <label className="o">
             <span>Văn bản giao</span>
             <input
               type="text"
@@ -975,501 +1006,249 @@ export function AddTaskModal({
             )}
           </label>
 
-          {isBatchMode ? (
-            <div className="o day">
-              <div className="vb-decompose-panel">
-                <div className="vb-decompose-head">
-                  <div>
-                    <b>Nhiệm vụ phân rả cho từng cơ quan</b>
-                    <span className="chuthich" style={{ marginLeft: '8px' }}>
-                      Đã chọn {selectedDecomposedCount}/{decomposedRows.length} nhiệm vụ để lưu
-                    </span>
-                  </div>
-                  <div className="vb-upload-actions">
-                    <button
-                      type="button"
-                      className="btn nho"
-                      onClick={() =>
-                        setDecomposedRows((prev) => prev.map((r) => ({ ...r, selected: true })))
-                      }
-                    >
-                      Chọn tất cả
-                    </button>
-                    <button
-                      type="button"
-                      className="btn nho"
-                      onClick={() =>
-                        setDecomposedRows((prev) => prev.map((r) => ({ ...r, selected: false })))
-                      }
-                    >
-                      Bỏ chọn
-                    </button>
-                    <button
-                      type="button"
-                      className="btn nho"
-                      onClick={handleAddEmptyDecomposedRow}
-                    >
-                      + Thêm dòng
-                    </button>
-                    <button
-                      type="button"
-                      className="btn nho"
-                      onClick={() => setDecomposedRows([])}
-                    >
-                      Nhập 1 nhiệm vụ lẻ
-                    </button>
-                  </div>
-                </div>
-
-                <div className="vb-decompose-list">
-                  {decomposedRows.map((row, idx) => {
-                    const cleanRowMa = row.ma.trim().toUpperCase();
-                    const duplicateInExisting =
-                      Boolean(cleanRowMa) &&
-                      tasks.some((t) => String(t.ma || '').trim().toUpperCase() === cleanRowMa);
-                    const duplicateInBatch =
-                      Boolean(cleanRowMa) &&
-                      decomposedRows.some(
-                        (other) =>
-                          other.rowId !== row.rowId &&
-                          other.selected &&
-                          other.ma.trim().toUpperCase() === cleanRowMa
-                      );
-                    const customUnitOutsideList =
-                      row.donVi.trim() && !allKnownUnits.includes(row.donVi.trim());
-
-                    return (
-                      <div
-                        key={row.rowId}
-                        className={`vb-decompose-item${row.selected ? '' : ' is-muted'}`}
-                      >
-                        <div className="vb-decompose-item-top">
-                          <label className="vb-decompose-check">
-                            <input
-                              type="checkbox"
-                              checked={row.selected}
-                              onChange={(e) =>
-                                updateDecomposedRow(row.rowId, (r) => ({
-                                  ...r,
-                                  selected: e.target.checked,
-                                }))
-                              }
-                            />
-                            <b>Nhiệm vụ #{idx + 1}</b>
-                          </label>
-                          <button
-                            type="button"
-                            className="btn nho"
-                            style={{ color: 'var(--st-crit)' }}
-                            onClick={() =>
-                              setDecomposedRows((prev) =>
-                                prev.filter((item) => item.rowId !== row.rowId)
-                              )
-                            }
-                          >
-                            Xóa dòng
-                          </button>
-                        </div>
-
-                        <div className="vb-decompose-grid">
-                          <label className="o">
-                            <span>Mã nhiệm vụ *</span>
-                            <input
-                              type="text"
-                              value={row.ma}
-                              onChange={(e) =>
-                                updateDecomposedRow(row.rowId, (r) => ({
-                                  ...r,
-                                  isManualMa: true,
-                                  ma: e.target.value,
-                                }))
-                              }
-                            />
-                            {(duplicateInExisting || duplicateInBatch) && (
-                              <span className="chuthich" style={{ color: 'var(--st-crit)' }}>
-                                Mã {cleanRowMa} bị trùng
-                              </span>
-                            )}
-                          </label>
-
-                          <label className="o">
-                            <span>Đơn vị chủ trì *</span>
-                            <select
-                              value={row.donVi}
-                              onChange={(e) =>
-                                updateDecomposedRow(row.rowId, (r) => ({
-                                  ...r,
-                                  donVi: e.target.value,
-                                }))
-                              }
-                            >
-                              <option value="">-- Chọn đơn vị --</option>
-                              {customUnitOutsideList && (
-                                <option value={row.donVi.trim()}>{row.donVi.trim()}</option>
-                              )}
-                              <optgroup label="Giao chung theo khối">
-                                {COLLECTIVE_UNIT_OPTIONS.map((u) => (
-                                  <option key={u} value={u}>
-                                    {u}
-                                  </option>
-                                ))}
-                              </optgroup>
-                              <optgroup label="Cơ quan, đơn vị cấp xã">
-                                {unitNames.map((u) => (
-                                  <option key={u} value={u}>
-                                    {u}
-                                  </option>
-                                ))}
-                              </optgroup>
-                              {partyUnitNames.length > 0 && (
-                                <optgroup label="Tổ chức cơ sở Đảng">
-                                  {partyUnitNames
-                                    .filter((p) => !unitNames.includes(p))
-                                    .map((p) => (
-                                      <option key={p} value={p}>
-                                        {p}
-                                      </option>
-                                    ))}
-                                </optgroup>
-                              )}
-                            </select>
-                          </label>
-
-                          <label className="o">
-                            <span>Hạn hoàn thành</span>
-                            <input
-                              type="date"
-                              value={row.han}
-                              min="2024-01-01"
-                              onChange={(e) =>
-                                updateDecomposedRow(row.rowId, (r) => ({
-                                  ...r,
-                                  han: e.target.value,
-                                }))
-                              }
-                            />
-                            {!row.han && row.hanRaw ? (
-                              <span className="chuthich">Trong văn bản: {row.hanRaw}</span>
-                            ) : null}
-                          </label>
-
-                          <label className="o nua">
-                            <span>Lĩnh vực</span>
-                            <select
-                              value={row.linhVuc}
-                              onChange={(e) =>
-                                updateDecomposedRow(row.rowId, (r) => ({
-                                  ...r,
-                                  linhVuc: e.target.value,
-                                }))
-                              }
-                            >
-                              <option value="">-- Chọn lĩnh vực --</option>
-                              {LINH_VUC.map((lv) => (
-                                <option key={lv} value={lv}>
-                                  {lv}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-
-                          <label className="o nua">
-                            <span>Cơ quan đầu mối</span>
-                            <select
-                              value={row.dauMoi}
-                              onChange={(e) =>
-                                updateDecomposedRow(row.rowId, (r) => ({
-                                  ...r,
-                                  dauMoi: e.target.value,
-                                }))
-                              }
-                            >
-                              <option value="">-- Chọn cơ quan đầu mối --</option>
-                              {CO_QUAN_DAU_MOI.map((cq) => (
-                                <option key={cq} value={cq}>
-                                  {cq}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-
-                          <CoordinatingUnitsField
-                            value={row.phoiHop}
-                            editable={true}
-                            unitNames={unitNames}
-                            partyUnitNames={partyUnitNames}
-                            leadUnit={row.donVi}
-                            onChange={(next) =>
-                              updateDecomposedRow(row.rowId, (r) => ({
-                                ...r,
-                                phoiHop: next,
-                              }))
-                            }
-                          />
-
-                          <label className="o day">
-                            <span>Nội dung nhiệm vụ giao cho cơ quan này *</span>
-                            <textarea
-                              rows={2}
-                              value={row.noiDung}
-                              onChange={(e) =>
-                                updateDecomposedRow(row.rowId, (r) => ({
-                                  ...r,
-                                  noiDung: e.target.value,
-                                }))
-                              }
-                            />
-                          </label>
-
-                          <div className="o day">
-                            <LeadershipAssignmentField
-                              assignments={row.lanhDaoPhuTrach}
-                              trongSo={row.trongSo}
-                              linhVuc={row.linhVuc}
-                              donVi={row.donVi}
-                              nguon={nguon}
-                              editable={true}
-                              isAutoSuggested={!row.manualLeadership}
-                              onChangeAssignments={(next) =>
-                                updateDecomposedRow(row.rowId, (r) => ({
-                                  ...r,
-                                  manualLeadership: true,
-                                  lanhDaoPhuTrach: next,
-                                }))
-                              }
-                              onChangeTrongSo={(w) =>
-                                updateDecomposedRow(row.rowId, (r) => ({
-                                  ...r,
-                                  trongSo: w,
-                                }))
-                              }
-                              onApplyAutoSuggestion={() =>
-                                updateDecomposedRow(row.rowId, (r) => ({
-                                  ...r,
-                                  manualLeadership: false,
-                                  lanhDaoPhuTrach: suggestLeadershipForTask({
-                                    linhVuc: r.linhVuc,
-                                    donVi: r.donVi,
-                                    nguon,
-                                  }).assignments,
-                                }))
-                              }
-                            />
-                          </div>
-
-                          {row.sourceQuote ? (
-                            <div className="o day vb-decompose-quote">
-                              <b>Căn cứ nguyên văn:</b> “{row.sourceQuote}”
-                            </div>
-                          ) : null}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+          <label className="o">
+            <span>Mã nhiệm vụ *</span>
+            <input
+              type="text"
+              value={matchedTaskForVanBan ? matchedTaskForVanBan.ma : ma}
+              readOnly={Boolean(matchedTaskForVanBan)}
+              onChange={(e) => {
+                if (matchedTaskForVanBan) return;
+                setIsManualMa(true);
+                setMa(e.target.value);
+              }}
+              placeholder={`Ví dụ: ${suggestedMa}`}
+              required
+            />
+            {matchedTaskForVanBan ? (
+              <div className="vb-read-status">
+                <span>
+                  Văn bản này đã có mã <b>{matchedTaskForVanBan.ma}</b> — mỗi văn bản chỉ tự động cập nhật 1 mã nhiệm vụ. Lưu sẽ cập nhật và gộp thêm đơn vị thực hiện vào mã này.
+                </span>
               </div>
-            </div>
-          ) : (
-            <>
-              <label className="o">
-                <span>Mã nhiệm vụ *</span>
-                <input
-                  type="text"
-                  value={ma}
-                  onChange={(e) => {
-                    setIsManualMa(true);
-                    setMa(e.target.value);
+            ) : isDuplicateMa ? (
+              <div className="vb-read-status">
+                <span>Mã {normalizedMa} đã tồn tại.</span>
+                <button
+                  type="button"
+                  className="btn nho"
+                  onClick={() => {
+                    setIsManualMa(false);
+                    setMa(suggestedMa);
                   }}
-                  placeholder={`Ví dụ: ${suggestedMa}`}
-                  required
-                />
-                {isDuplicateMa ? (
-                  <div className="vb-read-status">
-                    <span>Mã {normalizedMa} đã tồn tại.</span>
-                    <button
-                      type="button"
-                      className="btn nho"
-                      onClick={() => {
-                        setIsManualMa(false);
-                        setMa(suggestedMa);
-                      }}
-                    >
-                      Dùng mã tự động ({suggestedMa})
-                    </button>
-                  </div>
-                ) : isManualMa && normalizedMa !== suggestedMa ? (
-                  <div className="vb-read-status">
-                    <span>Mã tự động tiếp theo: {suggestedMa}</span>
-                    <button
-                      type="button"
-                      className="btn nho"
-                      onClick={() => {
-                        setIsManualMa(false);
-                        setMa(suggestedMa);
-                      }}
-                    >
-                      Dùng mã tự động
-                    </button>
-                  </div>
-                ) : (
-                  <span className="chuthich">Tự động nhảy mã theo nguồn giao ({suggestedMa})</span>
-                )}
-              </label>
+                >
+                  Dùng mã tự động ({suggestedMa})
+                </button>
+              </div>
+            ) : isManualMa && normalizedMa !== suggestedMa ? (
+              <div className="vb-read-status">
+                <span>Mã tự động tiếp theo: {suggestedMa}</span>
+                <button
+                  type="button"
+                  className="btn nho"
+                  onClick={() => {
+                    setIsManualMa(false);
+                    setMa(suggestedMa);
+                  }}
+                >
+                  Dùng mã tự động
+                </button>
+              </div>
+            ) : (
+              <span className="chuthich">
+                Tự động cập nhật 1 mã duy nhất theo văn bản &amp; nguồn giao ({suggestedMa})
+              </span>
+            )}
+          </label>
 
-              <label className="o">
-                <span>Đơn vị chủ trì *</span>
-                <select value={donVi} onChange={(e) => setDonVi(e.target.value)}>
-                  <option value="">-- Chọn đơn vị --</option>
-                  <optgroup label="Giao chung theo khối">
-                    {COLLECTIVE_UNIT_OPTIONS.map((u) => (
-                      <option key={u} value={u}>
-                        {u}
-                      </option>
-                    ))}
-                  </optgroup>
-                  {partyUnitNames.length > 0 ? (
-                    <>
-                      <optgroup label="Cơ quan, đơn vị cấp xã">
-                        {unitNames.map((u) => (
-                          <option key={u} value={u}>
-                            {u}
-                          </option>
-                        ))}
-                      </optgroup>
-                      <optgroup label="Tổ chức cơ sở Đảng">
-                        {partyUnitNames
-                          .filter((p) => !unitNames.includes(p))
-                          .map((p) => (
-                            <option key={p} value={p}>
-                              {p}
-                            </option>
-                          ))}
-                      </optgroup>
-                    </>
-                  ) : (
-                    <optgroup label="Cơ quan, đơn vị cấp xã">
-                      {unitNames.map((u) => (
-                        <option key={u} value={u}>
-                          {u}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                </select>
-              </label>
+          <label className="o">
+            <span>Hạn hoàn thành</span>
+            <input
+              type="date"
+              value={han}
+              min="2024-01-01"
+              onChange={(e) => setHan(e.target.value)}
+            />
+          </label>
 
-              <label className="o">
-                <span>Hạn hoàn thành</span>
-                <input
-                  type="date"
-                  value={han}
-                  min="2024-01-01"
-                  onChange={(e) => setHan(e.target.value)}
-                />
-              </label>
+          <CoordinatingUnitsField
+            id="add-donVi"
+            label="Đơn vị thực hiện (chủ trì)"
+            required={true}
+            value={donVi}
+            editable={true}
+            unitNames={unitNames}
+            partyUnitNames={partyUnitNames}
+            emptyText="Chưa chọn đơn vị thực hiện. Có thể chọn 1 hoặc thêm nhiều đơn vị thực hiện cùng văn bản này."
+            readonlyEmptyText="Chưa có đơn vị thực hiện"
+            selectPlaceholder="-- + Chọn thêm đơn vị thực hiện --"
+            customPlaceholder="Hoặc nhập thêm đơn vị thực hiện (ngăn cách ;)..."
+            onChange={handleDonViChange}
+          />
 
-              <label className="o">
-                <span>Lĩnh vực</span>
-                <select value={linhVuc} onChange={(e) => setLinhVuc(e.target.value)}>
-                  <option value="">-- Chọn lĩnh vực --</option>
-                  {LINH_VUC.map((lv) => (
-                    <option key={lv} value={lv}>
-                      {lv}
-                    </option>
-                  ))}
-                </select>
-              </label>
+          <label className="o">
+            <span>Lĩnh vực</span>
+            <select value={linhVuc} onChange={(e) => setLinhVuc(e.target.value)}>
+              <option value="">-- Chọn lĩnh vực --</option>
+              {LINH_VUC.map((lv) => (
+                <option key={lv} value={lv}>
+                  {lv}
+                </option>
+              ))}
+            </select>
+          </label>
 
-              <label className="o day">
-                <span>Tên cơ quan đầu mối</span>
-                <select value={dauMoi} onChange={(e) => setDauMoi(e.target.value)}>
-                  <option value="">-- Chọn cơ quan đầu mối --</option>
-                  {CO_QUAN_DAU_MOI.map((cq) => (
-                    <option key={cq} value={cq}>
-                      {cq}
-                    </option>
-                  ))}
-                </select>
-              </label>
+          <label className="o">
+            <span>Tên cơ quan đầu mối</span>
+            <select value={dauMoi} onChange={(e) => setDauMoi(e.target.value)}>
+              <option value="">-- Chọn cơ quan đầu mối --</option>
+              {CO_QUAN_DAU_MOI.map((cq) => (
+                <option key={cq} value={cq}>
+                  {cq}
+                </option>
+              ))}
+            </select>
+          </label>
 
-              <CoordinatingUnitsField
-                value={phoiHop}
-                editable={true}
-                unitNames={unitNames}
-                partyUnitNames={partyUnitNames}
-                leadUnit={donVi}
-                onChange={setPhoiHop}
-              />
+          <CoordinatingUnitsField
+            id="add-phoiHop"
+            value={phoiHop}
+            editable={true}
+            unitNames={unitNames}
+            partyUnitNames={partyUnitNames}
+            leadUnit={donVi}
+            disabledUnitRoleLabel=" (Đang thực hiện)"
+            onChange={setPhoiHop}
+          />
 
-              <label className="o day">
-                <span>Nội dung nhiệm vụ *</span>
-                <textarea
-                  rows={3}
-                  value={noiDung}
-                  onChange={(e) => setNoiDung(e.target.value)}
-                  placeholder="Nhập nội dung nhiệm vụ được giao..."
-                  required={!isBatchMode}
-                />
-                {detectedSubject && !noiDung.trim() && (
-                  <div className="vb-read-status">
-                    <span>
-                      Trích yếu đọc được: <b>{detectedSubject}</b>
-                    </span>
-                    <button
-                      type="button"
-                      className="btn nho"
-                      onClick={() => setNoiDung(detectedSubject)}
-                    >
-                      Điền vào nội dung
-                    </button>
-                  </div>
-                )}
-              </label>
+          <label className="o day">
+            <span>Nội dung nhiệm vụ *</span>
+            <textarea
+              rows={3}
+              value={noiDung}
+              onChange={(e) => setNoiDung(e.target.value)}
+              placeholder="Nhập nội dung nhiệm vụ được giao..."
+              required
+            />
+            {detectedSubject && !noiDung.trim() && (
+              <div className="vb-read-status">
+                <span>
+                  Trích yếu đọc được: <b>{detectedSubject}</b>
+                </span>
+                <button
+                  type="button"
+                  className="btn nho"
+                  onClick={() => setNoiDung(detectedSubject)}
+                >
+                  Điền vào nội dung
+                </button>
+              </div>
+            )}
+          </label>
 
-              <LeadershipAssignmentField
-                assignments={lanhDaoPhuTrach}
-                trongSo={trongSo}
-                linhVuc={linhVuc}
-                donVi={donVi}
-                nguon={nguon}
-                editable={true}
-                isAutoSuggested={!manualLeadershipTouched}
-                onChangeAssignments={(next) => {
-                  setManualLeadershipTouched(true);
-                  setLanhDaoPhuTrach(next);
-                }}
-                onChangeTrongSo={setTrongSo}
-                onApplyAutoSuggestion={() => {
-                  setManualLeadershipTouched(false);
-                  setLanhDaoPhuTrach(
-                    suggestLeadershipForTask({ linhVuc, donVi, nguon }).assignments
-                  );
-                }}
-              />
+          <LeadershipAssignmentField
+            assignments={lanhDaoPhuTrach}
+            trongSo={trongSo}
+            linhVuc={linhVuc}
+            donVi={donVi}
+            nguon={nguon}
+            editable={true}
+            isAutoSuggested={!manualLeadershipTouched}
+            onChangeAssignments={(next) => {
+              setManualLeadershipTouched(true);
+              setLanhDaoPhuTrach(next);
+            }}
+            onChangeTrongSo={setTrongSo}
+            onApplyAutoSuggestion={() => {
+              setManualLeadershipTouched(false);
+              setLanhDaoPhuTrach(
+                suggestLeadershipForTask({ linhVuc, donVi, nguon }).assignments
+              );
+            }}
+          />
 
-              <label className="o day">
-                <span>Ghi chú</span>
-                <input
-                  type="text"
-                  value={ghiChu}
-                  onChange={(e) => setGhiChu(e.target.value)}
-                  placeholder="Ghi chú thêm (nếu có)"
-                />
-              </label>
-            </>
-          )}
+          <div className="o day">
+            <div className="vb-detail-heading">
+              <span>Kết quả, tóm tắt kết quả (tự động trích từ file)</span>
+              {selectedFile && (
+                <button
+                  type="button"
+                  className="btn nho"
+                  disabled={saving || readingDoc || decomposingDoc}
+                  onClick={() => {
+                    if (!selectedFile) return;
+                    const bytes = selectedFileBytesRef.current;
+                    if (!bytes) return;
+                    const runId = ++parseRunIdRef.current;
+                    setReadingDoc(true);
+                    void (async () => {
+                      try {
+                        const localInfo = await extractAssignmentDocDetails({
+                          name: selectedFile.name,
+                          mimeType: selectedFile.type,
+                          bytes,
+                        });
+                        const aiRes = await analyzeAssignmentDocWithAI({
+                          fileName: selectedFile.name,
+                          mimeType: selectedFile.type,
+                          bytes,
+                          knownCodes: ma.trim() ? [ma.trim().toUpperCase()] : [],
+                          throwOnError: false,
+                        });
+                        if (parseRunIdRef.current !== runId) return;
+                        const snippet = buildEvidenceResultText({
+                          fileName: selectedFile.name,
+                          docSymbol: aiRes?.docSymbol || localInfo.docSymbol,
+                          docDate: aiRes?.docDate || localInfo.docDate,
+                          docTitle: aiRes?.docTitle || localInfo.docTitle,
+                          keyResults: aiRes?.keyResults || localInfo.keyResults,
+                          summary: aiRes?.summary || localInfo.summary,
+                          kind: 'task',
+                        });
+                        applyDetectedKetQua(snippet, 'replace');
+                        setDocReadNote('Đã cập nhật tóm tắt kết quả từ tệp vào ô Kết quả.');
+                      } finally {
+                        if (parseRunIdRef.current === runId) {
+                          setReadingDoc(false);
+                        }
+                      }
+                    })();
+                  }}
+                >
+                  {readingDoc ? 'Đang tóm tắt…' : 'Trích tóm tắt lại từ tệp'}
+                </button>
+              )}
+            </div>
+            <textarea
+              rows={3}
+              value={ketQua}
+              onChange={(e) => setKetQua(e.target.value)}
+              placeholder="Hệ thống sẽ tự động đọc tệp và trích xuất tóm tắt kết quả vào đây (hoặc tự nhập)..."
+            />
+          </div>
+
+          <label className="o day">
+            <span>Ghi chú</span>
+            <input
+              type="text"
+              value={ghiChu}
+              onChange={(e) => setGhiChu(e.target.value)}
+              placeholder="Ghi chú thêm (nếu có)"
+            />
+          </label>
         </div>
 
         <div className="dlg-chan">
           <span className="chuthich">
-            {isBatchMode ? (
+            {matchedTaskForVanBan ? (
               <>
-                Hệ thống sẽ tạo <b>{selectedDecomposedCount}</b> nhiệm vụ độc lập theo từng cơ quan để theo dõi và đồng bộ minh chứng Drive.
+                Cập nhật mã <b>{matchedTaskForVanBan.ma}</b> với{' '}
+                <b>{implementingUnitsCount}</b> đơn vị thực hiện.
               </>
             ) : (
               <>
-                Khi đồng bộ Google Drive, tệp minh chứng có chứa mã <b>{ma.trim().toUpperCase() || '...'}</b>{' '}
-                sẽ tự động cập nhật nhiệm vụ này.
+                Mã <b>{ma.trim().toUpperCase() || '...'}</b> ({implementingUnitsCount} đơn vị
+                thực hiện) sẽ tự động liên kết minh chứng Google Drive.
               </>
             )}
           </span>
@@ -1485,12 +1264,12 @@ export function AddTaskModal({
             <button
               type="submit"
               className="btn chinh"
-              disabled={saving || decomposingDoc || (isBatchMode && selectedDecomposedCount === 0)}
+              disabled={saving || decomposingDoc}
             >
               {saving
                 ? 'Đang lưu…'
-                : isBatchMode
-                  ? `Lưu ${selectedDecomposedCount} nhiệm vụ đã chọn`
+                : matchedTaskForVanBan
+                  ? `Cập nhật mã ${matchedTaskForVanBan.ma}`
                   : 'Lưu nhiệm vụ'}
             </button>
           </div>

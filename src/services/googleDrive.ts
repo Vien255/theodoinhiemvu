@@ -37,6 +37,26 @@ export const DEFAULT_PARTY_DRIVE_FOLDER_ID = '1HWr8qSxxRLW1f9H26xJL7dX0FCeLWAHo'
 
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
+export const DRIVE_VIDEO_FOLDER_NAME = 'Video tải lên';
+
+export interface DriveVideoFolderInfo {
+  folderId: string;
+  folderName: string;
+  folderUrl: string;
+  rootFolderId: string;
+}
+
+export interface DriveUploadedVideoFile {
+  fileId: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  webViewLink: string;
+  createdTime?: string;
+  modifiedTime?: string;
+  folderId: string;
+  folderUrl: string;
+}
 
 interface RawDriveFile {
   id: string;
@@ -427,6 +447,12 @@ export async function fetchDriveFolderTree(
 
   for (const item of rootChildren) {
     if (item.mimeType === FOLDER_MIME) {
+      if (
+        normUnitText(item.name) === normUnitText(DRIVE_VIDEO_FOLDER_NAME) &&
+        !overrideFolderIds.has(item.id)
+      ) {
+        continue;
+      }
       if (
         rootFolder.id !== DEFAULT_PARTY_DRIVE_FOLDER_ID &&
         item.id === DEFAULT_PARTY_DRIVE_FOLDER_ID &&
@@ -1805,3 +1831,346 @@ export function computeLiveCommuneDataset(
     ds,
   };
 }
+
+function buildDriveVideoFileName(title: string, originalFileName: string): string {
+  const extMatch = /(\.[a-zA-Z0-9]{2,5})$/.exec(originalFileName || '');
+  const ext = extMatch ? extMatch[1].toLowerCase() : '.mp4';
+  const cleanTitle = String(title || '')
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const base =
+    cleanTitle ||
+    String(originalFileName || 'video')
+      .replace(/\.[^.]+$/, '')
+      .replace(/[\\/:*?"<>|\x00-\x1f]/g, ' ')
+      .trim() ||
+    `Video_${Date.now()}`;
+  const trimmedBase = base.slice(0, 140);
+  if (trimmedBase.toLowerCase().endsWith(ext)) {
+    return trimmedBase;
+  }
+  return `${trimmedBase}${ext}`;
+}
+
+export async function ensureDriveVideoFolder(
+  accessToken: string,
+  rootFolderUrlOrId: string = DEFAULT_DRIVE_FOLDER_URL
+): Promise<DriveVideoFolderInfo> {
+  const rootId = extractDriveFolderId(rootFolderUrlOrId, DEFAULT_DRIVE_FOLDER_ID);
+  const rootFolder = await resolveTargetFolder(accessToken, rootId);
+  const children = await listFolderChildren(accessToken, rootFolder.id);
+  const targetNorm = normUnitText(DRIVE_VIDEO_FOLDER_NAME);
+
+  const existing = children.find(
+    (item) =>
+      item.mimeType === FOLDER_MIME &&
+      normUnitText(item.name) === targetNorm
+  );
+  if (existing) {
+    return {
+      folderId: existing.id,
+      folderName: existing.name || DRIVE_VIDEO_FOLDER_NAME,
+      folderUrl: existing.webViewLink || buildDriveFolderUrl(existing.id),
+      rootFolderId: rootFolder.id,
+    };
+  }
+
+  const createRes = await fetch(
+    'https://www.googleapis.com/drive/v3/files?fields=id,name,webViewLink&supportsAllDrives=true',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify({
+        name: DRIVE_VIDEO_FOLDER_NAME,
+        mimeType: FOLDER_MIME,
+        parents: [rootFolder.id],
+      }),
+    }
+  );
+
+  if (createRes.status === 401) {
+    throw new DriveAuthExpiredError();
+  }
+  if (!createRes.ok) {
+    let detail = '';
+    try {
+      const errJson = (await createRes.json()) as { error?: { message?: string } };
+      detail = errJson?.error?.message || '';
+    } catch {
+      // ignore
+    }
+    if (
+      createRes.status === 403 &&
+      /insufficient|permission|scope/i.test(detail)
+    ) {
+      throw new DriveAuthExpiredError(
+        'Phiên Google Drive hiện tại chưa có quyền tạo thư mục lưu video. Vui lòng bấm "Kết nối Google Drive" để cấp quyền lưu tệp.'
+      );
+    }
+    throw new Error(
+      detail || `Không thể tạo thư mục "${DRIVE_VIDEO_FOLDER_NAME}" trên Google Drive (${createRes.status}).`
+    );
+  }
+
+  const created = (await createRes.json()) as {
+    id: string;
+    name?: string;
+    webViewLink?: string;
+  };
+  return {
+    folderId: created.id,
+    folderName: created.name || DRIVE_VIDEO_FOLDER_NAME,
+    folderUrl: created.webViewLink || buildDriveFolderUrl(created.id),
+    rootFolderId: rootFolder.id,
+  };
+}
+
+export async function listDriveVideosInFolder(
+  accessToken: string,
+  videoFolderId: string
+): Promise<DriveUploadedVideoFile[]> {
+  const folderUrl = buildDriveFolderUrl(videoFolderId);
+  const all: DriveUploadedVideoFile[] = [];
+  let pageToken = '';
+  const fields =
+    'nextPageToken,files(id,name,mimeType,size,webViewLink,createdTime,modifiedTime)';
+
+  do {
+    const params = new URLSearchParams({
+      q: `'${videoFolderId}' in parents and trashed = false and mimeType != '${FOLDER_MIME}'`,
+      fields,
+      pageSize: '200',
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+      orderBy: 'createdTime desc',
+    });
+    if (pageToken) params.set('pageToken', pageToken);
+    const data = await driveFetch<{
+      nextPageToken?: string;
+      files?: Array<{
+        id: string;
+        name: string;
+        mimeType?: string;
+        size?: string;
+        webViewLink?: string;
+        createdTime?: string;
+        modifiedTime?: string;
+      }>;
+    }>(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, accessToken);
+
+    for (const f of data.files || []) {
+      const mime = String(f.mimeType || '').toLowerCase();
+      const lowerName = String(f.name || '').toLowerCase();
+      const looksLikeVideo =
+        mime.startsWith('video/') ||
+        /\.(mp4|m4v|webm|mov|ogg|ogv)$/i.test(lowerName);
+      if (!looksLikeVideo) continue;
+      all.push({
+        fileId: f.id,
+        name: f.name,
+        mimeType: f.mimeType || 'video/mp4',
+        size: Number(f.size || 0),
+        webViewLink:
+          f.webViewLink || `https://drive.google.com/file/d/${encodeURIComponent(f.id)}/view`,
+        createdTime: f.createdTime,
+        modifiedTime: f.modifiedTime,
+        folderId: videoFolderId,
+        folderUrl,
+      });
+    }
+    pageToken = data.nextPageToken || '';
+  } while (pageToken);
+
+  return all;
+}
+
+function uploadDriveResumableChunk(
+  uploadUrl: string,
+  chunkBlob: Blob,
+  start: number,
+  endExclusive: number,
+  totalSize: number,
+  mimeType: string,
+  onProgress?: (percent: number) => void
+): Promise<{ done: boolean; file?: { id: string; name: string; mimeType?: string; size?: string; webViewLink?: string; createdTime?: string; modifiedTime?: string } }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', uploadUrl, true);
+    xhr.setRequestHeader('Content-Type', mimeType || 'video/mp4');
+    xhr.setRequestHeader(
+      'Content-Range',
+      `bytes ${start}-${endExclusive - 1}/${totalSize}`
+    );
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && totalSize > 0) {
+        const uploaded = Math.min(totalSize, start + evt.loaded);
+        const pct = Math.min(99, Math.round((uploaded / totalSize) * 100));
+        onProgress?.(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      if (xhr.status === 308) {
+        resolve({ done: false });
+        return;
+      }
+      if (xhr.status === 200 || xhr.status === 201) {
+        try {
+          const parsed = JSON.parse(xhr.responseText || '{}') as {
+            id: string;
+            name: string;
+            mimeType?: string;
+            size?: string;
+            webViewLink?: string;
+            createdTime?: string;
+            modifiedTime?: string;
+          };
+          resolve({ done: true, file: parsed });
+          return;
+        } catch {
+          reject(new Error('Không đọc được thông tin tệp sau khi lưu lên Google Drive.'));
+          return;
+        }
+      }
+      if (xhr.status === 401) {
+        reject(new DriveAuthExpiredError());
+        return;
+      }
+      reject(new Error(`Lỗi tải video lên Google Drive (mã ${xhr.status}).`));
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Kết nối tới Google Drive bị gián đoạn trong khi tải video lên.'));
+    };
+
+    xhr.send(chunkBlob);
+  });
+}
+
+export async function uploadVideoToAdminDrive(options: {
+  accessToken: string;
+  rootFolderUrl?: string;
+  file: File;
+  title: string;
+  onProgress?: (percent: number) => void;
+}): Promise<{ folder: DriveVideoFolderInfo; file: DriveUploadedVideoFile }> {
+  const {
+    accessToken,
+    rootFolderUrl = DEFAULT_DRIVE_FOLDER_URL,
+    file,
+    title,
+    onProgress,
+  } = options;
+
+  const folder = await ensureDriveVideoFolder(accessToken, rootFolderUrl);
+  const driveFileName = buildDriveVideoFileName(title, file.name);
+  const mimeType = file.type || 'video/mp4';
+
+  const initRes = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,mimeType,size,webViewLink,createdTime,modifiedTime',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': mimeType,
+        'X-Upload-Content-Length': String(file.size),
+      },
+      body: JSON.stringify({
+        name: driveFileName,
+        parents: [folder.folderId],
+      }),
+    }
+  );
+
+  if (initRes.status === 401) {
+    throw new DriveAuthExpiredError();
+  }
+  if (!initRes.ok) {
+    let detail = '';
+    try {
+      const errJson = (await initRes.json()) as { error?: { message?: string } };
+      detail = errJson?.error?.message || '';
+    } catch {
+      // ignore
+    }
+    if (
+      initRes.status === 403 &&
+      /insufficient|permission|scope/i.test(detail)
+    ) {
+      throw new DriveAuthExpiredError(
+        'Phiên Google Drive chưa có quyền tải video lên. Vui lòng kết nối lại Google Drive để cấp quyền.'
+      );
+    }
+    throw new Error(detail || `Không thể khởi tạo phiên lưu video lên Google Drive (${initRes.status}).`);
+  }
+
+  const uploadUrl = initRes.headers.get('location') || initRes.headers.get('Location');
+  if (!uploadUrl) {
+    throw new Error('Google Drive không trả về đường dẫn phiên tải lên.');
+  }
+
+  const chunkSize = 8 * 1024 * 1024; // 8 MiB (multiple of 256 KiB per Drive resumable spec)
+  let offset = 0;
+  let uploadedFileMeta:
+    | {
+        id: string;
+        name: string;
+        mimeType?: string;
+        size?: string;
+        webViewLink?: string;
+        createdTime?: string;
+        modifiedTime?: string;
+      }
+    | undefined;
+
+  while (offset < file.size) {
+    const end = Math.min(file.size, offset + chunkSize);
+    const chunk = file.slice(offset, end);
+    const res = await uploadDriveResumableChunk(
+      uploadUrl,
+      chunk,
+      offset,
+      end,
+      file.size,
+      mimeType,
+      onProgress
+    );
+    offset = end;
+    if (res.done && res.file) {
+      uploadedFileMeta = res.file;
+      break;
+    }
+    onProgress?.(Math.min(99, Math.round((offset / file.size) * 100)));
+  }
+
+  if (!uploadedFileMeta?.id) {
+    throw new Error('Chưa nhận được xác nhận tệp đã lưu từ Google Drive.');
+  }
+
+  onProgress?.(100);
+  const webViewLink =
+    uploadedFileMeta.webViewLink ||
+    `https://drive.google.com/file/d/${encodeURIComponent(uploadedFileMeta.id)}/view`;
+
+  return {
+    folder,
+    file: {
+      fileId: uploadedFileMeta.id,
+      name: uploadedFileMeta.name || driveFileName,
+      mimeType: uploadedFileMeta.mimeType || mimeType,
+      size: Number(uploadedFileMeta.size || file.size),
+      webViewLink,
+      createdTime: uploadedFileMeta.createdTime,
+      modifiedTime: uploadedFileMeta.modifiedTime,
+      folderId: folder.folderId,
+      folderUrl: folder.folderUrl,
+    },
+  };
+}
+

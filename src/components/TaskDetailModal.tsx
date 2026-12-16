@@ -11,13 +11,13 @@ import type {
 import {
   deleteTaskAssignmentFile,
   formatFileSize,
+  getTaskAssignmentFile,
   MAX_TASK_FILE_BYTES,
   uploadTaskAssignmentFile,
   type TaskWriterContext,
 } from '../services/firestoreSync';
 import { isDriveFileAnalyzable, unitMatchesTaskOwner } from '../services/googleDrive';
 import {
-  COLLECTIVE_UNIT_OPTIONS,
   CO_QUAN_DAU_MOI,
   LINH_VUC,
   NGUON,
@@ -35,13 +35,13 @@ import {
   tinhTrang,
 } from '../utils/missionHelpers';
 import {
-  analyzeAssignmentDocWithAI,
+  base64ToUint8Array,
   buildEvidenceResultText,
-  extractAssignmentDocDetails,
   formatVanBanSymbolAndDate,
+  readTaskFileAndSummarizeResult,
 } from '../utils/assignmentDocParser';
 import type { DocViewerKind } from './AssignmentDocViewerModal';
-import { CoordinatingUnitsField } from './CoordinatingUnitsField';
+import { CoordinatingUnitsField, formatUnitList, parseUnitList } from './CoordinatingUnitsField';
 import { LeadershipAssignmentField } from './LeadershipAssignmentField';
 import { StatusPill } from './StatusPill';
 
@@ -59,8 +59,10 @@ interface TaskDetailModalProps {
   vanbanMap?: Record<string, VanBanDoc>;
   adminUid?: string;
   writer?: TaskWriterContext;
+  viewerKey?: string;
   canEdit?: boolean;
   canDelete?: boolean;
+  canAnalyzeAI?: boolean;
   hasDriveToken?: boolean;
   unitNames?: string[];
   partyUnitNames?: string[];
@@ -92,8 +94,10 @@ export function TaskDetailModal({
   vanbanMap,
   adminUid = '',
   writer,
+  viewerKey,
   canEdit = false,
   canDelete,
+  canAnalyzeAI = true,
   hasDriveToken = false,
   unitNames = [],
   partyUnitNames = [],
@@ -112,10 +116,12 @@ export function TaskDetailModal({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const evidenceFileInputRef = useRef<HTMLInputElement>(null);
+  const quickResultFileInputRef = useRef<HTMLInputElement>(null);
   const parseRunIdRef = useRef(0);
   const evidenceRunIdRef = useRef(0);
   const lastAutoVanBanRef = useRef('');
   const lastAutoKetQuaRef = useRef('');
+  const autoReadAttemptedTaskIdRef = useRef<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -160,6 +166,7 @@ export function TaskDetailModal({
       evidenceRunIdRef.current += 1;
       lastAutoVanBanRef.current = '';
       lastAutoKetQuaRef.current = '';
+      autoReadAttemptedTaskIdRef.current = null;
       setEditing(false);
       setConfirmDelete(false);
       setSaving(false);
@@ -225,6 +232,270 @@ export function TaskDetailModal({
     );
   }, [externalKetQuaDraft?.nonce]);
 
+  const applyExtractedSnippetToKetQua = (
+    snippet: string,
+    mode: 'auto' | 'replace' | 'append',
+    docDate?: string
+  ) => {
+    const clean = snippet.trim();
+    if (!clean) return;
+    setExtractedResultSnippet(clean);
+    if (docDate && hopLeISO(docDate)) {
+      setExtractedResultDate(docDate);
+      setNgayBanHanh((prev) => prev || docDate);
+    }
+    setKetQua((prev) => {
+      const current = prev.trim();
+      if (mode === 'replace') {
+        lastAutoKetQuaRef.current = clean;
+        return clean;
+      }
+      if (mode === 'append') {
+        if (!current || current === lastAutoKetQuaRef.current) {
+          lastAutoKetQuaRef.current = clean;
+          return clean;
+        }
+        if (current.includes(clean)) return prev;
+        return `${current}\n\n${clean}`;
+      }
+      if (!current || current === lastAutoKetQuaRef.current) {
+        lastAutoKetQuaRef.current = clean;
+        return clean;
+      }
+      return prev;
+    });
+  };
+
+  const handleExtractSummaryFromBytes = async (options: {
+    fileName: string;
+    mimeType?: string;
+    bytes: Uint8Array;
+    kind: 'evidence' | 'task';
+    applyMode?: 'auto' | 'append' | 'replace';
+    canStoreNotice?: string;
+    runId: number;
+  }) => {
+    const currentTask = task;
+    if (!currentTask) return null;
+    const {
+      fileName,
+      mimeType,
+      bytes,
+      kind,
+      applyMode = 'auto',
+      canStoreNotice,
+      runId,
+    } = options;
+
+    const summaryRes = await readTaskFileAndSummarizeResult({
+      fileName,
+      mimeType,
+      bytes,
+      knownCodes: currentTask.ma ? [currentTask.ma] : [],
+      kind,
+      allowAI: canAnalyzeAI,
+    });
+    if (evidenceRunIdRef.current !== runId) return null;
+
+    if (summaryRes.formattedVanBan) {
+      setDetectedSymbolValue(summaryRes.formattedVanBan);
+      setVanBan((prev) => {
+        const trimmed = prev.trim();
+        if (!trimmed || trimmed === lastAutoVanBanRef.current) {
+          lastAutoVanBanRef.current = summaryRes.formattedVanBan;
+          return summaryRes.formattedVanBan;
+        }
+        return prev;
+      });
+    }
+
+    if (summaryRes.hasSummary) {
+      applyExtractedSnippetToKetQua(summaryRes.resultSnippet, applyMode, summaryRes.docDate);
+      setEvidenceReadNote(
+        canStoreNotice ||
+          `Đã tự động đọc tệp "${fileName}" và trích xuất tóm tắt kết quả vào ô Kết quả.`
+      );
+    } else {
+      setExtractedResultSnippet(summaryRes.resultSnippet);
+      setEvidenceReadNote(
+        summaryRes.hasTextLayer
+          ? `Chưa nhận diện được kết quả nổi bật trong "${fileName}" — bấm "Đọc ${kind === 'evidence' ? 'file minh chứng' : 'văn bản giao'}" để xem chi tiết.`
+          : `Tệp "${fileName}" dạng ảnh/scan — bấm "Đọc ${kind === 'evidence' ? 'file minh chứng' : 'văn bản giao'}" rồi chọn "Đọc & trích số liệu bằng AI".`
+      );
+    }
+    return summaryRes;
+  };
+
+  const handleAutoReadExistingFile = async (
+    target: 'auto' | 'evidence' | 'assignment' | 'drive',
+    explicitMode: 'auto' | 'append' = 'append'
+  ) => {
+    const currentTask = task;
+    if (!currentTask || !canEdit || readingEvidence) return;
+    setEvidenceError('');
+    setEditing(true);
+
+    const hasPendingEvidence = Boolean(pendingEvidenceFile);
+    const hasStoredEvidence = Boolean(!removeExistingEvidenceFile && currentTask.minhChungFile);
+    const hasPendingAssignment = Boolean(pendingFile);
+    const hasStoredAssignment = Boolean(!removeExistingFile && currentTask.vbGiaoFile);
+    const firstAnalyzableDrive = Array.isArray(currentTask.minhChung)
+      ? currentTask.minhChung.find((mc) => isDriveFileAnalyzable(mc.mimeType))
+      : undefined;
+
+    const resolvedTarget: 'evidence-local' | 'evidence-stored' | 'assignment-local' | 'assignment-stored' | 'drive' | null =
+      target === 'evidence'
+        ? hasPendingEvidence
+          ? 'evidence-local'
+          : hasStoredEvidence
+            ? 'evidence-stored'
+            : null
+        : target === 'assignment'
+          ? hasPendingAssignment
+            ? 'assignment-local'
+            : hasStoredAssignment
+              ? 'assignment-stored'
+              : null
+          : target === 'drive'
+            ? firstAnalyzableDrive
+              ? 'drive'
+              : null
+            : hasPendingEvidence
+              ? 'evidence-local'
+              : hasStoredEvidence
+                ? 'evidence-stored'
+                : hasPendingAssignment
+                  ? 'assignment-local'
+                  : hasStoredAssignment
+                    ? 'assignment-stored'
+                    : firstAnalyzableDrive
+                      ? 'drive'
+                      : null;
+
+    if (!resolvedTarget) {
+      setEvidenceReadNote('Nhiệm vụ chưa có tệp đính kèm để đọc. Hãy bấm "Chọn file đọc tóm tắt…".');
+      return;
+    }
+
+    if (resolvedTarget === 'drive' && firstAnalyzableDrive) {
+      if (!hasDriveToken || !onAnalyzeDriveEvidence) {
+        setEvidenceError('Vui lòng kết nối Google Drive trong tab Liên kết Drive để đọc tệp minh chứng trên Drive.');
+        return;
+      }
+      setAnalyzingDriveFileId(firstAnalyzableDrive.fileId);
+      setReadingEvidence(true);
+      setEvidenceReadNote(`Đang đọc tệp Drive "${firstAnalyzableDrive.name}" và trích tóm tắt kết quả…`);
+      try {
+        const res = await onAnalyzeDriveEvidence(currentTask, firstAnalyzableDrive);
+        if (res) {
+          const text = buildEvidenceResultText({
+            fileName: firstAnalyzableDrive.name,
+            docSymbol: res.docSymbol || firstAnalyzableDrive.docSymbol,
+            docDate: res.docDate || firstAnalyzableDrive.docDate,
+            keyResults: res.keyResults,
+            summary: res.aiSummary,
+            kind: 'evidence',
+          });
+          applyExtractedSnippetToKetQua(
+            text,
+            explicitMode,
+            res.docDate || firstAnalyzableDrive.docDate
+          );
+          setEvidenceReadNote(
+            `Đã đọc tệp Drive "${firstAnalyzableDrive.name}" và trích tóm tắt vào ô Kết quả.`
+          );
+        }
+      } catch (err) {
+        setEvidenceError(
+          err instanceof Error ? err.message : 'Không đọc được tệp minh chứng từ Google Drive.'
+        );
+      } finally {
+        setAnalyzingDriveFileId(null);
+        setReadingEvidence(false);
+      }
+      return;
+    }
+
+    const runId = ++evidenceRunIdRef.current;
+    setReadingEvidence(true);
+    try {
+      if (resolvedTarget === 'evidence-local' && pendingEvidenceFile) {
+        setEvidenceReadNote(`Đang đọc "${pendingEvidenceFile.name}" và trích tóm tắt kết quả…`);
+        const bytes = new Uint8Array(await pendingEvidenceFile.arrayBuffer());
+        if (evidenceRunIdRef.current !== runId) return;
+        await handleExtractSummaryFromBytes({
+          fileName: pendingEvidenceFile.name,
+          mimeType: pendingEvidenceFile.type,
+          bytes,
+          kind: 'evidence',
+          applyMode: explicitMode,
+          runId,
+        });
+      } else if (resolvedTarget === 'assignment-local' && pendingFile) {
+        setEvidenceReadNote(`Đang đọc "${pendingFile.name}" và trích tóm tắt kết quả…`);
+        const bytes = new Uint8Array(await pendingFile.arrayBuffer());
+        if (evidenceRunIdRef.current !== runId) return;
+        await handleExtractSummaryFromBytes({
+          fileName: pendingFile.name,
+          mimeType: pendingFile.type,
+          bytes,
+          kind: 'task',
+          applyMode: explicitMode,
+          runId,
+        });
+      } else if (resolvedTarget === 'evidence-stored' && currentTask.minhChungFile) {
+        setEvidenceReadNote(`Đang tải & đọc "${currentTask.minhChungFile.name}" để tóm tắt kết quả…`);
+        const fileData = await getTaskAssignmentFile(currentTask.minhChungFile, viewerKey);
+        if (evidenceRunIdRef.current !== runId) return;
+        await handleExtractSummaryFromBytes({
+          fileName: fileData.name,
+          mimeType: fileData.mimeType,
+          bytes: base64ToUint8Array(fileData.dataBase64),
+          kind: 'evidence',
+          applyMode: explicitMode,
+          runId,
+        });
+      } else if (resolvedTarget === 'assignment-stored' && currentTask.vbGiaoFile) {
+        setEvidenceReadNote(`Đang tải & đọc "${currentTask.vbGiaoFile.name}" để tóm tắt kết quả…`);
+        const fileData = await getTaskAssignmentFile(currentTask.vbGiaoFile, viewerKey);
+        if (evidenceRunIdRef.current !== runId) return;
+        await handleExtractSummaryFromBytes({
+          fileName: fileData.name,
+          mimeType: fileData.mimeType,
+          bytes: base64ToUint8Array(fileData.dataBase64),
+          kind: 'task',
+          applyMode: explicitMode,
+          runId,
+        });
+      }
+    } catch (err) {
+      if (evidenceRunIdRef.current === runId) {
+        setEvidenceError(
+          err instanceof Error
+            ? err.message
+            : 'Không tự đọc và tóm tắt được tệp nhiệm vụ này.'
+        );
+      }
+    } finally {
+      if (evidenceRunIdRef.current === runId) {
+        setReadingEvidence(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!task || !editing || !canEdit) return;
+    if (autoReadAttemptedTaskIdRef.current === task.id) return;
+    if ((ketQua || '').trim() || readingEvidence) return;
+
+    const hasStoredEvidence = Boolean(!removeExistingEvidenceFile && task.minhChungFile);
+    const hasStoredTaskFile = Boolean(!removeExistingFile && task.vbGiaoFile);
+    if (!hasStoredEvidence && !hasStoredTaskFile) return;
+
+    autoReadAttemptedTaskIdRef.current = task.id;
+    void handleAutoReadExistingFile(hasStoredEvidence ? 'evidence' : 'assignment', 'auto');
+  }, [task, editing, canEdit, ketQua, readingEvidence, removeExistingEvidenceFile, removeExistingFile]);
+
   if (!task) {
     return <dialog ref={dialogRef} id="dlg" aria-labelledby="d-tieude" />;
   }
@@ -233,6 +504,8 @@ export function TaskDetailModal({
   const ls = Array.isArray(task.lichSu) ? [...task.lichSu].reverse() : [];
   const canonTaskNguon = canonicalNguon(task.nguon);
   const nguonOptions = [...new Set(canonTaskNguon ? [...NGUON, canonTaskNguon] : NGUON)];
+
+
 
   const handlePickFile = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] || null;
@@ -253,8 +526,10 @@ export function TaskDetailModal({
     setRemoveExistingFile(false);
 
     const runId = ++parseRunIdRef.current;
+    const evRunId = ++evidenceRunIdRef.current;
     setReadingDoc(true);
-    setDocReadNote('Đang đọc số, ký hiệu văn bản từ tệp…');
+    setReadingEvidence(true);
+    setDocReadNote('Đang đọc số, ký hiệu và trích xuất tóm tắt từ tệp nhiệm vụ…');
     setDetectedSymbolValue('');
 
     void (async () => {
@@ -262,42 +537,43 @@ export function TaskDetailModal({
         const buf = await file.arrayBuffer();
         if (parseRunIdRef.current !== runId) return;
         const bytes = new Uint8Array(buf);
-        const localInfo = await extractAssignmentDocDetails({
-          name: file.name,
+        const summaryRes = await readTaskFileAndSummarizeResult({
+          fileName: file.name,
           mimeType: file.type,
           bytes,
+          knownCodes: task.ma ? [task.ma] : [],
+          kind: 'task',
+          allowAI: canAnalyzeAI,
         });
         if (parseRunIdRef.current !== runId) return;
 
-        let formatted = localInfo.formattedVanBan;
-        if (!formatted) {
-          const aiRes = await analyzeAssignmentDocWithAI({
-            fileName: file.name,
-            mimeType: file.type,
-            bytes,
-            knownCodes: task.ma ? [task.ma] : [],
-            throwOnError: false,
-          });
-          if (parseRunIdRef.current !== runId) return;
-          if (aiRes) {
-            formatted = formatVanBanSymbolAndDate(aiRes.docSymbol, aiRes.docDate);
-          }
-        }
-
-        if (formatted) {
-          setDetectedSymbolValue(formatted);
+        if (summaryRes.formattedVanBan) {
+          setDetectedSymbolValue(summaryRes.formattedVanBan);
           setVanBan((prev) => {
             const trimmed = prev.trim();
             if (!trimmed || trimmed === lastAutoVanBanRef.current) {
-              lastAutoVanBanRef.current = formatted;
-              return formatted;
+              lastAutoVanBanRef.current = summaryRes.formattedVanBan;
+              return summaryRes.formattedVanBan;
             }
             return prev;
           });
-          setDocReadNote(`Đã nhận diện số, ký hiệu trong tệp: ${formatted}`);
+          setDocReadNote(
+            summaryRes.hasSummary
+              ? `Đã nhận diện ${summaryRes.formattedVanBan} và trích tóm tắt vào ô Kết quả.`
+              : `Đã nhận diện số, ký hiệu trong tệp: ${summaryRes.formattedVanBan}`
+          );
         } else {
           setDocReadNote(
-            'Chưa tự nhận diện được số ký hiệu trong tệp — bấm "Đọc văn bản giao" để xem chi tiết.'
+            summaryRes.hasSummary
+              ? 'Đã đọc tệp nhiệm vụ và trích xuất tóm tắt nội dung vào ô Kết quả.'
+              : 'Chưa tự nhận diện được số ký hiệu trong tệp — bấm "Đọc văn bản giao" để xem chi tiết.'
+          );
+        }
+
+        if (evidenceRunIdRef.current === evRunId && summaryRes.hasSummary) {
+          applyExtractedSnippetToKetQua(summaryRes.resultSnippet, 'auto', summaryRes.docDate);
+          setEvidenceReadNote(
+            `Đã tự động đọc tệp "${file.name}" và trích xuất tóm tắt vào ô Kết quả.`
           );
         }
       } catch {
@@ -308,42 +584,11 @@ export function TaskDetailModal({
         if (parseRunIdRef.current === runId) {
           setReadingDoc(false);
         }
+        if (evidenceRunIdRef.current === evRunId) {
+          setReadingEvidence(false);
+        }
       }
     })();
-  };
-
-  const applyExtractedSnippetToKetQua = (
-    snippet: string,
-    mode: 'auto' | 'replace' | 'append',
-    docDate?: string
-  ) => {
-    const clean = snippet.trim();
-    if (!clean) return;
-    setExtractedResultSnippet(clean);
-    if (docDate && hopLeISO(docDate)) {
-      setExtractedResultDate(docDate);
-      setNgayBanHanh((prev) => prev || docDate);
-    }
-    setKetQua((prev) => {
-      const current = prev.trim();
-      if (mode === 'replace') {
-        lastAutoKetQuaRef.current = clean;
-        return clean;
-      }
-      if (mode === 'append') {
-        if (!current) {
-          lastAutoKetQuaRef.current = clean;
-          return clean;
-        }
-        if (current.includes(clean)) return prev;
-        return `${current}\n\n${clean}`;
-      }
-      if (!current || current === lastAutoKetQuaRef.current) {
-        lastAutoKetQuaRef.current = clean;
-        return clean;
-      }
-      return prev;
-    });
   };
 
   const handlePickEvidenceFile = (e: ChangeEvent<HTMLInputElement>) => {
@@ -363,6 +608,7 @@ export function TaskDetailModal({
     }
 
     const canStore = file.size <= MAX_TASK_FILE_BYTES;
+    setEditing(true);
     setPendingEvidenceFile(file);
     setPendingEvidenceCanStore(canStore);
     setRemoveExistingEvidenceFile(false);
@@ -373,8 +619,8 @@ export function TaskDetailModal({
     setReadingEvidence(true);
     setEvidenceReadNote(
       canStore
-        ? 'Đang đọc tệp minh chứng và trích nội dung, số liệu chính…'
-        : `Tệp (${formatFileSize(file.size)}) lớn hơn 700 KB nên chỉ đọc trích số liệu (không lưu tệp gốc lên Firebase)…`
+        ? 'Đang tự động đọc tệp và trích tóm tắt kết quả, số liệu chính…'
+        : `Tệp (${formatFileSize(file.size)}) lớn hơn 700 KB nên chỉ đọc trích tóm tắt (không lưu tệp gốc lên Firebase)…`
     );
 
     void (async () => {
@@ -382,57 +628,21 @@ export function TaskDetailModal({
         const buf = await file.arrayBuffer();
         if (evidenceRunIdRef.current !== runId) return;
         const bytes = new Uint8Array(buf);
-        const localInfo = await extractAssignmentDocDetails({
-          name: file.name,
-          mimeType: file.type,
-          bytes,
-        });
-        if (evidenceRunIdRef.current !== runId) return;
-
-        // Try AI extraction for rich, accurate numbers/metrics and scanned files
-        const aiRes = await analyzeAssignmentDocWithAI({
+        await handleExtractSummaryFromBytes({
           fileName: file.name,
           mimeType: file.type,
           bytes,
-          knownCodes: task.ma ? [task.ma] : [],
-          throwOnError: false,
+          kind: 'evidence',
+          applyMode: 'auto',
+          canStoreNotice: canStore
+            ? 'Đã tự động đọc tệp và trích xuất tóm tắt kết quả vào ô Kết quả.'
+            : 'Đã trích tóm tắt kết quả từ tệp (>700 KB không lưu tệp đính kèm, bấm Lưu thay đổi để lưu Kết quả).',
+          runId,
         });
-        if (evidenceRunIdRef.current !== runId) return;
-
-        const docSymbol = aiRes?.docSymbol || localInfo.docSymbol;
-        const docDate = aiRes?.docDate || localInfo.docDate;
-        const docTitle = aiRes?.docTitle || localInfo.docTitle;
-        const keyResults = aiRes?.keyResults || localInfo.keyResults;
-        const summary = aiRes?.summary || localInfo.summary;
-
-        const snippet = buildEvidenceResultText({
-          fileName: file.name,
-          docSymbol,
-          docDate,
-          docTitle,
-          keyResults,
-          summary,
-        });
-
-        if (keyResults || summary || docTitle) {
-          applyExtractedSnippetToKetQua(snippet, 'auto', docDate);
-          setEvidenceReadNote(
-            canStore
-              ? 'Đã đọc tệp minh chứng và trích nội dung số liệu chính vào mục Kết quả.'
-              : 'Đã trích nội dung số liệu chính từ tệp (>700 KB không lưu tệp đính kèm, bấm Lưu thay đổi để lưu Kết quả).'
-          );
-        } else {
-          setExtractedResultSnippet(snippet);
-          setEvidenceReadNote(
-            localInfo.hasTextLayer
-              ? 'Chưa nhận diện được dòng số liệu nổi bật — bấm "Đọc file minh chứng" để xem chi tiết.'
-              : 'Tệp dạng ảnh/scan — bấm "Đọc file minh chứng" rồi chọn "Đọc & trích số liệu bằng AI".'
-          );
-        }
       } catch {
         if (evidenceRunIdRef.current === runId) {
           setEvidenceReadNote(
-            'Không tự trích xuất được số liệu từ tệp này, vui lòng bấm "Đọc file minh chứng" để xem trực tiếp.'
+            'Không tự trích xuất được tóm tắt từ tệp này, vui lòng bấm "Đọc file minh chứng" để xem trực tiếp.'
           );
         }
       } finally {
@@ -487,15 +697,21 @@ export function TaskDetailModal({
       };
       history.push(entry);
 
+      const cleanDonVi = formatUnitList(parseUnitList(donVi));
+      const leadKeySet = new Set(parseUnitList(cleanDonVi).map((u) => u.toLowerCase()));
+      const cleanPhoiHop = formatUnitList(
+        parseUnitList(phoiHop).filter((u) => !leadKeySet.has(u.toLowerCase()))
+      );
+
       onUpdateTask({
         ...task,
         noiDung: noiDung.trim() || task.noiDung,
         nguon: nguon.trim(),
         vanBan: vanBan.trim(),
         linhVuc: linhVuc.trim(),
-        donVi: donVi.trim(),
+        donVi: cleanDonVi,
         dauMoi: dauMoi.trim() || undefined,
-        phoiHop: phoiHop.trim() || undefined,
+        phoiHop: cleanPhoiHop || undefined,
         lanhDaoPhuTrach: lanhDaoPhuTrach.length > 0 ? lanhDaoPhuTrach : undefined,
         trongSo,
         han: han || undefined,
@@ -705,6 +921,16 @@ export function TaskDetailModal({
                       Đọc văn bản giao
                     </button>
                   ) : null}
+                  {canEdit && (pendingFile || (!removeExistingFile && task.vbGiaoFile)) && (
+                    <button
+                      type="button"
+                      className="btn nho"
+                      disabled={saving || readingEvidence}
+                      onClick={() => void handleAutoReadExistingFile('assignment', 'append')}
+                    >
+                      {readingEvidence ? 'Đang tóm tắt…' : 'Đọc & tóm tắt vào Kết quả'}
+                    </button>
+                  )}
                   {editing && (
                     <>
                       <button
@@ -784,72 +1010,31 @@ export function TaskDetailModal({
             )}
           </label>
 
-          <label className="o">
-            <span>Đơn vị chủ trì</span>
-            {editing && (unitNames.length > 0 || partyUnitNames.length > 0) ? (
-              <select
-                id="d-donVi"
-                value={donVi}
-                onChange={(e) => setDonVi(e.target.value)}
-              >
-                <option value="">-- Chọn đơn vị --</option>
-                <optgroup label="Giao chung theo khối">
-                  {COLLECTIVE_UNIT_OPTIONS.map((u) => (
-                    <option key={u} value={u}>
-                      {u}
-                    </option>
-                  ))}
-                </optgroup>
-                {partyUnitNames.length > 0 ? (
-                  <>
-                    <optgroup label="Cơ quan, đơn vị cấp xã">
-                      {unitNames.map((u) => (
-                        <option key={u} value={u}>
-                          {u}
-                        </option>
-                      ))}
-                    </optgroup>
-                    <optgroup label="Tổ chức cơ sở Đảng">
-                      {partyUnitNames
-                        .filter((p) => !unitNames.includes(p))
-                        .map((p) => (
-                          <option key={p} value={p}>
-                            {p}
-                          </option>
-                        ))}
-                    </optgroup>
-                    {donVi &&
-                    !COLLECTIVE_UNIT_OPTIONS.includes(
-                      donVi as (typeof COLLECTIVE_UNIT_OPTIONS)[number]
-                    ) &&
-                    !unitNames.includes(donVi) &&
-                    !partyUnitNames.includes(donVi) ? (
-                      <option value={donVi}>{donVi}</option>
-                    ) : null}
-                  </>
-                ) : (
-                  <>
-                    <optgroup label="Cơ quan, đơn vị cấp xã">
-                      {unitNames.map((u) => (
-                        <option key={u} value={u}>
-                          {u}
-                        </option>
-                      ))}
-                    </optgroup>
-                    {donVi &&
-                    !COLLECTIVE_UNIT_OPTIONS.includes(
-                      donVi as (typeof COLLECTIVE_UNIT_OPTIONS)[number]
-                    ) &&
-                    !unitNames.includes(donVi) ? (
-                      <option value={donVi}>{donVi}</option>
-                    ) : null}
-                  </>
-                )}
-              </select>
-            ) : (
-              <input type="text" id="d-donVi" value={task.donVi || ''} readOnly disabled />
-            )}
-          </label>
+          <CoordinatingUnitsField
+            id="d-donVi"
+            className="o day"
+            label="Đơn vị thực hiện (chủ trì)"
+            value={editing ? donVi : task.donVi || ''}
+            editable={editing}
+            unitNames={unitNames}
+            partyUnitNames={partyUnitNames}
+            emptyText="Chưa chọn đơn vị thực hiện. Có thể chọn 1 hoặc thêm nhiều đơn vị thực hiện."
+            readonlyEmptyText="Chưa có đơn vị thực hiện"
+            selectPlaceholder="-- + Chọn thêm đơn vị thực hiện --"
+            customPlaceholder="Hoặc nhập thêm đơn vị thực hiện (ngăn cách ;)..."
+            required={editing}
+            onChange={(nextDonVi) => {
+              setDonVi(nextDonVi);
+              const nextLeadKeys = new Set(
+                parseUnitList(nextDonVi).map((u) => u.toLowerCase())
+              );
+              setPhoiHop((prev) =>
+                formatUnitList(
+                  parseUnitList(prev).filter((u) => !nextLeadKeys.has(u.toLowerCase()))
+                )
+              );
+            }}
+          />
 
           <label className="o">
             <span>Chủ trì thực hiện</span>
@@ -890,6 +1075,7 @@ export function TaskDetailModal({
             unitNames={unitNames}
             partyUnitNames={partyUnitNames}
             leadUnit={editing ? donVi : task.donVi || ''}
+            disabledUnitRoleLabel=" (Đang thực hiện)"
             onChange={setPhoiHop}
           />
 
@@ -1070,6 +1256,17 @@ export function TaskDetailModal({
                       Đọc file minh chứng
                     </button>
                   ) : null}
+                  {canEdit &&
+                    (pendingEvidenceFile || (!removeExistingEvidenceFile && task.minhChungFile)) && (
+                      <button
+                        type="button"
+                        className="btn nho"
+                        disabled={saving || readingEvidence}
+                        onClick={() => void handleAutoReadExistingFile('evidence', 'append')}
+                      >
+                        {readingEvidence ? 'Đang tóm tắt…' : 'Tóm tắt vào Kết quả'}
+                      </button>
+                    )}
                   {canEdit && (
                     <>
                       <button
@@ -1165,17 +1362,60 @@ export function TaskDetailModal({
             </div>
           )}
 
-          <label className="o day">
-            <span>Kết quả, văn bản đã ban hành</span>
+          <div className="o day">
+            <div className="vb-detail-heading">
+              <span>Kết quả, văn bản đã ban hành</span>
+              {canEdit && (
+                <div className="vb-upload-actions">
+                  <input
+                    ref={quickResultFileInputRef}
+                    type="file"
+                    accept=".pdf,.docx,.doc,.xlsx,.csv,.png,.jpg,.jpeg,.webp,.txt"
+                    style={{ display: 'none' }}
+                    onChange={handlePickEvidenceFile}
+                  />
+                  {(pendingEvidenceFile ||
+                    (!removeExistingEvidenceFile && task.minhChungFile) ||
+                    pendingFile ||
+                    (!removeExistingFile && task.vbGiaoFile) ||
+                    (Array.isArray(task.minhChung) &&
+                      task.minhChung.some((mc) => isDriveFileAnalyzable(mc.mimeType)))) && (
+                    <button
+                      type="button"
+                      className="btn nho chinh"
+                      disabled={saving || readingEvidence || readingDoc}
+                      onClick={() => void handleAutoReadExistingFile('auto', 'append')}
+                    >
+                      {readingEvidence
+                        ? 'Đang đọc & trích tóm tắt…'
+                        : 'Tự động đọc file & tóm tắt kết quả'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn nho"
+                    disabled={saving || readingEvidence || readingDoc}
+                    onClick={() => quickResultFileInputRef.current?.click()}
+                  >
+                    Chọn file đọc tóm tắt…
+                  </button>
+                </div>
+              )}
+            </div>
             <textarea
               id="d-ketQua"
               rows={4}
               value={editing ? ketQua : task.ketQua || ''}
               onChange={(e) => setKetQua(e.target.value)}
+              placeholder={
+                editing
+                  ? 'Nhập kết quả thực hiện hoặc bấm "Tự động đọc file & tóm tắt kết quả" / chọn tệp minh chứng để hệ thống tự trích xuất…'
+                  : undefined
+              }
               readOnly={!editing}
               disabled={!editing}
             />
-          </label>
+          </div>
 
           <label className="o day">
             <span>Ghi chú</span>

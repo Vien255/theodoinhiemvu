@@ -294,6 +294,15 @@ export function extractKeyResultsAndMetricsFromText(text: string): string {
   return top.join('\n').slice(0, 1400);
 }
 
+export function base64ToUint8Array(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 export function buildEvidenceResultText(options: {
   fileName: string;
   docSymbol?: string;
@@ -301,18 +310,36 @@ export function buildEvidenceResultText(options: {
   docTitle?: string;
   keyResults?: string;
   summary?: string;
+  kind?: 'evidence' | 'task';
 }): string {
-  const { fileName, docSymbol, docDate, docTitle, keyResults, summary } = options;
+  const { fileName, docSymbol, docDate, docTitle, keyResults, summary, kind = 'evidence' } = options;
   const headerParts: string[] = [];
   if (docSymbol) headerParts.push(`Số ${docSymbol}`);
   if (docDate && hopLeISO(docDate)) headerParts.push(`ngày ${ngayVN(docDate)}`);
-  const headerMeta = headerParts.length > 0 ? headerParts.join(' ') : fileName;
+  const headerMeta = headerParts.length > 0 ? headerParts.join(' ') : '';
+  const tagPrefix = kind === 'task' ? 'Tóm tắt từ tệp nhiệm vụ' : 'Minh chứng';
 
-  const body = (keyResults || summary || docTitle || '').trim();
-  if (!body) {
-    return `[Minh chứng: ${fileName}${headerParts.length ? ` (${headerMeta})` : ''}]`;
+  const cleanKeyResults = (keyResults || '').trim();
+  const cleanSummary = (summary || '').trim();
+  const cleanTitle = (docTitle || '').trim();
+
+  const bodyParts: string[] = [];
+  if (cleanSummary && (!cleanKeyResults || !cleanKeyResults.includes(cleanSummary.slice(0, 40)))) {
+    bodyParts.push(cleanSummary);
   }
-  return `[Minh chứng: ${headerMeta} · ${fileName}]\n${body}`;
+  if (cleanKeyResults) {
+    bodyParts.push(cleanKeyResults);
+  }
+  if (bodyParts.length === 0 && cleanTitle) {
+    bodyParts.push(cleanTitle);
+  }
+
+  const headerLabel = headerMeta ? `${headerMeta} · ${fileName}` : fileName;
+  const body = bodyParts.join('\n').trim();
+  if (!body) {
+    return `[${tagPrefix}: ${headerLabel}]`;
+  }
+  return `[${tagPrefix}: ${headerLabel}]\n${body}`;
 }
 
 export function extractMetadataFromVietnameseText(
@@ -858,7 +885,20 @@ export async function analyzeAssignmentDocWithAI(options: {
   throwOnError?: boolean;
 }): Promise<AssignmentDocAiAnalysis | null> {
   const { fileName, mimeType, bytes, knownCodes = [], throwOnError = false } = options;
-  const targetMime = inferSupportedAnalyzeMime(fileName, mimeType);
+  let targetMime = inferSupportedAnalyzeMime(fileName, mimeType);
+  let effectiveBytes = bytes;
+
+  if (!targetMime) {
+    const ext = fileName.split('.').pop()?.toLowerCase() || '';
+    if (ext === 'doc' || (mimeType || '').toLowerCase() === 'application/msword') {
+      const legacyText = extractLegacyDocText(bytes).trim();
+      if (legacyText.length >= 40) {
+        targetMime = 'text/plain';
+        effectiveBytes = new TextEncoder().encode(legacyText);
+      }
+    }
+  }
+
   if (!targetMime) {
     if (throwOnError) {
       throw new Error(`Định dạng tệp "${fileName}" chưa hỗ trợ đọc phân tích bằng AI.`);
@@ -882,7 +922,7 @@ export async function analyzeAssignmentDocWithAI(options: {
       token: adminToken,
       fileName,
       targetMime,
-      bytes,
+      bytes: effectiveBytes,
       basePayload: {
         fileName,
         mimeType: targetMime,
@@ -916,6 +956,87 @@ export async function analyzeAssignmentDocWithAI(options: {
     }
     return null;
   }
+}
+
+export interface TaskFileResultSummary {
+  docSymbol: string;
+  docDate: string;
+  formattedVanBan: string;
+  extractedDeadline: string;
+  docTitle: string;
+  summary: string;
+  keyResults: string;
+  resultSnippet: string;
+  hasSummary: boolean;
+  hasTextLayer: boolean;
+  usedAI: boolean;
+}
+
+export async function readTaskFileAndSummarizeResult(options: {
+  fileName: string;
+  mimeType?: string;
+  bytes: Uint8Array;
+  knownCodes?: string[];
+  kind?: 'evidence' | 'task';
+  allowAI?: boolean;
+}): Promise<TaskFileResultSummary> {
+  const {
+    fileName,
+    mimeType,
+    bytes,
+    knownCodes = [],
+    kind = 'task',
+    allowAI = true,
+  } = options;
+
+  const localInfo = await extractAssignmentDocDetails({
+    name: fileName,
+    mimeType,
+    bytes,
+  });
+
+  const aiRes = allowAI
+    ? await analyzeAssignmentDocWithAI({
+        fileName,
+        mimeType,
+        bytes,
+        knownCodes,
+        throwOnError: false,
+      })
+    : null;
+
+  const docSymbol = aiRes?.docSymbol || localInfo.docSymbol;
+  const docDate = aiRes?.docDate || localInfo.docDate;
+  const docTitle = aiRes?.docTitle || localInfo.docTitle;
+  const keyResults = aiRes?.keyResults || localInfo.keyResults;
+  const summary = aiRes?.summary || localInfo.summary;
+  const extractedDeadline = aiRes?.extractedDeadline || localInfo.extractedDeadline;
+  const formattedVanBan = formatVanBanSymbolAndDate(docSymbol, docDate) || localInfo.formattedVanBan;
+  const hasSummary = Boolean(keyResults.trim() || summary.trim() || docTitle.trim());
+
+  const resultSnippet = buildEvidenceResultText({
+    fileName,
+    docSymbol,
+    docDate,
+    docTitle,
+    keyResults,
+    summary,
+    kind,
+  });
+
+  return {
+    docSymbol,
+    docDate,
+    formattedVanBan,
+    extractedDeadline,
+    docTitle,
+    summary,
+    keyResults,
+    resultSnippet,
+    hasSummary,
+    hasTextLayer: localInfo.hasTextLayer,
+    usedAI: Boolean(aiRes),
+  };
 }
 
 const UNIT_ALIAS_RULES: Array<[RegExp, string]> = [

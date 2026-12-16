@@ -75,9 +75,38 @@ const DATA_DIR = path.resolve(process.cwd(), '.data');
 const ACCOUNTS_FILE = resolveConfinedPath('auth-accounts.json');
 const APP_STATE_FILE = resolveConfinedPath('app-state.json');
 const VIDEOS_INDEX_FILE = resolveConfinedPath('videos-index.json');
+const VIDEO_DRIVE_CONFIG_FILE = resolveConfinedPath('video-drive-config.json');
 const VIDEOS_DIR = resolveConfinedPath('videos');
+const VIDEOS_STAGING_DIR = resolveConfinedPath('videos-staging');
 
-const MAX_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB video upload cap
+const MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB video upload cap
+const VIDEO_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB per upload chunk to stay well under proxy caps
+const STREAM_RANGE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB per HTTP 206 stream chunk (under Cloud Run 32 MB response cap)
+const STALE_VIDEO_UPLOAD_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
+
+interface VideoUploadSession {
+  uploadId: string;
+  userId: string;
+  userName: string;
+  title: string;
+  fileName: string;
+  declaredMime: string;
+  totalSize: number;
+  receivedBytes: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+const videoUploadSessions = new Map<string, VideoUploadSession>();
+
+interface VideoDriveFolderConfig {
+  folderId: string;
+  folderName: string;
+  folderUrl: string;
+  rootFolderId: string;
+  updatedAt: string;
+  updatedByName: string;
+}
 
 interface StoredVideoItem {
   id: string;
@@ -89,6 +118,10 @@ interface StoredVideoItem {
   uploadedById: string;
   uploadedByName: string;
   createdAt: string;
+  driveFileId?: string;
+  driveWebViewLink?: string;
+  driveFolderId?: string;
+  driveFolderUrl?: string;
 }
 
 interface PublicVideoItem {
@@ -100,6 +133,11 @@ interface PublicVideoItem {
   uploadedById: string;
   uploadedByName: string;
   createdAt: string;
+  localAvailable?: boolean;
+  driveFileId?: string;
+  driveWebViewLink?: string;
+  driveFolderId?: string;
+  driveFolderUrl?: string;
 }
 
 function resolveConfinedPath(filename: string): string {
@@ -115,6 +153,9 @@ function ensureVideosDir(): void {
   if (!fs.existsSync(VIDEOS_DIR)) {
     fs.mkdirSync(VIDEOS_DIR, { recursive: true });
   }
+  if (!fs.existsSync(VIDEOS_STAGING_DIR)) {
+    fs.mkdirSync(VIDEOS_STAGING_DIR, { recursive: true });
+  }
 }
 
 function resolveVideoFilePath(storageName: string): string {
@@ -126,6 +167,59 @@ function resolveVideoFilePath(storageName: string): string {
     throw new Error('Invalid video storage path');
   }
   return target;
+}
+
+function resolveStagingFilePath(uploadId: string): string {
+  if (!/^upl-[a-zA-Z0-9-]{8,80}$/.test(uploadId)) {
+    throw new Error('Invalid staging upload id');
+  }
+  const target = path.resolve(VIDEOS_STAGING_DIR, `${uploadId}.part`);
+  if (!target.startsWith(VIDEOS_STAGING_DIR + path.sep)) {
+    throw new Error('Invalid staging storage path');
+  }
+  return target;
+}
+
+function cleanupStaleVideoUploads(): void {
+  const cutoff = Date.now() - STALE_VIDEO_UPLOAD_TTL_MS;
+  for (const [uploadId, session] of videoUploadSessions.entries()) {
+    if (session.updatedAt < cutoff) {
+      try {
+        const partPath = resolveStagingFilePath(uploadId);
+        if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+      } catch {
+        // ignore cleanup error
+      }
+      videoUploadSessions.delete(uploadId);
+    }
+  }
+}
+
+function isAllowedDeclaredVideoMeta(fileName: string, declaredMime: string): boolean {
+  const lowerExt = path.extname(fileName || '').toLowerCase();
+  const normalizedMime = declaredMime.split(';')[0].trim().toLowerCase();
+  const allowedExts = new Set(['.mp4', '.m4v', '.webm', '.ogg', '.ogv', '.mov']);
+  const allowedMimes = new Set([
+    'video/mp4',
+    'video/webm',
+    'video/ogg',
+    'video/quicktime',
+    'video/x-m4v',
+    'application/octet-stream',
+    '',
+  ]);
+  return allowedExts.has(lowerExt) || (normalizedMime.startsWith('video/') && allowedMimes.has(normalizedMime));
+}
+
+function readFileHeaderBytes(filePath: string, length = 64): Buffer {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(length);
+    const bytesRead = fs.readSync(fd, buf, 0, length, 0);
+    return buf.subarray(0, bytesRead);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function readVideosIndex(): StoredVideoItem[] {
@@ -145,7 +239,55 @@ function saveVideosIndex(items: StoredVideoItem[]): void {
   writeJsonAtomic(VIDEOS_INDEX_FILE, items);
 }
 
-function toPublicVideoItem(item: StoredVideoItem): PublicVideoItem {
+function isValidDriveEntityId(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  return /^[a-zA-Z0-9_-]{8,140}$/.test(s) ? s : '';
+}
+
+function isSafeGoogleDriveUrl(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return '';
+  try {
+    const parsed = new URL(s);
+    if (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'drive.google.com' || parsed.hostname === 'docs.google.com')
+    ) {
+      return parsed.toString().slice(0, 500);
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return '';
+}
+
+function readVideoDriveConfig(): VideoDriveFolderConfig | null {
+  ensureVideosDir();
+  if (!fs.existsSync(VIDEO_DRIVE_CONFIG_FILE)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(VIDEO_DRIVE_CONFIG_FILE, 'utf8')) as Partial<VideoDriveFolderConfig>;
+    const folderId = isValidDriveEntityId(parsed.folderId);
+    const folderUrl = isSafeGoogleDriveUrl(parsed.folderUrl);
+    if (!folderId || !folderUrl) return null;
+    return {
+      folderId,
+      folderName: String(parsed.folderName || 'Video tải lên').slice(0, 140),
+      folderUrl,
+      rootFolderId: isValidDriveEntityId(parsed.rootFolderId),
+      updatedAt: String(parsed.updatedAt || ''),
+      updatedByName: String(parsed.updatedByName || '').slice(0, 120),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveVideoDriveConfig(cfg: VideoDriveFolderConfig): void {
+  ensureVideosDir();
+  writeJsonAtomic(VIDEO_DRIVE_CONFIG_FILE, cfg);
+}
+
+function toPublicVideoItem(item: StoredVideoItem, localAvailable?: boolean): PublicVideoItem {
   return {
     id: item.id,
     title: item.title,
@@ -155,6 +297,11 @@ function toPublicVideoItem(item: StoredVideoItem): PublicVideoItem {
     uploadedById: item.uploadedById,
     uploadedByName: item.uploadedByName,
     createdAt: item.createdAt,
+    ...(typeof localAvailable === 'boolean' ? { localAvailable } : {}),
+    ...(item.driveFileId ? { driveFileId: item.driveFileId } : {}),
+    ...(item.driveWebViewLink ? { driveWebViewLink: item.driveWebViewLink } : {}),
+    ...(item.driveFolderId ? { driveFolderId: item.driveFolderId } : {}),
+    ...(item.driveFolderUrl ? { driveFolderUrl: item.driveFolderUrl } : {}),
   };
 }
 
@@ -183,10 +330,13 @@ function resolveVideoFormat(
     buf[2] === 0xdf &&
     buf[3] === 0xa3;
   const isOgg = buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'OggS';
-  const hasFtyp =
-    buf.length >= 12 &&
-    (buf.subarray(4, 8).toString('ascii') === 'ftyp' ||
-      buf.subarray(0, 64).includes(Buffer.from('ftyp', 'ascii')));
+  const isIsoBmff =
+    buf.length >= 8 &&
+    (buf.includes(Buffer.from('ftyp', 'ascii')) ||
+      buf.includes(Buffer.from('moov', 'ascii')) ||
+      buf.includes(Buffer.from('mdat', 'ascii')) ||
+      buf.includes(Buffer.from('wide', 'ascii')) ||
+      buf.includes(Buffer.from('free', 'ascii')));
 
   if (lowerExt === '.webm' || normalizedMime === 'video/webm') {
     if (!isEbml) return null;
@@ -197,7 +347,7 @@ function resolveVideoFormat(
     return { ext: '.ogg', mimeType: 'video/ogg' };
   }
   if (lowerExt === '.mov' || normalizedMime === 'video/quicktime') {
-    if (!hasFtyp && !buf.subarray(0, 32).includes(Buffer.from('moov', 'ascii'))) return null;
+    if (!isIsoBmff) return null;
     return { ext: '.mov', mimeType: 'video/quicktime' };
   }
   if (
@@ -206,13 +356,13 @@ function resolveVideoFormat(
     normalizedMime === 'video/mp4' ||
     normalizedMime === 'video/x-m4v'
   ) {
-    if (!hasFtyp) return null;
+    if (!isIsoBmff) return null;
     return { ext: lowerExt === '.m4v' ? '.m4v' : '.mp4', mimeType: 'video/mp4' };
   }
   if (normalizedMime === 'application/octet-stream' || !normalizedMime) {
     if (isEbml) return { ext: '.webm', mimeType: 'video/webm' };
     if (isOgg) return { ext: '.ogg', mimeType: 'video/ogg' };
-    if (hasFtyp) return { ext: '.mp4', mimeType: 'video/mp4' };
+    if (isIsoBmff) return { ext: '.mp4', mimeType: 'video/mp4' };
   }
   return null;
 }
@@ -980,7 +1130,7 @@ async function startServer() {
   ]);
   const standardJsonParser = express.json({ limit: '2mb' });
   app.use((req: Request, res: Response, next: NextFunction) => {
-    if (largeUploadPaths.has(req.path)) {
+    if (largeUploadPaths.has(req.path) || req.path.startsWith('/api/videos/upload/chunk/')) {
       next();
       return;
     }
@@ -1650,8 +1800,8 @@ async function startServer() {
         '5. extractedDeadline: Nếu văn bản nêu rõ hạn hoàn thành / thời hạn báo cáo cụ thể cho nhiệm vụ (định dạng YYYY-MM-DD), trích xuất ngày đó; nếu chỉ là văn bản báo cáo kết quả đã thực hiện và không ấn định hạn mới thì trả về "".',
         '6. extractedDeadlineRaw: Cụm thời hạn nguyên văn trong văn bản nếu có (ví dụ: "trước ngày 30/11/2026").',
         '7. documentRole: Phân loại "evidence" nếu đây là báo cáo/kế hoạch/văn bản minh chứng kết quả thực hiện nhiệm vụ, "assignment" nếu đây là văn bản giao nhiệm vụ mới, hoặc "unknown".',
-        '8. summary: Tóm tắt ngắn gọn 1 câu tiếng Việt (tối đa 220 ký tự) về loại văn bản, nội dung chính và ngày ban hành nhận diện được.',
-        '9. keyResults: Trích xuất nội dung và các số liệu chính phản ánh kết quả thực hiện nhiệm vụ đọc được từ tài liệu minh chứng (tổng số, số lượng, tỷ lệ %, kinh phí, diện tích, số cuộc/lượt/hội nghị, kết quả hoàn thành cụ thể...). Trình bày ngắn gọn, rõ số liệu theo từng ý (dùng dấu "- " nếu có nhiều ý) để điền trực tiếp vào mục Kết quả. Nếu không có số liệu/kết quả cụ thể, trả về "".',
+        '8. summary: Tóm tắt ngắn gọn, súc tích 1–2 câu tiếng Việt (tối đa 350 ký tự) về loại văn bản, nội dung chính, kết quả nổi bật và ngày ban hành nhận diện được.',
+        '9. keyResults: Trích xuất tóm tắt kết quả thực hiện nhiệm vụ và các số liệu/sản phẩm hoàn thành chính đọc được từ tài liệu (tổng số, số lượng, tỷ lệ %, kinh phí, diện tích, số cuộc/lượt/hội nghị, kết quả hoàn thành cụ thể...). Trình bày ngắn gọn, rõ ý theo từng gạch đầu dòng "- " để điền trực tiếp vào ô Kết quả. Nếu là văn bản nhiệm vụ chưa có báo cáo số liệu cụ thể, tóm tắt ngắn gọn 2–4 đầu việc/kết quả đầu ra trọng tâm của nhiệm vụ; chỉ trả về "" nếu tệp hoàn toàn mờ hoặc không có nội dung.',
         '10. confidence: "high" nếu thấy rõ dòng ngày ban hành/ký tên trong văn bản, "medium" nếu suy luận từ nội dung, "low" nếu mờ/không rõ.',
         ...(includeContent
           ? [
@@ -1847,8 +1997,8 @@ async function startServer() {
           extractedDeadline: isValidISODate(parsed.extractedDeadline),
           extractedDeadlineRaw: String(parsed.extractedDeadlineRaw || '').trim().slice(0, 160),
           documentRole: role,
-          summary: String(parsed.summary || '').trim().slice(0, 300),
-          keyResults: String(parsed.keyResults || '').trim().slice(0, 2000),
+          summary: String(parsed.summary || '').trim().slice(0, 500),
+          keyResults: String(parsed.keyResults || '').trim().slice(0, 2500),
           confidence,
           ...(includeContent
             ? {
@@ -2018,23 +2168,23 @@ async function startServer() {
             (nguonOptions.length ? nguonOptions.join(' | ') : 'Ban Thường vụ Tỉnh ủy | Ban Thường vụ Đảng ủy | Thường trực Đảng ủy | UBND xã') +
             '; nếu không rõ thì trả về "").',
           '',
-          'VIỆC 2 — PHÂN RẢ NHIỆM VỤ CHO TỪNG CƠ QUAN, ĐƠN VỊ (`tasks`):',
-          '- Rà soát toàn bộ các điều, khoản, gạch đầu dòng, bảng phân công nhiệm vụ, phụ lục trong văn bản để tách thành danh sách các nhiệm vụ cụ thể giao cho TỪNG cơ quan, đơn vị.',
-          '- Quy tắc tách: Nếu một mục giao nhiều đầu việc cho các cơ quan khác nhau, hoặc giao cùng một nội dung nhưng cho nhiều cơ quan chủ trì độc lập, PHẢI tách thành từng dòng nhiệm vụ riêng cho mỗi cơ quan chủ trì (`donVi`) để tiện theo dõi và đánh giá riêng từng cơ quan. Nếu một đầu việc có 1 cơ quan chủ trì và nhiều cơ quan phối hợp, giữ 1 dòng với `donVi` là cơ quan chủ trì và `phoiHop` là các cơ quan phối hợp (ngăn cách bởi "; ").',
+          'VIỆC 2 — TỔNG HỢP 1 NHIỆM VỤ CHUNG CỦA VĂN BẢN (`tasks`):',
+          '- Nguyên tắc bắt buộc: Mỗi văn bản giao nhiệm vụ chỉ tương ứng với 1 MÃ NHIỆM VỤ DUY NHẤT (trả về mảng `tasks` gồm 1 phần tử tổng hợp toàn bộ nội dung và danh sách đơn vị thực hiện trong văn bản).',
+          '- Rà soát toàn bộ các điều, khoản, gạch đầu dòng, bảng phân công nhiệm vụ, phụ lục trong văn bản để tổng hợp ĐẦY ĐỦ tất cả cơ quan, đơn vị được giao trực tiếp thực hiện/chủ trì vào trường `donVi` (nếu có nhiều đơn vị cùng thực hiện thì liệt kê đầy đủ, ngăn cách bởi "; "). Các cơ quan phối hợp ghi vào trường `phoiHop` (ngăn cách bởi "; ", không trùng lặp với `donVi`).',
           unitOptions.length
-            ? `- Chuẩn hóa tên cơ quan vào \`donVi\` theo đúng danh sách đơn vị sau nếu tương ứng (ví dụ "UBND xã" -> "Ủy ban nhân dân xã", "Văn phòng HĐND-UBND" -> "Văn phòng HĐND và UBND", "Phòng VH-XH" -> "Phòng Văn hóa - Xã hội", "Trung tâm phục vụ hành chính công" -> "Trung tâm PVHCC", "MTTQ xã" -> "Ủy ban MTTQ Việt Nam xã", "Đoàn xã" -> "Đoàn TNCS Hồ Chí Minh xã", "Hội LHPN" -> "Hội Phụ nữ", "UBKT Đảng ủy" -> "Ủy ban kiểm tra Đảng ủy"): ${unitOptions.join(' | ')}. Nếu cơ quan nêu trong văn bản không nằm trong danh sách chuẩn thì giữ nguyên tên cơ quan trong văn bản.`
-            : '- Ghi rõ tên cơ quan chủ trì vào `donVi`.',
+            ? `- Chuẩn hóa tên cơ quan vào \`donVi\` và \`phoiHop\` theo đúng danh sách đơn vị sau nếu tương ứng (ví dụ "UBND xã" -> "Ủy ban nhân dân xã", "Văn phòng HĐND-UBND" -> "Văn phòng HĐND và UBND", "Phòng VH-XH" -> "Phòng Văn hóa - Xã hội", "Trung tâm phục vụ hành chính công" -> "Trung tâm PVHCC", "MTTQ xã" -> "Ủy ban MTTQ Việt Nam xã", "Đoàn xã" -> "Đoàn TNCS Hồ Chí Minh xã", "Hội LHPN" -> "Hội Phụ nữ", "UBKT Đảng ủy" -> "Ủy ban kiểm tra Đảng ủy"): ${unitOptions.join(' | ')}. Nếu cơ quan nêu trong văn bản không nằm trong danh sách chuẩn thì giữ nguyên tên cơ quan trong văn bản.`
+            : '- Ghi rõ đầy đủ các cơ quan thực hiện/chủ trì vào `donVi` (ngăn cách bởi "; ").',
           linhVucOptions.length
             ? `- Trường \`linhVuc\` chọn giá trị phù hợp nhất trong: ${linhVucOptions.join(' | ')} (nếu không rõ trả về "").`
             : '- Trường `linhVuc` ghi lĩnh vực phù hợp hoặc "".',
           dauMoiOptions.length
             ? `- Trường \`dauMoi\` (cơ quan đầu mối tham mưu/theo dõi) chọn trong: ${dauMoiOptions.join(' | ')} nếu xác định rõ, ngược lại "".`
             : '- Trường `dauMoi` ghi "" nếu không có.',
-          '- Trường `noiDung`: mô tả rõ ràng, đầy đủ phần việc mà cơ quan đó phải thực hiện theo đúng tinh thần nguyên văn văn bản (giữ nguyên các chỉ tiêu, số liệu, địa bàn cụ thể).',
-          '- Trường `han`: hạn hoàn thành riêng của nhiệm vụ đó dạng YYYY-MM-DD (nếu mục riêng không ghi hạn nhưng văn bản có hạn chung thì lấy hạn chung; nếu không có hạn cụ thể thì trả về "").',
+          '- Trường `noiDung`: mô tả rõ ràng, đầy đủ nội dung nhiệm vụ chung và phần việc trọng tâm của các cơ quan theo đúng tinh thần nguyên văn văn bản (giữ nguyên các chỉ tiêu, số liệu, địa bàn cụ thể).',
+          '- Trường `han`: hạn hoàn thành dạng YYYY-MM-DD (lấy mốc hạn sớm nhất hoặc hạn hoàn thành chung trong văn bản; nếu không có hạn cụ thể thì trả về "").',
           '- Trường `hanRaw`: cụm từ thời hạn nguyên văn đọc được trong văn bản (ví dụ "trước ngày 25/12/2026", "trong tháng 12/2026", hoặc "").',
-          '- Trường `sourceQuote`: trích dẫn nguyên văn ngắn gọn câu/điều/khoản/dòng bảng trong văn bản làm căn cứ giao nhiệm vụ này.',
-          '- Tuyệt đối KHÔNG suy diễn hoặc bịa thêm nhiệm vụ không có trong văn bản. Nếu văn bản chỉ giao 1 nhiệm vụ chung duy nhất, trả về mảng 1 phần tử.',
+          '- Trường `sourceQuote`: trích dẫn nguyên văn ngắn gọn câu/điều/khoản/dòng bảng làm căn cứ giao nhiệm vụ này.',
+          '- Tuyệt đối KHÔNG suy diễn hoặc bịa thêm nhiệm vụ không có trong văn bản. Chỉ trả về tối đa 1 phần tử trong mảng `tasks`.',
         ].join('\n');
 
         const finalParts: Array<
@@ -2138,18 +2288,108 @@ async function startServer() {
             ? directExtractedText
             : aiFullText || directExtractedText;
 
-        const cleanTasks = (Array.isArray(parsed.tasks) ? parsed.tasks : [])
+        const rawTasks = (Array.isArray(parsed.tasks) ? parsed.tasks : [])
           .map((item) => ({
-            donVi: String(item.donVi || '').trim().slice(0, 180),
-            phoiHop: String(item.phoiHop || '').trim().slice(0, 300),
+            donVi: String(item.donVi || '').trim().slice(0, 600),
+            phoiHop: String(item.phoiHop || '').trim().slice(0, 600),
             dauMoi: String(item.dauMoi || '').trim().slice(0, 160),
-            noiDung: String(item.noiDung || '').trim().slice(0, 1500),
+            noiDung: String(item.noiDung || '').trim().slice(0, 2500),
             linhVuc: String(item.linhVuc || '').trim().slice(0, 120),
             han: isValidISODate(item.han),
             hanRaw: String(item.hanRaw || '').trim().slice(0, 160),
             sourceQuote: String(item.sourceQuote || '').trim().slice(0, 600),
           }))
-          .filter((item) => Boolean(item.noiDung));
+          .filter((item) => Boolean(item.noiDung || item.donVi));
+
+        const splitUnits = (raw: string) =>
+          raw
+            .split(/[;\n]+/)
+            .map((s) => s.replace(/\s+/g, ' ').trim())
+            .filter(Boolean);
+
+        let cleanTasks = rawTasks;
+        if (rawTasks.length > 1) {
+          const donViList: string[] = [];
+          const donViKeys = new Set<string>();
+          for (const item of rawTasks) {
+            for (const u of splitUnits(item.donVi)) {
+              const k = u.toLowerCase();
+              if (!donViKeys.has(k)) {
+                donViKeys.add(k);
+                donViList.push(u);
+              }
+            }
+          }
+          const phoiHopList: string[] = [];
+          const phoiHopKeys = new Set<string>();
+          for (const item of rawTasks) {
+            for (const u of splitUnits(item.phoiHop)) {
+              const k = u.toLowerCase();
+              if (!donViKeys.has(k) && !phoiHopKeys.has(k)) {
+                phoiHopKeys.add(k);
+                phoiHopList.push(u);
+              }
+            }
+          }
+          const contentLines: string[] = [];
+          const contentSeen = new Set<string>();
+          for (const item of rawTasks) {
+            const text = item.noiDung.trim();
+            if (!text) continue;
+            const formatted =
+              item.donVi && rawTasks.length > 1 && !text.toLowerCase().includes(item.donVi.toLowerCase())
+                ? `- ${item.donVi}: ${text}`
+                : text;
+            const key = formatted.toLowerCase();
+            if (!contentSeen.has(key)) {
+              contentSeen.add(key);
+              contentLines.push(formatted);
+            }
+          }
+          const validHans = rawTasks.map((t) => t.han).filter(Boolean).sort();
+          const quotes = [
+            ...new Set(rawTasks.map((t) => t.sourceQuote).filter(Boolean)),
+          ];
+          cleanTasks = [
+            {
+              donVi: donViList.join('; ').slice(0, 600),
+              phoiHop: phoiHopList.join('; ').slice(0, 600),
+              dauMoi: rawTasks.find((t) => t.dauMoi)?.dauMoi || '',
+              noiDung: contentLines.join('\n').slice(0, 3000),
+              linhVuc: rawTasks.find((t) => t.linhVuc)?.linhVuc || '',
+              han: validHans[0] || '',
+              hanRaw: rawTasks.find((t) => t.hanRaw)?.hanRaw || '',
+              sourceQuote: quotes.join(' | ').slice(0, 600),
+            },
+          ];
+        } else if (rawTasks.length === 1) {
+          const only = rawTasks[0];
+          const donViList: string[] = [];
+          const donViKeys = new Set<string>();
+          for (const u of splitUnits(only.donVi)) {
+            const k = u.toLowerCase();
+            if (!donViKeys.has(k)) {
+              donViKeys.add(k);
+              donViList.push(u);
+            }
+          }
+          const phoiHopList: string[] = [];
+          const phoiHopKeys = new Set<string>();
+          for (const u of splitUnits(only.phoiHop)) {
+            const k = u.toLowerCase();
+            if (!donViKeys.has(k) && !phoiHopKeys.has(k)) {
+              phoiHopKeys.add(k);
+              phoiHopList.push(u);
+            }
+          }
+          cleanTasks = [
+            {
+              ...only,
+              donVi: donViList.join('; '),
+              phoiHop: phoiHopList.join('; '),
+            },
+          ];
+        }
 
         res.json({
           docSymbol: String(parsed.docSymbol || '').trim().slice(0, 120),
@@ -2170,99 +2410,378 @@ async function startServer() {
     }
   );
 
-  // ── Video Library API (upload, range stream, list, delete) ──
+  // ── Video Library API (chunked upload up to 2 GB, range stream, list, delete) ──
   app.get('/api/videos', (_req: Request, res: Response) => {
-    const items = readVideosIndex()
-      .filter((item) => {
-        try {
-          return fs.existsSync(resolveVideoFilePath(item.storageName));
-        } catch {
-          return false;
-        }
-      })
-      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
-      .map(toPublicVideoItem);
-    res.json({ videos: items });
+    const items: PublicVideoItem[] = [];
+    for (const item of readVideosIndex()) {
+      let existsLocally = false;
+      try {
+        existsLocally = fs.existsSync(resolveVideoFilePath(item.storageName));
+      } catch {
+        existsLocally = false;
+      }
+      if (!existsLocally && !item.driveFileId) {
+        continue;
+      }
+      items.push(toPublicVideoItem(item, existsLocally));
+    }
+    items.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    res.json({ videos: items, driveFolder: readVideoDriveConfig() });
+  });
+
+  app.post('/api/videos/drive-folder', requireTaskEditor, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as {
+      folderId?: unknown;
+      folderName?: unknown;
+      folderUrl?: unknown;
+      rootFolderId?: unknown;
+    };
+    const folderId = isValidDriveEntityId(body.folderId);
+    const folderUrl = isSafeGoogleDriveUrl(body.folderUrl);
+    if (!folderId || !folderUrl) {
+      res.status(400).json({ error: 'Thông tin thư mục Google Drive lưu video không hợp lệ.' });
+      return;
+    }
+    const cfg: VideoDriveFolderConfig = {
+      folderId,
+      folderName:
+        String(body.folderName || 'Video tải lên').replace(/[\x00-\x1f]/g, '').trim().slice(0, 140) ||
+        'Video tải lên',
+      folderUrl,
+      rootFolderId: isValidDriveEntityId(body.rootFolderId),
+      updatedAt: new Date().toISOString(),
+      updatedByName: req.authUser?.fullName || 'Quản trị viên',
+    };
+    saveVideoDriveConfig(cfg);
+    res.json({ driveFolder: cfg });
+  });
+
+  app.post('/api/videos/upload/init', requireTaskEditor, (req: AuthenticatedRequest, res: Response) => {
+    cleanupStaleVideoUploads();
+    const body = req.body as {
+      title?: unknown;
+      fileName?: unknown;
+      mimeType?: unknown;
+      totalSize?: unknown;
+    };
+
+    const totalSize = Number(body.totalSize);
+    if (!Number.isFinite(totalSize) || totalSize <= 0 || !Number.isInteger(totalSize)) {
+      res.status(400).json({ error: 'Kích thước tệp video không hợp lệ.' });
+      return;
+    }
+    if (totalSize > MAX_VIDEO_BYTES) {
+      res.status(413).json({
+        error: 'Video vượt quá dung lượng tối đa cho phép (2 GB).',
+      });
+      return;
+    }
+
+    const rawFileName =
+      typeof body.fileName === 'string' && body.fileName.trim()
+        ? body.fileName.trim()
+        : `video-${Date.now()}.mp4`;
+    const sanitizedFileName =
+      path.basename(rawFileName).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 160) ||
+      'video.mp4';
+    const declaredMime = typeof body.mimeType === 'string' ? body.mimeType.trim() : '';
+
+    if (!isAllowedDeclaredVideoMeta(sanitizedFileName, declaredMime)) {
+      res.status(400).json({
+        error: 'Định dạng video không được hỗ trợ. Chỉ chấp nhận tệp MP4, WebM, MOV, M4V hoặc OGG.',
+      });
+      return;
+    }
+
+    const rawTitle = typeof body.title === 'string' ? body.title : '';
+    const fallbackTitle = sanitizedFileName.replace(/\.[^.]+$/, '') || 'Video mới';
+    const title = (rawTitle || fallbackTitle).replace(/[\x00-\x1f]/g, '').trim().slice(0, 140);
+
+    const uploadId = `upl-${crypto.randomUUID()}`;
+    const stagingPath = resolveStagingFilePath(uploadId);
+    ensureVideosDir();
+    fs.writeFileSync(stagingPath, Buffer.alloc(0));
+
+    const now = Date.now();
+    videoUploadSessions.set(uploadId, {
+      uploadId,
+      userId: req.authUser?.id || '',
+      userName: req.authUser?.fullName || 'Quản trị viên',
+      title: title || 'Video mới',
+      fileName: sanitizedFileName,
+      declaredMime,
+      totalSize,
+      receivedBytes: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    res.status(201).json({
+      uploadId,
+      chunkSize: VIDEO_CHUNK_BYTES,
+      maxBytes: MAX_VIDEO_BYTES,
+    });
   });
 
   app.post(
-    '/api/videos/upload',
+    '/api/videos/upload/chunk/:uploadId',
     requireTaskEditor,
     express.raw({
-      type: [
-        'video/mp4',
-        'video/webm',
-        'video/ogg',
-        'video/quicktime',
-        'video/x-m4v',
-        'application/octet-stream',
-      ],
-      limit: MAX_VIDEO_BYTES,
+      type: ['application/octet-stream', 'video/*'],
+      limit: '8mb',
     }),
     (req: AuthenticatedRequest, res: Response) => {
+      const uploadId = String(req.params.uploadId || '').trim();
+      if (!/^upl-[a-zA-Z0-9-]{8,80}$/.test(uploadId)) {
+        res.status(400).json({ error: 'Mã phiên tải lên không hợp lệ.' });
+        return;
+      }
+
+      const session = videoUploadSessions.get(uploadId);
+      if (!session) {
+        res.status(404).json({ error: 'Phiên tải video không tồn tại hoặc đã hết hạn.' });
+        return;
+      }
+      if (session.userId !== (req.authUser?.id || '')) {
+        res.status(403).json({ error: 'Bạn không có quyền ghi vào phiên tải video này.' });
+        return;
+      }
+
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       if (buf.length === 0) {
-        res.status(400).json({ error: 'Vui lòng chọn tệp video hợp lệ để tải lên.' });
+        res.status(400).json({ error: 'Đoạn dữ liệu tải lên bị rỗng.' });
         return;
       }
-      if (buf.length > MAX_VIDEO_BYTES) {
+
+      const rawOffset = safeDecodeHeader(req.headers['x-chunk-offset']);
+      const offset = Number(rawOffset);
+      if (Number.isInteger(offset) && offset >= 0 && offset + buf.length <= session.receivedBytes) {
+        res.json({
+          ok: true,
+          receivedBytes: session.receivedBytes,
+          totalSize: session.totalSize,
+        });
+        return;
+      }
+      if (!Number.isInteger(offset) || offset !== session.receivedBytes) {
+        res.status(409).json({
+          error: 'Thứ tự dữ liệu tải lên không khớp. Vui lòng thử tải lại.',
+          expectedOffset: session.receivedBytes,
+        });
+        return;
+      }
+      if (session.receivedBytes + buf.length > session.totalSize) {
         res.status(413).json({
-          error: 'Video vượt quá dung lượng tối đa cho phép (100 MB).',
+          error: 'Dung lượng nhận được vượt quá kích thước tệp đã khai báo.',
         });
         return;
       }
 
-      const rawFileName =
-        safeDecodeHeader(req.headers['x-video-filename']) || `video-${Date.now()}.mp4`;
-      const sanitizedFileName =
-        path.basename(rawFileName).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 160) ||
-        'video.mp4';
-      const declaredMime = safeDecodeHeader(req.headers['x-video-mime']);
-      const detected = resolveVideoFormat(sanitizedFileName, declaredMime, buf);
+      const stagingPath = resolveStagingFilePath(uploadId);
+      fs.appendFileSync(stagingPath, buf);
+      session.receivedBytes += buf.length;
+      session.updatedAt = Date.now();
 
-      if (!detected) {
-        res.status(400).json({
-          error: 'Định dạng video không được hỗ trợ. Chỉ chấp nhận tệp MP4, WebM, MOV, M4V hoặc OGG.',
-        });
-        return;
-      }
-
-      const rawTitle = safeDecodeHeader(req.headers['x-video-title']);
-      const fallbackTitle = sanitizedFileName.replace(/\.[^.]+$/, '') || 'Video mới';
-      const title = (rawTitle || fallbackTitle).replace(/[\x00-\x1f]/g, '').trim().slice(0, 140);
-
-      const id = `vid-${crypto.randomUUID()}`;
-      const storageName = `${id}${detected.ext}`;
-      const targetPath = resolveVideoFilePath(storageName);
-
-      ensureVideosDir();
-      const tmpPath = `${targetPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-      if (!tmpPath.startsWith(VIDEOS_DIR + path.sep)) {
-        res.status(500).json({ error: 'Đường dẫn lưu trữ video không hợp lệ.' });
-        return;
-      }
-      fs.writeFileSync(tmpPath, buf);
-      fs.renameSync(tmpPath, targetPath);
-
-      const item: StoredVideoItem = {
-        id,
-        title: title || 'Video mới',
-        fileName: sanitizedFileName,
-        storageName,
-        mimeType: detected.mimeType,
-        size: buf.length,
-        uploadedById: req.authUser?.id || '',
-        uploadedByName: req.authUser?.fullName || 'Quản trị viên',
-        createdAt: new Date().toISOString(),
-      };
-
-      const existing = readVideosIndex();
-      saveVideosIndex([item, ...existing]);
-      res.status(201).json({ video: toPublicVideoItem(item) });
+      res.json({
+        ok: true,
+        receivedBytes: session.receivedBytes,
+        totalSize: session.totalSize,
+      });
     }
   );
 
-  app.get('/api/videos/:id/stream', (req: Request, res: Response) => {
+  app.post('/api/videos/upload/complete/:uploadId', requireTaskEditor, (req: AuthenticatedRequest, res: Response) => {
+    const uploadId = String(req.params.uploadId || '').trim();
+    if (!/^upl-[a-zA-Z0-9-]{8,80}$/.test(uploadId)) {
+      res.status(400).json({ error: 'Mã phiên tải lên không hợp lệ.' });
+      return;
+    }
+
+    const session = videoUploadSessions.get(uploadId);
+    if (!session) {
+      res.status(404).json({ error: 'Phiên tải video không tồn tại hoặc đã hết hạn.' });
+      return;
+    }
+    if (session.userId !== (req.authUser?.id || '')) {
+      res.status(403).json({ error: 'Bạn không có quyền hoàn tất phiên tải video này.' });
+      return;
+    }
+
+    const stagingPath = resolveStagingFilePath(uploadId);
+    const cleanupStaging = () => {
+      try {
+        if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+      } catch {
+        // ignore
+      }
+      videoUploadSessions.delete(uploadId);
+    };
+
+    if (!fs.existsSync(stagingPath) || session.receivedBytes !== session.totalSize) {
+      cleanupStaging();
+      res.status(400).json({ error: 'Tệp video chưa tải lên đủ dữ liệu. Vui lòng thử lại.' });
+      return;
+    }
+
+    const headerBuf = readFileHeaderBytes(stagingPath, 512);
+    const detected = resolveVideoFormat(session.fileName, session.declaredMime, headerBuf);
+    if (!detected) {
+      cleanupStaging();
+      res.status(400).json({
+        error: 'Nội dung tệp không phải video hợp lệ (chỉ hỗ trợ MP4, WebM, MOV, M4V, OGG).',
+      });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      driveFileId?: unknown;
+      driveWebViewLink?: unknown;
+      driveFolderId?: unknown;
+      driveFolderUrl?: unknown;
+      driveFolderName?: unknown;
+      rootFolderId?: unknown;
+    };
+    const driveFileId = isValidDriveEntityId(body.driveFileId);
+    const driveWebViewLink = isSafeGoogleDriveUrl(body.driveWebViewLink);
+    const driveFolderId = isValidDriveEntityId(body.driveFolderId);
+    const driveFolderUrl = isSafeGoogleDriveUrl(body.driveFolderUrl);
+
+    const id = `vid-${crypto.randomUUID()}`;
+    const storageName = `${id}${detected.ext}`;
+    const targetPath = resolveVideoFilePath(storageName);
+    ensureVideosDir();
+    fs.renameSync(stagingPath, targetPath);
+    videoUploadSessions.delete(uploadId);
+
+    if (driveFolderId && driveFolderUrl) {
+      saveVideoDriveConfig({
+        folderId: driveFolderId,
+        folderName:
+          String(body.driveFolderName || 'Video tải lên')
+            .replace(/[\x00-\x1f]/g, '')
+            .trim()
+            .slice(0, 140) || 'Video tải lên',
+        folderUrl: driveFolderUrl,
+        rootFolderId: isValidDriveEntityId(body.rootFolderId),
+        updatedAt: new Date().toISOString(),
+        updatedByName: session.userName,
+      });
+    }
+
+    const item: StoredVideoItem = {
+      id,
+      title: session.title || 'Video mới',
+      fileName: session.fileName,
+      storageName,
+      mimeType: detected.mimeType,
+      size: session.totalSize,
+      uploadedById: session.userId,
+      uploadedByName: session.userName,
+      createdAt: new Date().toISOString(),
+      ...(driveFileId ? { driveFileId } : {}),
+      ...(driveWebViewLink ? { driveWebViewLink } : {}),
+      ...(driveFolderId ? { driveFolderId } : {}),
+      ...(driveFolderUrl ? { driveFolderUrl } : {}),
+    };
+
+    const existing = readVideosIndex();
+    saveVideosIndex([item, ...existing]);
+    res.status(201).json({ video: toPublicVideoItem(item, true) });
+  });
+
+  app.patch('/api/videos/:id', requireTaskEditor, (req: AuthenticatedRequest, res: Response) => {
+    const rawId = String(req.params.id || '').trim();
+    if (!/^vid-[a-zA-Z0-9-]{8,80}$/.test(rawId)) {
+      res.status(400).json({ error: 'Mã video không hợp lệ.' });
+      return;
+    }
+
+    const items = readVideosIndex();
+    const idx = items.findIndex((v) => v.id === rawId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Không tìm thấy video yêu cầu.' });
+      return;
+    }
+
+    const current = items[idx];
+    const isAdminUser = req.authUser?.role === 'admin';
+    const isUploader = Boolean(req.authUser?.id && current.uploadedById === req.authUser.id);
+    if (!isAdminUser && !isUploader) {
+      res.status(403).json({
+        error: 'Chỉ quản trị viên hoặc người đã tải lên mới có quyền cập nhật video này.',
+      });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      title?: unknown;
+      driveFileId?: unknown;
+      driveWebViewLink?: unknown;
+      driveFolderId?: unknown;
+      driveFolderUrl?: unknown;
+    };
+
+    const nextTitle =
+      typeof body.title === 'string' && body.title.trim()
+        ? body.title.replace(/[\x00-\x1f]/g, '').trim().slice(0, 140)
+        : current.title;
+    const driveFileId = isValidDriveEntityId(body.driveFileId) || current.driveFileId;
+    const driveWebViewLink = isSafeGoogleDriveUrl(body.driveWebViewLink) || current.driveWebViewLink;
+    const driveFolderId = isValidDriveEntityId(body.driveFolderId) || current.driveFolderId;
+    const driveFolderUrl = isSafeGoogleDriveUrl(body.driveFolderUrl) || current.driveFolderUrl;
+
+    const updated: StoredVideoItem = {
+      ...current,
+      title: nextTitle,
+      ...(driveFileId ? { driveFileId } : {}),
+      ...(driveWebViewLink ? { driveWebViewLink } : {}),
+      ...(driveFolderId ? { driveFolderId } : {}),
+      ...(driveFolderUrl ? { driveFolderUrl } : {}),
+    };
+
+    items[idx] = updated;
+    saveVideosIndex(items);
+
+    if (driveFolderId && driveFolderUrl) {
+      saveVideoDriveConfig({
+        folderId: driveFolderId,
+        folderName: 'Video tải lên',
+        folderUrl: driveFolderUrl,
+        rootFolderId: readVideoDriveConfig()?.rootFolderId || '',
+        updatedAt: new Date().toISOString(),
+        updatedByName: req.authUser?.fullName || 'Quản trị viên',
+      });
+    }
+
+    res.json({ video: toPublicVideoItem(updated) });
+  });
+
+  app.delete('/api/videos/upload/:uploadId', requireTaskEditor, (req: AuthenticatedRequest, res: Response) => {
+    const uploadId = String(req.params.uploadId || '').trim();
+    if (!/^upl-[a-zA-Z0-9-]{8,80}$/.test(uploadId)) {
+      res.status(400).json({ error: 'Mã phiên tải lên không hợp lệ.' });
+      return;
+    }
+    const session = videoUploadSessions.get(uploadId);
+    if (!session) {
+      res.json({ ok: true });
+      return;
+    }
+    if (session.userId !== (req.authUser?.id || '') && req.authUser?.role !== 'admin') {
+      res.status(403).json({ error: 'Không có quyền hủy phiên tải này.' });
+      return;
+    }
+    try {
+      const stagingPath = resolveStagingFilePath(uploadId);
+      if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+    } catch {
+      // ignore
+    }
+    videoUploadSessions.delete(uploadId);
+    res.json({ ok: true });
+  });
+
+  const handleVideoStreamRequest = (req: Request, res: Response) => {
     const rawId = String(req.params.id || '').trim();
     if (!/^vid-[a-zA-Z0-9-]{8,80}$/.test(rawId)) {
       res.status(400).json({ error: 'Mã video không hợp lệ.' });
@@ -2289,10 +2808,18 @@ async function startServer() {
 
     const stat = fs.statSync(filePath);
     const fileSize = stat.size;
+    if (fileSize <= 0) {
+      res.status(404).json({ error: 'Tệp video bị rỗng.' });
+      return;
+    }
+
     const isDownload = req.query.download === '1';
+    const rawMime = item.mimeType || 'video/mp4';
+    // Serve .mov inline as video/mp4 so Chromium/Edge/Firefox decode H.264 MOV streams reliably
+    const streamMime = !isDownload && rawMime === 'video/quicktime' ? 'video/mp4' : rawMime;
 
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Content-Type', item.mimeType || 'video/mp4');
+    res.setHeader('Content-Type', streamMime);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'public, max-age=3600');
     if (isDownload) {
@@ -2303,17 +2830,44 @@ async function startServer() {
       );
     }
 
+    if (req.method === 'HEAD') {
+      res.status(200);
+      res.setHeader('Content-Length', String(fileSize));
+      res.end();
+      return;
+    }
+
     const rangeHeader = req.headers.range;
     if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
-      const parts = rangeHeader.replace(/^bytes=/, '').split('-');
-      const start = parts[0] ? Number.parseInt(parts[0], 10) : 0;
-      const end = parts[1] ? Number.parseInt(parts[1], 10) : fileSize - 1;
+      const rangeSpec = rangeHeader.replace(/^bytes=/, '').split(',')[0].trim();
+      const dashIdx = rangeSpec.indexOf('-');
+      const startStr = dashIdx >= 0 ? rangeSpec.slice(0, dashIdx).trim() : rangeSpec;
+      const endStr = dashIdx >= 0 ? rangeSpec.slice(dashIdx + 1).trim() : '';
+
+      let start: number;
+      let requestedEnd: number;
+
+      if (!startStr && endStr) {
+        // Suffix range: bytes=-N
+        const suffixLength = Number.parseInt(endStr, 10);
+        if (!Number.isFinite(suffixLength) || suffixLength <= 0) {
+          res.status(416);
+          res.setHeader('Content-Range', `bytes */${fileSize}`);
+          res.end();
+          return;
+        }
+        start = Math.max(0, fileSize - suffixLength);
+        requestedEnd = fileSize - 1;
+      } else {
+        start = startStr ? Number.parseInt(startStr, 10) : 0;
+        requestedEnd = endStr ? Number.parseInt(endStr, 10) : fileSize - 1;
+      }
 
       if (
         !Number.isFinite(start) ||
-        !Number.isFinite(end) ||
+        !Number.isFinite(requestedEnd) ||
         start < 0 ||
-        end < start ||
+        requestedEnd < start ||
         start >= fileSize
       ) {
         res.status(416);
@@ -2322,12 +2876,35 @@ async function startServer() {
         return;
       }
 
-      const safeEnd = Math.min(end, fileSize - 1);
+      const maxWindowEnd = isDownload
+        ? fileSize - 1
+        : Math.min(fileSize - 1, start + STREAM_RANGE_CHUNK_BYTES - 1);
+      const safeEnd = Math.min(requestedEnd, maxWindowEnd, fileSize - 1);
       const chunkSize = safeEnd - start + 1;
+
       res.status(206);
       res.setHeader('Content-Range', `bytes ${start}-${safeEnd}/${fileSize}`);
       res.setHeader('Content-Length', String(chunkSize));
       const stream = fs.createReadStream(filePath, { start, end: safeEnd });
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    if (!isDownload && fileSize > STREAM_RANGE_CHUNK_BYTES) {
+      const safeEnd = Math.min(fileSize - 1, STREAM_RANGE_CHUNK_BYTES - 1);
+      res.status(206);
+      res.setHeader('Content-Range', `bytes 0-${safeEnd}/${fileSize}`);
+      res.setHeader('Content-Length', String(safeEnd + 1));
+      const stream = fs.createReadStream(filePath, { start: 0, end: safeEnd });
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
       stream.on('error', () => {
         if (!res.headersSent) res.status(500).end();
       });
@@ -2336,13 +2913,21 @@ async function startServer() {
     }
 
     res.status(200);
-    res.setHeader('Content-Length', String(fileSize));
+    if (fileSize <= 16 * 1024 * 1024) {
+      res.setHeader('Content-Length', String(fileSize));
+    }
     const stream = fs.createReadStream(filePath);
+    res.on('close', () => {
+      if (!stream.destroyed) stream.destroy();
+    });
     stream.on('error', () => {
       if (!res.headersSent) res.status(500).end();
     });
     stream.pipe(res);
-  });
+  };
+
+  app.head('/api/videos/:id/stream', handleVideoStreamRequest);
+  app.get('/api/videos/:id/stream', handleVideoStreamRequest);
 
   app.delete('/api/videos/:id', requireTaskEditor, (req: AuthenticatedRequest, res: Response) => {
     const rawId = String(req.params.id || '').trim();
@@ -2397,10 +2982,10 @@ async function startServer() {
     const errObj = err as { type?: string; status?: number; statusCode?: number; message?: string };
     const statusCode = Number(errObj?.statusCode || errObj?.status || 500);
     if (errObj?.type === 'entity.too.large' || statusCode === 413) {
-      const isVideoUpload = req.path === '/api/videos/upload';
+      const isVideoUpload = req.path.startsWith('/api/videos/upload');
       res.status(413).json({
         error: isVideoUpload
-          ? 'Video vượt quá dung lượng truyền tải cho phép (tối đa 100 MB). Vui lòng nén nhỏ tệp video hơn.'
+          ? 'Video vượt quá dung lượng cho phép (tối đa 2 GB).'
           : 'Tài liệu vượt quá dung lượng truyền tải cho phép (tối đa 15 MB). Vui lòng nén nhỏ tệp hoặc chia bớt trang.',
       });
       return;

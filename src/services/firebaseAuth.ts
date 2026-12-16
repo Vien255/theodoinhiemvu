@@ -7,7 +7,10 @@ import {
 } from 'firebase/auth';
 import { auth } from './firebaseClient';
 
-export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.readonly'] as const;
+export const DRIVE_SCOPES = [
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/drive',
+] as const;
 
 const baseProvider = new GoogleAuthProvider();
 baseProvider.setCustomParameters({

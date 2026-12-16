@@ -295,23 +295,33 @@ export function suggestLeadershipForTask(params: {
   assignments: LeadershipAssignment[];
   reason: string;
 } {
-  const donVi = String(params.donVi || '').trim();
+  const donViRaw = String(params.donVi || '').trim();
+  const units = donViRaw
+    ? donViRaw
+        .split(';')
+        .map((u) => u.trim())
+        .filter(Boolean)
+    : [];
   const linhVuc = String(params.linhVuc || '').trim();
   const nguon = canonicalNguon(params.nguon);
 
-  const isPartyUnit =
-    donVi === COLLECTIVE_PARTY_ORG_UNIT ||
-    donVi === COLLECTIVE_PARTY_ADVISORY_UNIT ||
-    PARTY_ADVISORY_UNIT_NAMES.includes(donVi) ||
-    ((donVi.startsWith('Chi bộ ') || donVi.startsWith('Đảng bộ ')) &&
-      !GOV_COMMUNE_UNIT_SET.has(donVi));
+  const isPartyUnit = units.some(
+    (donVi) =>
+      donVi === COLLECTIVE_PARTY_ORG_UNIT ||
+      donVi === COLLECTIVE_PARTY_ADVISORY_UNIT ||
+      PARTY_ADVISORY_UNIT_NAMES.includes(donVi) ||
+      ((donVi.startsWith('Chi bộ ') || donVi.startsWith('Đảng bộ ')) &&
+        !GOV_COMMUNE_UNIT_SET.has(donVi))
+  );
 
-  const isFrontMassUnit =
-    donVi === COLLECTIVE_FRONT_MASS_ORG_UNIT ||
-    FRONT_MASS_ORG_UNIT_NAMES.includes(donVi) ||
-    donVi === 'Chi bộ Ủy ban MTTQ Việt Nam xã';
+  const isFrontMassUnit = units.some(
+    (donVi) =>
+      donVi === COLLECTIVE_FRONT_MASS_ORG_UNIT ||
+      FRONT_MASS_ORG_UNIT_NAMES.includes(donVi) ||
+      donVi === 'Chi bộ Ủy ban MTTQ Việt Nam xã'
+  );
 
-  const isGovUnit = GOV_COMMUNE_UNIT_SET.has(donVi);
+  const isGovUnit = units.some((donVi) => GOV_COMMUNE_UNIT_SET.has(donVi));
 
   const isStrategicPartyField =
     linhVuc === 'Xây dựng Đảng, kiểm tra, giám sát' ||
@@ -346,15 +356,17 @@ export function suggestLeadershipForTask(params: {
   }
 
   // 3. Khối Đảng / Tổ chức cơ sở Đảng / Cơ quan tham mưu giúp việc Đảng ủy / Lực lượng vũ trang
-  if (isPartyUnit || isStrategicPartyField || donVi === 'Công an xã') {
-    if (
+  const hasPoliceUnit = units.includes('Công an xã');
+  const hasDirectPartyOrg = units.some(
+    (donVi) =>
       donVi === 'Ban Xây dựng Đảng' ||
       donVi === 'Ủy ban kiểm tra Đảng ủy' ||
       donVi === 'Chi bộ quân sự' ||
       donVi === 'Đảng bộ Công an xã' ||
-      donVi === 'Công an xã' ||
-      isStrategicPartyField
-    ) {
+      donVi === 'Công an xã'
+  );
+  if (isPartyUnit || isStrategicPartyField || hasPoliceUnit) {
+    if (hasDirectPartyOrg || isStrategicPartyField) {
       return {
         assignments: [
           { chucDanh: 'Bí thư Đảng ủy', vaiTro: 'direct' },

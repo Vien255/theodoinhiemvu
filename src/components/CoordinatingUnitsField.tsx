@@ -10,6 +10,13 @@ interface CoordinatingUnitsFieldProps {
   onChange?: (next: string) => void;
   id?: string;
   className?: string;
+  label?: string;
+  emptyText?: string;
+  readonlyEmptyText?: string;
+  selectPlaceholder?: string;
+  customPlaceholder?: string;
+  disabledUnitRoleLabel?: string;
+  required?: boolean;
 }
 
 export function parseCoordinatingUnits(raw?: string): string[] {
@@ -40,6 +47,9 @@ export function formatCoordinatingUnits(units: string[]): string {
   return out.join('; ');
 }
 
+export const parseUnitList = parseCoordinatingUnits;
+export const formatUnitList = formatCoordinatingUnits;
+
 export function CoordinatingUnitsField({
   value,
   editable,
@@ -49,6 +59,13 @@ export function CoordinatingUnitsField({
   onChange,
   id,
   className = 'o day',
+  label = 'Đơn vị phối hợp',
+  emptyText = 'Chưa chọn đơn vị phối hợp. Chọn từ danh sách, bấm "Chọn nhiều đơn vị…" hoặc nhập tên bên dưới.',
+  readonlyEmptyText = 'Chưa có đơn vị phối hợp',
+  selectPlaceholder = '-- + Chọn thêm đơn vị phối hợp --',
+  customPlaceholder = 'Hoặc nhập thêm đơn vị khác (ngăn cách ;)...',
+  disabledUnitRoleLabel = ' (Chủ trì)',
+  required = false,
 }: CoordinatingUnitsFieldProps) {
   const [customDraft, setCustomDraft] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -59,7 +76,10 @@ export function CoordinatingUnitsField({
     () => new Set(selectedUnits.map((u) => u.toLowerCase())),
     [selectedUnits]
   );
-  const leadKey = leadUnit.trim().toLowerCase();
+  const leadKeySet = useMemo(
+    () => new Set(parseCoordinatingUnits(leadUnit).map((u) => u.toLowerCase())),
+    [leadUnit]
+  );
 
   const unitGroups = useMemo(() => {
     const collective = [...COLLECTIVE_UNIT_OPTIONS];
@@ -118,7 +138,7 @@ export function CoordinatingUnitsField({
     return (
       <div className={className}>
         <span>
-          Đơn vị phối hợp
+          {label}
           {selectedUnits.length > 0 ? ` (${selectedUnits.length} đơn vị)` : ''}
         </span>
         <div className="coord-readonly" id={id}>
@@ -131,7 +151,7 @@ export function CoordinatingUnitsField({
               ))}
             </div>
           ) : (
-            <span className="chuthich">Chưa có đơn vị phối hợp</span>
+            <span className="chuthich">{readonlyEmptyText}</span>
           )}
         </div>
       </div>
@@ -144,7 +164,8 @@ export function CoordinatingUnitsField({
     <div className={className}>
       <div className="coord-head">
         <span>
-          Đơn vị phối hợp
+          {label}
+          {required ? ' *' : ''}
           {selectedUnits.length > 0 ? ` (${selectedUnits.length} đơn vị)` : ''}
         </span>
         <div className="coord-head-actions">
@@ -177,7 +198,7 @@ export function CoordinatingUnitsField({
                   type="button"
                   className="coord-chip-remove"
                   onClick={() => removeUnit(unit)}
-                  aria-label={`Bỏ đơn vị phối hợp ${unit}`}
+                  aria-label={`Bỏ ${label.toLowerCase()} ${unit}`}
                   title={`Bỏ ${unit}`}
                 >
                   ×
@@ -186,15 +207,13 @@ export function CoordinatingUnitsField({
             ))}
           </div>
         ) : (
-          <div className="chuthich">
-            Chưa chọn đơn vị phối hợp. Chọn từ danh sách, bấm &quot;Chọn nhiều đơn vị…&quot; hoặc nhập tên bên dưới.
-          </div>
+          <div className="chuthich">{emptyText}</div>
         )}
 
         <div className="coord-add-row">
           <select
             id={id}
-            aria-label="Chọn thêm đơn vị phối hợp"
+            aria-label={`Chọn thêm ${label.toLowerCase()}`}
             value=""
             onChange={(e) => {
               if (e.target.value) {
@@ -202,11 +221,11 @@ export function CoordinatingUnitsField({
               }
             }}
           >
-            <option value="">-- + Chọn thêm đơn vị phối hợp --</option>
+            <option value="">{selectPlaceholder}</option>
             {unitGroups.map((group) => {
               const available = group.items.filter((u) => {
                 const k = u.toLowerCase();
-                return k !== leadKey && !selectedKeySet.has(k);
+                return !leadKeySet.has(k) && !selectedKeySet.has(k);
               });
               if (available.length === 0) return null;
               return (
@@ -233,8 +252,8 @@ export function CoordinatingUnitsField({
                 }
               }}
               onBlur={commitCustomDraft}
-              placeholder="Hoặc nhập thêm đơn vị khác (ngăn cách ;)..."
-              aria-label="Nhập thêm đơn vị phối hợp khác"
+              placeholder={customPlaceholder}
+              aria-label={`Nhập thêm ${label.toLowerCase()} khác`}
             />
             <button
               type="button"
@@ -268,7 +287,7 @@ export function CoordinatingUnitsField({
                     <div className="coord-picker-grid">
                       {items.map((u) => {
                         const key = u.toLowerCase();
-                        const isLead = Boolean(leadKey && key === leadKey);
+                        const isLead = leadKeySet.has(key);
                         const checked = selectedKeySet.has(key);
                         return (
                           <label
@@ -285,7 +304,7 @@ export function CoordinatingUnitsField({
                             />
                             <span>
                               {u}
-                              {isLead ? ' (Chủ trì)' : ''}
+                              {isLead ? disabledUnitRoleLabel : ''}
                             </span>
                           </label>
                         );

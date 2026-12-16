@@ -521,6 +521,7 @@ export function AssignmentDocViewerModal({
     docTitle: detectedTitle,
     keyResults: detectedKeyResults,
     summary: aiAnalysis?.summary || docInfo?.summary,
+    kind: effectiveKind === 'evidence' ? 'evidence' : 'task',
   });
 
   return (
@@ -639,7 +640,7 @@ export function AssignmentDocViewerModal({
                 </button>
               </div>
               <div className="vb-upload-actions">
-                {effectiveKind === 'evidence' && onApplyExtractedResult && (
+                {onApplyExtractedResult && (
                   <button
                     type="button"
                     className="btn nho chinh"
@@ -648,7 +649,7 @@ export function AssignmentDocViewerModal({
                       onClose();
                     }}
                   >
-                    Trích số liệu vào Kết quả
+                    Trích tóm tắt vào Kết quả
                   </button>
                 )}
                 {canAnalyzeAI && (

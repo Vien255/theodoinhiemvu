@@ -26,6 +26,7 @@ import {
   type LocalAssignmentDocPreview,
 } from './components/AssignmentDocViewerModal';
 import { CommuneRankingTab } from './components/CommuneRankingTab';
+import { formatUnitList, parseUnitList } from './components/CoordinatingUnitsField';
 import { DongSonBackdrop } from './components/DongSonBackdrop';
 import { DriveSyncTab } from './components/DriveSyncTab';
 import { FloatingTooltip } from './components/FloatingTooltip';
@@ -79,11 +80,20 @@ import {
   applyDriveSync,
   buildEffectiveUnitMappings,
   computeLiveCommuneDataset,
+  ensureDriveVideoFolder,
   fetchDriveFolderTree,
   isDriveFileAnalyzable,
+  listDriveVideosInFolder,
   type DriveDocumentAnalysisResult,
   type DriveFolderTreeResult,
+  type DriveUploadedVideoFile,
 } from './services/googleDrive';
+import {
+  persistVideoDriveFolderConfig,
+  syncExistingVideoToDrive,
+  type VideoDriveFolderConfig,
+  type VideoItem,
+} from './services/videoLibrary';
 import type {
   AdminAccount,
   CommuneDataset,
@@ -365,6 +375,13 @@ export default function App() {
   const [partyDriveMappings, setPartyDriveMappings] = useState<UnitDriveMapping[]>([]);
   const [partyScannedFiles, setPartyScannedFiles] = useState<DriveScannedFile[]>([]);
   const [partyDriveSummary, setPartyDriveSummary] = useState<DriveSyncSummary | null>(null);
+
+  const [appVideos, setAppVideos] = useState<VideoItem[]>([]);
+  const [videoDriveFolder, setVideoDriveFolder] = useState<VideoDriveFolderConfig | null>(null);
+  const [driveVideos, setDriveVideos] = useState<DriveUploadedVideoFile[]>([]);
+  const [loadingDriveVideos, setLoadingDriveVideos] = useState(false);
+  const [driveVideoError, setDriveVideoError] = useState<string | null>(null);
+  const [syncingDriveVideoId, setSyncingDriveVideoId] = useState<string | null>(null);
 
   const lastTreeRef = useRef<DriveFolderTreeResult | null>(null);
   const lastPartyTreeRef = useRef<DriveFolderTreeResult | null>(null);
@@ -1251,6 +1268,125 @@ export default function App() {
     [activeTab, switchTab, notify]
   );
 
+  const handleDriveTokenExpired = useCallback(() => {
+    clearAccessToken();
+    setHasDriveToken(false);
+  }, []);
+
+  const ensureAndLoadDriveVideoFolder = useCallback(
+    async (explicitToken?: string, silent = false) => {
+      const token = explicitToken || (await getAccessToken());
+      if (!token) {
+        setHasDriveToken(false);
+        if (!silent) {
+          notify('Vui lòng kết nối Google Drive để mở mục lưu video.');
+        }
+        return null;
+      }
+
+      setLoadingDriveVideos(true);
+      setDriveVideoError(null);
+      try {
+        const folder = await ensureDriveVideoFolder(token, driveUrl);
+        let savedConfig: VideoDriveFolderConfig = {
+          ...folder,
+          updatedAt: new Date().toISOString(),
+        };
+        if (canEditTasks && authUser) {
+          try {
+            savedConfig = await persistVideoDriveFolderConfig(folder);
+          } catch {
+            // Non-blocking if backend persistence fails
+          }
+        }
+        setVideoDriveFolder(savedConfig);
+        const files = await listDriveVideosInFolder(token, folder.folderId);
+        setDriveVideos(files);
+        if (!silent) {
+          notify(`Đã mở mục "${folder.folderName}" trên Google Drive (${files.length} video).`);
+        }
+        return savedConfig;
+      } catch (err) {
+        if (err instanceof DriveAuthExpiredError) {
+          handleDriveTokenExpired();
+        }
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Không thể kết nối tới mục lưu video trên Google Drive.';
+        setDriveVideoError(msg);
+        if (!silent) {
+          notify(msg);
+        }
+        return null;
+      } finally {
+        setLoadingDriveVideos(false);
+      }
+    },
+    [driveUrl, canEditTasks, authUser, handleDriveTokenExpired, notify]
+  );
+
+  const handleConnectDriveForVideo = useCallback(async (): Promise<string | null> => {
+    setIsLoggingIn(true);
+    setDriveVideoError(null);
+    try {
+      const { user, accessToken } = await googleSignIn();
+      setAuthUser(user);
+      setHasDriveToken(true);
+      void ensureAndLoadDriveVideoFolder(accessToken, true);
+      return accessToken;
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Kết nối Google Drive không thành công. Vui lòng thử lại.';
+      setDriveVideoError(message);
+      notify(message);
+      return null;
+    } finally {
+      setIsLoggingIn(false);
+    }
+  }, [ensureAndLoadDriveVideoFolder, notify]);
+
+  const handleSyncAppVideoToDrive = useCallback(
+    async (video: VideoItem) => {
+      if (syncingDriveVideoId) return;
+      try {
+        setSyncingDriveVideoId(video.id);
+        setDriveVideoError(null);
+        let token = await getAccessToken();
+        if (!token) {
+          token = await handleConnectDriveForVideo();
+        }
+        if (!token) return;
+        const { video: updated, driveFolder } = await syncExistingVideoToDrive(
+          video,
+          token,
+          driveUrl
+        );
+        setAppVideos((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
+        setVideoDriveFolder({
+          ...driveFolder,
+          updatedAt: new Date().toISOString(),
+        });
+        const files = await listDriveVideosInFolder(token, driveFolder.folderId);
+        setDriveVideos(files);
+        notify(`Đã lưu video "${updated.title}" vào mục "${driveFolder.folderName}" trên Drive.`);
+      } catch (err) {
+        if (err instanceof DriveAuthExpiredError) {
+          handleDriveTokenExpired();
+        }
+        const msg =
+          err instanceof Error ? err.message : 'Không thể lưu video lên Google Drive.';
+        setDriveVideoError(msg);
+        notify(msg);
+      } finally {
+        setSyncingDriveVideoId(null);
+      }
+    },
+    [syncingDriveVideoId, handleConnectDriveForVideo, driveUrl, handleDriveTokenExpired, notify]
+  );
+
   const handleGoogleSignInForScope = useCallback(
     async (targetScope: 'commune' | 'party') => {
       setIsLoggingIn(true);
@@ -1267,6 +1403,7 @@ export default function App() {
           await runDriveSync(accessToken, false);
           await runPartyDriveSync(accessToken, true);
         }
+        void ensureAndLoadDriveVideoFolder(accessToken, true);
       } catch (err) {
         const message =
           err instanceof Error
@@ -1282,7 +1419,7 @@ export default function App() {
         setIsLoggingIn(false);
       }
     },
-    [runDriveSync, runPartyDriveSync, notify]
+    [runDriveSync, runPartyDriveSync, ensureAndLoadDriveVideoFolder, notify]
   );
 
   const handleGoogleSignIn = useCallback(async () => {
@@ -1292,6 +1429,7 @@ export default function App() {
   const handleGoogleSignOut = useCallback(() => {
     clearDriveTokenOnly();
     setHasDriveToken(false);
+    setDriveVideos([]);
     notify('Đã ngắt phiên kết nối Google Drive (tài khoản đăng nhập ứng dụng vẫn giữ nguyên).');
   }, [notify]);
 
@@ -1686,23 +1824,62 @@ export default function App() {
     (file: DriveScannedFile) => {
       if (!isAdmin || !file.extractedCode) return;
       const nowISO = new Date().toISOString();
-      const created: Task = {
-        id: `drive-${file.extractedCode}-${Date.now()}`,
-        ma: file.extractedCode,
-        nguon: 'Thường trực Đảng ủy',
-        vanBan: file.docSymbol || 'Minh chứng Google Drive',
-        linhVuc: '',
-        noiDung: `Nhiệm vụ ${file.extractedCode} (tạo từ minh chứng: ${file.name})`,
-        donVi: file.unitName || file.folderName,
-        trangThai: 'Đang thực hiện',
-        tienDo: 0,
-        ketQua: '',
-        lichSu: [],
-        minhChung: [],
-        taoLuc: nowISO,
-        capNhat: file.modifiedTime || nowISO,
-      };
-      const nextTasks = [created, ...tasksRef.current];
+      const docKey = khoaVB(file.docSymbol || '');
+      const unitToAdd = file.unitName || file.folderName;
+      const existingByDoc = docKey
+        ? tasksRef.current.find((t) => khoaVB(t.vanBan) === docKey)
+        : undefined;
+      const existingByCode = tasksRef.current.find(
+        (t) =>
+          String(t.ma || '').trim().toUpperCase() ===
+          file.extractedCode.trim().toUpperCase()
+      );
+      const existing = existingByDoc || existingByCode;
+
+      let nextTasks: Task[];
+      let notificationMsg: string;
+      if (existing) {
+        const mergedDonVi = formatUnitList([
+          ...parseUnitList(existing.donVi),
+          ...parseUnitList(unitToAdd),
+        ]);
+        const updatedTask = chuanNgayNV({
+          ...existing,
+          donVi: mergedDonVi || existing.donVi,
+          capNhat: file.modifiedTime || nowISO,
+          lichSu: [
+            ...(Array.isArray(existing.lichSu) ? existing.lichSu : []),
+            {
+              luc: nowISO,
+              tt: existing.trangThai || 'Đang thực hiện',
+              td: Number(existing.tienDo ?? 0),
+              nd: `Giữ 1 mã ${existing.ma} theo văn bản và bổ sung đơn vị thực hiện: ${unitToAdd}`,
+            },
+          ],
+        });
+        nextTasks = tasksRef.current.map((t) => (t.id === existing.id ? updatedTask : t));
+        notificationMsg = `Văn bản đã có mã ${existing.ma} — đã bổ sung đơn vị thực hiện ${unitToAdd}.`;
+      } else {
+        const created: Task = {
+          id: `drive-${file.extractedCode}-${Date.now()}`,
+          ma: file.extractedCode,
+          nguon: 'Thường trực Đảng ủy',
+          vanBan: file.docSymbol || 'Minh chứng Google Drive',
+          linhVuc: '',
+          noiDung: `Nhiệm vụ ${file.extractedCode} (tạo từ minh chứng: ${file.name})`,
+          donVi: unitToAdd,
+          trangThai: 'Đang thực hiện',
+          tienDo: 0,
+          ketQua: '',
+          lichSu: [],
+          minhChung: [],
+          taoLuc: nowISO,
+          capNhat: file.modifiedTime || nowISO,
+        };
+        nextTasks = [created, ...tasksRef.current];
+        notificationMsg = `Đã tạo và liên kết nhiệm vụ ${file.extractedCode}.`;
+      }
+
       if (driveScope === 'party' && lastPartyTreeRef.current) {
         applyPartyTreeAndUpdate(
           lastPartyTreeRef.current,
@@ -1720,7 +1897,7 @@ export default function App() {
       } else {
         persistTasks(nextTasks);
       }
-      notify(`Đã tạo và liên kết nhiệm vụ ${file.extractedCode}.`);
+      notify(notificationMsg);
     },
     [
       isAdmin,
@@ -2510,6 +2687,14 @@ export default function App() {
               isAdmin={isAdmin}
               currentUserId={authUser?.uid || currentAdmin?.uid || currentAdmin?.id || ''}
               isPhoneOnlyEditor={canEditTasks && !authUser}
+              hasDriveToken={hasDriveToken}
+              driveRootFolderUrl={driveUrl}
+              driveFolderConfig={videoDriveFolder}
+              driveVideos={driveVideos}
+              onConnectDrive={handleConnectDriveForVideo}
+              onDriveAuthExpired={handleDriveTokenExpired}
+              onVideosChange={setAppVideos}
+              onDriveFolderChange={setVideoDriveFolder}
               onRequestGoogleLogin={() => void handleAppGoogleLogin()}
               onNotify={notify}
             />
@@ -2727,6 +2912,14 @@ export default function App() {
             tasks={tasks}
             onSelectTask={setSelectedTaskId}
             onCreateTaskFromFile={handleCreateTaskFromFile}
+            videoDriveFolder={videoDriveFolder}
+            appVideos={appVideos}
+            driveVideos={driveVideos}
+            loadingDriveVideos={loadingDriveVideos}
+            driveVideoError={driveVideoError}
+            onEnsureAndLoadVideoFolder={() => void ensureAndLoadDriveVideoFolder(undefined, false)}
+            onSyncAppVideoToDrive={(video) => void handleSyncAppVideoToDrive(video)}
+            syncingAppVideoId={syncingDriveVideoId}
           />
         )}
 
@@ -2761,8 +2954,10 @@ export default function App() {
         vanbanMap={vanbanMap}
         adminUid={currentAdmin?.uid || currentAdmin?.id || ''}
         writer={taskWriter}
+        viewerKey={currentAdmin?.authMethod === 'phone' ? currentAdmin.viewerKey : undefined}
         canEdit={canEditTasks}
         canDelete={isAdmin}
+        canAnalyzeAI={canEditTasks && currentAdmin?.authMethod !== 'phone'}
         hasDriveToken={hasDriveToken}
         unitNames={unitNames}
         partyUnitNames={PARTY_ORG_NAMES}
@@ -2803,6 +2998,7 @@ export default function App() {
             setAddTaskDecomposeMode(false);
           }}
           onSave={handleAddTask}
+          onUpdateTask={handleUpdateTask}
           onSaveMany={handleAddTasks}
           onPreviewFile={(file, ctx) => {
             setViewingDocTaskId(null);
