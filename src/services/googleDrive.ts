@@ -27,7 +27,10 @@ import {
   tachDV,
   tinhTrang,
 } from '../utils/missionHelpers';
-import { extractReadablePdfTextIfAny } from '../utils/assignmentDocParser';
+import {
+  extractMetadataFromVietnameseText,
+  extractReadablePdfTextIfAny,
+} from '../utils/assignmentDocParser';
 
 export const DEFAULT_DRIVE_FOLDER_URL =
   'https://drive.google.com/drive/folders/1smkgJn6tyCEofjvdfMqsdm7R31PlaU6a?usp=sharing';
@@ -228,25 +231,54 @@ export async function analyzeDriveFileWithAI(options: {
   const bodyJson = JSON.stringify(payload);
   let apiRes: Response | null = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
-    apiRes = await fetch('/api/drive/analyze-document', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminToken}`,
-      },
-      body: bodyJson,
-    });
-    if (
-      (apiRes.status === 502 || apiRes.status === 503 || apiRes.status === 504) &&
-      attempt < 3
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
-      continue;
+    try {
+      apiRes = await fetch('/api/drive/analyze-document', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: bodyJson,
+      });
+      if (
+        (apiRes.status === 502 || apiRes.status === 503 || apiRes.status === 504) &&
+        attempt < 3
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
+        continue;
+      }
+      break;
+    } catch {
+      if (attempt < 3) {
+        await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
+        continue;
+      }
     }
-    break;
   }
 
+  const localFallbackIfTextAvailable = (): DriveDocumentAnalysisResult | null => {
+    const textContent = typeof payload.textContent === 'string' ? payload.textContent.trim() : '';
+    if (textContent.length < 40) return null;
+    const localInfo = extractMetadataFromVietnameseText(textContent, fileName);
+    return {
+      docDate: localInfo.docDate,
+      docDateRaw: localInfo.docDateRaw,
+      docSymbol: localInfo.docSymbol,
+      taskCode: extractTaskCodeFromFilename(fileName, knownCodes),
+      extractedDeadline: localInfo.extractedDeadline,
+      extractedDeadlineRaw: localInfo.extractedDeadline ? ngayVN(localInfo.extractedDeadline) : '',
+      documentRole: 'evidence',
+      summary: localInfo.summary,
+      keyResults: localInfo.keyResults,
+      confidence: localInfo.docSymbol || localInfo.keyResults ? 'medium' : 'low',
+      analyzedAt: new Date().toISOString(),
+    };
+  };
+
   if (!apiRes) {
+    const fallback = localFallbackIfTextAvailable();
+    if (fallback) return fallback;
     throw new Error('Không thể kết nối tới máy chủ phân tích tài liệu.');
   }
 
@@ -254,6 +286,13 @@ export async function analyzeDriveFileWithAI(options: {
   if (!contentType.includes('application/json')) {
     if (apiRes.status === 413) {
       throw new Error(`Tệp "${fileName}" quá lớn vượt ngưỡng truyền tải của máy chủ.`);
+    }
+    const fallback = localFallbackIfTextAvailable();
+    if (fallback) return fallback;
+    if (apiRes.redirected && apiRes.url.toLowerCase().includes('__cookie_check')) {
+      throw new Error(
+        'Phiên kết nối trình duyệt với máy chủ API vừa hết hạn. Vui lòng tải lại trang (F5) rồi thử lại.'
+      );
     }
     throw new Error(`Máy chủ phân tích tài liệu tạm thời không phản hồi hợp lệ (${apiRes.status}).`);
   }

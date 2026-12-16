@@ -588,9 +588,13 @@ export function AddTaskModal({
 
       const unitCount = parseUnitList(resolvedDonVi).length;
       setDocReadNote(
-        existingForDoc
-          ? `Đã đọc nguyên văn (${result.fullText.length.toLocaleString('vi-VN')} ký tự). Văn bản này giữ nguyên 1 mã ${targetCode} và đã gộp ${unitCount} đơn vị thực hiện — bạn có thể thêm/bớt đơn vị bên dưới.`
-          : `Đã đọc nguyên văn (${result.fullText.length.toLocaleString('vi-VN')} ký tự), tự động cập nhật 1 mã nhiệm vụ (${targetCode}) với ${unitCount} đơn vị thực hiện.`
+        result.usedLocalFallback
+          ? existingForDoc
+            ? `Đã đọc nguyên văn trực tiếp từ tệp (${result.fullText.length.toLocaleString('vi-VN')} ký tự). Văn bản này giữ nguyên 1 mã ${targetCode} và đã gộp ${unitCount} đơn vị thực hiện.`
+            : `Đã đọc nguyên văn trực tiếp từ tệp (${result.fullText.length.toLocaleString('vi-VN')} ký tự), tự động cập nhật 1 mã nhiệm vụ (${targetCode}) và ${unitCount} đơn vị thực hiện.`
+          : existingForDoc
+            ? `Đã đọc nguyên văn (${result.fullText.length.toLocaleString('vi-VN')} ký tự). Văn bản này giữ nguyên 1 mã ${targetCode} và đã gộp ${unitCount} đơn vị thực hiện — bạn có thể thêm/bớt đơn vị bên dưới.`
+            : `Đã đọc nguyên văn (${result.fullText.length.toLocaleString('vi-VN')} ký tự), tự động cập nhật 1 mã nhiệm vụ (${targetCode}) với ${unitCount} đơn vị thực hiện.`
       );
     } catch (err) {
       setError(

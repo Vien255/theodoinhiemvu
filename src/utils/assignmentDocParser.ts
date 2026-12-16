@@ -60,6 +60,7 @@ export interface DecomposedAssignmentDocResult {
   fullText: string;
   tasks: DecomposedTaskCandidate[];
   analyzedAt: string;
+  usedLocalFallback?: boolean;
 }
 
 export const MAX_DECOMPOSE_FILE_BYTES = 15 * 1024 * 1024;
@@ -818,13 +819,50 @@ async function extractPreprocessedTextForServer(options: {
   }
 }
 
-async function isApiServerReachable(): Promise<boolean> {
+class ApiServerUnavailableError extends Error {
+  reason: 'auth-cookie' | 'unreachable';
+
+  constructor(reason: 'auth-cookie' | 'unreachable', message: string) {
+    super(message);
+    this.name = 'ApiServerUnavailableError';
+    this.reason = reason;
+  }
+}
+
+function isCookieOrAuthRedirectUrl(url: string): boolean {
+  const lower = (url || '').toLowerCase();
+  return (
+    lower.includes('__cookie_check') ||
+    lower.includes('accounts.google.com') ||
+    lower.includes('/_ah/')
+  );
+}
+
+async function checkApiServerStatus(): Promise<{
+  reachable: boolean;
+  authCookieRedirect: boolean;
+}> {
   try {
-    const healthRes = await fetch('/api/health', { cache: 'no-store' });
+    const healthRes = await fetch('/api/health', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+    });
+    if (healthRes.redirected && isCookieOrAuthRedirectUrl(healthRes.url)) {
+      return { reachable: false, authCookieRedirect: true };
+    }
     const ct = healthRes.headers.get('content-type') || '';
-    return healthRes.ok && ct.includes('application/json');
+    if (healthRes.ok && ct.includes('application/json')) {
+      return { reachable: true, authCookieRedirect: false };
+    }
+    if (ct.includes('text/html')) {
+      const bodySnippet = await healthRes.text().catch(() => '');
+      if (isCookieOrAuthRedirectUrl(bodySnippet) || bodySnippet.includes('__cookie_check')) {
+        return { reachable: false, authCookieRedirect: true };
+      }
+    }
+    return { reachable: false, authCookieRedirect: false };
   } catch {
-    return false;
+    return { reachable: false, authCookieRedirect: false };
   }
 }
 
@@ -896,6 +934,7 @@ async function postDocumentAiEndpoint<T>(options: {
       try {
         const res = await fetch(endpoint, {
           method: 'POST',
+          credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
@@ -920,9 +959,12 @@ async function postDocumentAiEndpoint<T>(options: {
       }
     }
 
-    throw lastNetworkErr instanceof Error
-      ? lastNetworkErr
-      : new Error('Không thể kết nối tới máy chủ xử lý văn bản.');
+    throw new ApiServerUnavailableError(
+      'unreachable',
+      lastNetworkErr instanceof Error && !/failed to fetch/i.test(lastNetworkErr.message)
+        ? lastNetworkErr.message
+        : 'Không kết nối được máy chủ xử lý AI trên địa chỉ hiện tại. Vui lòng tải lại trang hoặc mở đúng địa chỉ ứng dụng có máy chủ API đang hoạt động.'
+    );
   };
 
   let res = await sendRequest(payload);
@@ -952,14 +994,28 @@ async function postDocumentAiEndpoint<T>(options: {
       );
     }
     if (res.status === 502 || res.status === 503 || res.status === 504) {
-      throw new Error(
+      throw new ApiServerUnavailableError(
+        'unreachable',
         `Máy chủ đọc và phân rả văn bản đang quá tải hoặc phản hồi chậm (${res.status}). Vui lòng bấm thử lại sau vài giây.`
       );
     }
-    const reachable = await isApiServerReachable();
-    if (!reachable) {
-      throw new Error(
-        'Không kết nối được máy chủ xử lý AI trên địa chỉ hiện tại. Vui lòng mở đúng địa chỉ ứng dụng có máy chủ API đang hoạt động.'
+    if (res.redirected && isCookieOrAuthRedirectUrl(res.url)) {
+      throw new ApiServerUnavailableError(
+        'auth-cookie',
+        'Phiên kết nối trình duyệt với máy chủ API vừa hết hạn hoặc bị chặn cookie xem trước. Vui lòng tải lại trang (F5) hoặc mở ứng dụng ở tab mới rồi thử lại.'
+      );
+    }
+    const statusCheck = await checkApiServerStatus();
+    if (statusCheck.authCookieRedirect) {
+      throw new ApiServerUnavailableError(
+        'auth-cookie',
+        'Phiên kết nối trình duyệt với máy chủ API vừa hết hạn hoặc bị chặn cookie xem trước. Vui lòng tải lại trang (F5) hoặc mở ứng dụng ở tab mới rồi thử lại.'
+      );
+    }
+    if (!statusCheck.reachable) {
+      throw new ApiServerUnavailableError(
+        'unreachable',
+        'Không kết nối được máy chủ xử lý AI trên địa chỉ hiện tại. Vui lòng tải lại trang hoặc mở đúng địa chỉ ứng dụng có máy chủ API đang hoạt động.'
       );
     }
     throw new Error(
@@ -1042,38 +1098,69 @@ export async function analyzeAssignmentDocWithAI(options: {
   }
 
   const runPromise = (async (): Promise<AssignmentDocAiAnalysis | null> => {
-    const data = await postDocumentAiEndpoint<Partial<AssignmentDocAiAnalysis>>({
-      endpoint: '/api/drive/analyze-document',
-      token: adminToken,
-      fileName,
-      targetMime,
-      bytes: effectiveBytes,
-      preExtractedText,
-      basePayload: {
+    try {
+      const data = await postDocumentAiEndpoint<Partial<AssignmentDocAiAnalysis>>({
+        endpoint: '/api/drive/analyze-document',
+        token: adminToken,
         fileName,
-        mimeType: targetMime,
-        includeContent,
-        knownCodes: knownCodes.slice(0, 120),
-      },
-      fallbackErrorPrefix: 'Không phân tích được văn bản',
-    });
+        targetMime,
+        bytes: effectiveBytes,
+        preExtractedText,
+        basePayload: {
+          fileName,
+          mimeType: targetMime,
+          includeContent,
+          knownCodes: knownCodes.slice(0, 120),
+        },
+        fallbackErrorPrefix: 'Không phân tích được văn bản',
+      });
 
-    const docSymbol = String(data.docSymbol || '').trim();
-    const docDate = String(data.docDate || '').trim();
-    return {
-      docSymbol,
-      docDate,
-      docDateRaw: String(data.docDateRaw || '').trim(),
-      formattedVanBan: formatVanBanSymbolAndDate(docSymbol, docDate),
-      extractedDeadline: String(data.extractedDeadline || '').trim(),
-      extractedDeadlineRaw: String(data.extractedDeadlineRaw || '').trim(),
-      docTitle: String(data.docTitle || '').trim(),
-      summary: String(data.summary || '').trim(),
-      keyResults: String(data.keyResults || '').trim(),
-      extractedContent: String(data.extractedContent || preExtractedText || '').trim(),
-      confidence:
-        data.confidence === 'high' || data.confidence === 'medium' ? data.confidence : 'low',
-    };
+      const docSymbol = String(data.docSymbol || '').trim();
+      const docDate = String(data.docDate || '').trim();
+      return {
+        docSymbol,
+        docDate,
+        docDateRaw: String(data.docDateRaw || '').trim(),
+        formattedVanBan: formatVanBanSymbolAndDate(docSymbol, docDate),
+        extractedDeadline: String(data.extractedDeadline || '').trim(),
+        extractedDeadlineRaw: String(data.extractedDeadlineRaw || '').trim(),
+        docTitle: String(data.docTitle || '').trim(),
+        summary: String(data.summary || '').trim(),
+        keyResults: String(data.keyResults || '').trim(),
+        extractedContent: String(data.extractedContent || preExtractedText || '').trim(),
+        confidence:
+          data.confidence === 'high' || data.confidence === 'medium' ? data.confidence : 'low',
+      };
+    } catch (err) {
+      if (err instanceof ApiServerUnavailableError) {
+        const fallbackText =
+          (typeof preExtractedText === 'string' && preExtractedText.trim().length >= 40
+            ? preExtractedText.trim()
+            : await extractPreprocessedTextForServer({
+                fileName,
+                targetMime,
+                bytes: effectiveBytes,
+                maxPdfPages: 40,
+              })) || '';
+        if (fallbackText.length >= 40) {
+          const localInfo = extractMetadataFromVietnameseText(fallbackText, fileName);
+          return {
+            docSymbol: localInfo.docSymbol,
+            docDate: localInfo.docDate,
+            docDateRaw: localInfo.docDateRaw,
+            formattedVanBan: localInfo.formattedVanBan,
+            extractedDeadline: localInfo.extractedDeadline,
+            extractedDeadlineRaw: localInfo.extractedDeadline ? ngayVN(localInfo.extractedDeadline) : '',
+            docTitle: localInfo.docTitle,
+            summary: localInfo.summary,
+            keyResults: localInfo.keyResults,
+            extractedContent: includeContent ? localInfo.extractedText : '',
+            confidence: localInfo.docSymbol || localInfo.keyResults ? 'medium' : 'low',
+          };
+        }
+      }
+      throw err;
+    }
   })();
 
   setBoundedCache(aiAnalyzeCache, cacheKey, runPromise);
@@ -1235,6 +1322,211 @@ export function matchCanonicalUnitList(raw: string, options: string[]): string {
   return out.join('; ');
 }
 
+function buildUnitMatchers(unitOptions: string[]): Array<{ canonical: string; patterns: RegExp[] }> {
+  const aliasByTarget = new Map<string, RegExp[]>();
+  for (const [re, target] of UNIT_ALIAS_RULES) {
+    const list = aliasByTarget.get(target) || [];
+    list.push(re);
+    aliasByTarget.set(target, list);
+  }
+
+  return unitOptions
+    .filter((u) => u.trim().length >= 3)
+    .sort((a, b) => b.length - a.length)
+    .map((canonical) => {
+      const patterns: RegExp[] = [];
+      const norm = boDau(canonical).replace(/[_\-.,/()[\]]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (norm.length >= 4) {
+        const escaped = norm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+        patterns.push(new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i'));
+      }
+      const extra = aliasByTarget.get(canonical) || [];
+      patterns.push(...extra);
+      return { canonical, patterns };
+    });
+}
+
+function findMatchingUnitsInClause(
+  clauseNorm: string,
+  matchers: Array<{ canonical: string; patterns: RegExp[] }>
+): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  for (const m of matchers) {
+    if (seen.has(m.canonical)) continue;
+    // Prevent generic "Ủy ban nhân dân xã" from matching "Văn phòng HĐND và UBND"
+    if (
+      m.canonical === 'Ủy ban nhân dân xã' &&
+      /\bvan phong hdnd\b|\bhdnd va ubnd\b|\bdang uy ubnd\b/i.test(clauseNorm) &&
+      !/\bubnd xa\b|\buy ban nhan dan xa\b/i.test(
+        clauseNorm.replace(/\bvan phong hdnd va ubnd\b/gi, '')
+      )
+    ) {
+      continue;
+    }
+    if (m.patterns.some((re) => re.test(clauseNorm))) {
+      seen.add(m.canonical);
+      found.push(m.canonical);
+    }
+  }
+  return found;
+}
+
+function decomposeAssignmentDocLocally(options: {
+  fileName: string;
+  extractedText: string;
+  unitOptions: string[];
+  linhVucOptions: string[];
+  dauMoiOptions: string[];
+  nguonOptions: string[];
+}): DecomposedAssignmentDocResult {
+  const { fileName, extractedText, unitOptions, linhVucOptions, dauMoiOptions, nguonOptions } =
+    options;
+  const info = extractMetadataFromVietnameseText(extractedText, fileName);
+  const lines = normalizeTextForRegex(extractedText)
+    .split('\n')
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  // Suggest nguon from header lines first, then full text
+  const headerNorm = boDau(lines.slice(0, 15).join(' '));
+  let nguonSuggested = '';
+  for (const n of nguonOptions) {
+    if (headerNorm.includes(boDau(n))) {
+      nguonSuggested = n;
+      break;
+    }
+  }
+  if (!nguonSuggested) {
+    const fullNormHead = boDau(lines.slice(0, 40).join(' '));
+    for (const n of nguonOptions) {
+      if (fullNormHead.includes(boDau(n))) {
+        nguonSuggested = n;
+        break;
+      }
+    }
+  }
+
+  // Filter out formal top header (first 4 lines) and "Noi nhan / Luu" footer when scanning assigned units
+  const noiNhanIdx = lines.findIndex((l, idx) => idx > 4 && /^Nơi nhận\s*:/i.test(l));
+  const bodyLines = (noiNhanIdx > 4 ? lines.slice(4, noiNhanIdx) : lines.slice(4)).filter(
+    (l) => !NOISE_LINE_RE.test(l)
+  );
+
+  const matchers = buildUnitMatchers(unitOptions);
+  const assignCueRe =
+    /\b(?:giao|chu tri|thuc hien|tham muu|trien khai|to chuc|bao cao|don vi|chi dao|phan cong|nhiem vu|de nghi|phoi hop)\b/i;
+
+  const donViList: string[] = [];
+  const donViKeys = new Set<string>();
+  const phoiHopList: string[] = [];
+  const phoiHopKeys = new Set<string>();
+  const quotes: string[] = [];
+  const actionLines: string[] = [];
+
+  for (const line of bodyLines) {
+    const lineNorm = boDau(line).replace(/[_\-.,/()[\]]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const isCue = assignCueRe.test(lineNorm) || line.includes('·') || line.includes('|');
+    if (!isCue) continue;
+
+    const phoiHopSplit = lineNorm.split(/\bphoi hop(?:\s+voi)?\b/i);
+    const leadPart = phoiHopSplit[0] || '';
+    const coordPart = phoiHopSplit.slice(1).join(' ');
+
+    const matchedLead = findMatchingUnitsInClause(leadPart, matchers);
+    const matchedCoord = coordPart ? findMatchingUnitsInClause(coordPart, matchers) : [];
+
+    for (const u of matchedLead) {
+      const k = u.toLowerCase();
+      if (!donViKeys.has(k)) {
+        donViKeys.add(k);
+        donViList.push(u);
+      }
+    }
+    for (const u of matchedCoord) {
+      const k = u.toLowerCase();
+      if (!donViKeys.has(k) && !phoiHopKeys.has(k)) {
+        phoiHopKeys.add(k);
+        phoiHopList.push(u);
+      }
+    }
+
+    if (matchedLead.length > 0 || matchedCoord.length > 0) {
+      if (quotes.length < 3) quotes.push(line.slice(0, 200));
+      actionLines.push(line);
+    }
+  }
+
+  // Fallback scan of all body lines if no cue lines matched any unit
+  if (donViList.length === 0) {
+    for (const line of bodyLines) {
+      const lineNorm = boDau(line).replace(/[_\-.,/()[\]]+/g, ' ').replace(/\s+/g, ' ').trim();
+      for (const u of findMatchingUnitsInClause(lineNorm, matchers)) {
+        const k = u.toLowerCase();
+        if (!donViKeys.has(k)) {
+          donViKeys.add(k);
+          donViList.push(u);
+        }
+      }
+    }
+  }
+
+  const fullNorm = boDau(`${info.docTitle}\n${bodyLines.join('\n')}`);
+  const linhVuc =
+    linhVucOptions.find((lv) =>
+      boDau(lv)
+        .split(/[\s\-–]+/)
+        .filter((w) => w.length >= 4)
+        .some((w) => fullNorm.includes(w))
+    ) || '';
+
+  const dauMoi =
+    donViList.find((u) => dauMoiOptions.includes(u)) ||
+    dauMoiOptions.find((dm) => fullNorm.includes(boDau(dm))) ||
+    '';
+
+  const noiDungParts: string[] = [];
+  if (info.docTitle) noiDungParts.push(info.docTitle);
+  for (const al of actionLines.slice(0, 5)) {
+    if (!noiDungParts.some((p) => p.includes(al.slice(0, 40)))) {
+      noiDungParts.push(al);
+    }
+  }
+  if (noiDungParts.length === 0 && info.keyResults) {
+    noiDungParts.push(info.keyResults);
+  }
+  if (noiDungParts.length === 0) {
+    noiDungParts.push(bodyLines.slice(0, 4).join('\n'));
+  }
+
+  const han = info.extractedDeadline;
+  const hanRaw = han ? ngayVN(han) : '';
+
+  return {
+    docSymbol: info.docSymbol,
+    docDate: info.docDate,
+    docDateRaw: info.docDateRaw,
+    formattedVanBan: info.formattedVanBan,
+    docTitle: info.docTitle,
+    nguonSuggested,
+    fullText: info.extractedText.slice(0, 60000),
+    tasks: [
+      {
+        donVi: donViList.join('; '),
+        phoiHop: phoiHopList.join('; '),
+        dauMoi,
+        noiDung: noiDungParts.join('\n').trim().slice(0, 3000),
+        linhVuc,
+        han,
+        hanRaw,
+        sourceQuote: quotes.join(' | ').slice(0, 600),
+      },
+    ],
+    analyzedAt: new Date().toISOString(),
+    usedLocalFallback: true,
+  };
+}
+
 export async function decomposeAssignmentDocWithAI(options: {
   fileName: string;
   mimeType?: string;
@@ -1295,23 +1587,49 @@ export async function decomposeAssignmentDocWithAI(options: {
   }
 
   const runPromise = (async (): Promise<DecomposedAssignmentDocResult> => {
-    const data = await postDocumentAiEndpoint<Partial<DecomposedAssignmentDocResult>>({
-      endpoint: '/api/tasks/decompose-document',
-      token,
-      fileName,
-      targetMime,
-      bytes: effectiveBytes,
-      preExtractedText,
-      basePayload: {
+    let data: Partial<DecomposedAssignmentDocResult>;
+    try {
+      data = await postDocumentAiEndpoint<Partial<DecomposedAssignmentDocResult>>({
+        endpoint: '/api/tasks/decompose-document',
+        token,
         fileName,
-        mimeType: targetMime,
-        unitOptions,
-        linhVucOptions,
-        dauMoiOptions,
-        nguonOptions,
-      },
-      fallbackErrorPrefix: 'Không thể đọc nguyên văn và phân rả nhiệm vụ',
-    });
+        targetMime,
+        bytes: effectiveBytes,
+        preExtractedText,
+        basePayload: {
+          fileName,
+          mimeType: targetMime,
+          unitOptions,
+          linhVucOptions,
+          dauMoiOptions,
+          nguonOptions,
+        },
+        fallbackErrorPrefix: 'Không thể đọc nguyên văn và phân rả nhiệm vụ',
+      });
+    } catch (err) {
+      if (err instanceof ApiServerUnavailableError) {
+        const localText =
+          (typeof preExtractedText === 'string' && preExtractedText.trim().length >= 40
+            ? preExtractedText.trim()
+            : await extractPreprocessedTextForServer({
+                fileName,
+                targetMime,
+                bytes: effectiveBytes,
+                maxPdfPages: 40,
+              })) || '';
+        if (localText.length >= 40) {
+          return decomposeAssignmentDocLocally({
+            fileName,
+            extractedText: localText,
+            unitOptions,
+            linhVucOptions,
+            dauMoiOptions,
+            nguonOptions,
+          });
+        }
+      }
+      throw err;
+    }
 
     const docSymbol = String(data.docSymbol || '').trim();
     const docDate = String(data.docDate || '').trim();
