@@ -352,6 +352,8 @@ export function AddTaskModal({
           mimeType: file.type,
           bytes,
           knownCodes: ma.trim() ? [ma.trim().toUpperCase()] : [],
+          preExtractedText: localInfo.extractedText,
+          includeContent: !localInfo.hasTextLayer,
           throwOnError: false,
         });
         if (parseRunIdRef.current !== runId) return;
@@ -460,6 +462,7 @@ export function AddTaskModal({
         linhVucOptions: [...LINH_VUC],
         dauMoiOptions: [...CO_QUAN_DAU_MOI],
         nguonOptions: nguonChoices,
+        preExtractedText: verbatimText || undefined,
       });
 
       if (result.fullText) {
@@ -1193,6 +1196,9 @@ export function AddTaskModal({
                           mimeType: selectedFile.type,
                           bytes,
                           knownCodes: ma.trim() ? [ma.trim().toUpperCase()] : [],
+                          preExtractedText: verbatimText || localInfo.extractedText,
+                          includeContent: false,
+                          forceRefresh: true,
                           throwOnError: false,
                         });
                         if (parseRunIdRef.current !== runId) return;

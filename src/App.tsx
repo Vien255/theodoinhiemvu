@@ -964,41 +964,62 @@ export default function App() {
         }
 
         const knownCodes = tasksRef.current.map((t) => t.ma).filter(Boolean);
-        for (let i = 0; i < targets.length; i++) {
-          const f = targets[i];
-          const key = analysisCacheKey(f.fileId, f.modifiedTime);
-          setAnalyzingProgress({ done: i, total: targets.length, currentName: f.name });
-          setAnalyzingFileId(f.fileId);
+        let cursor = 0;
+        let completedCount = 0;
+        const workerCount = Math.min(4, targets.length);
 
-          try {
-            const analysis = await analyzeDriveFileWithAI({
-              accessToken: driveToken,
-              adminToken,
-              fileId: f.fileId,
-              fileName: f.name,
-              mimeType: f.mimeType,
-              knownCodes,
+        const runWorker = async () => {
+          while (true) {
+            if (fatalError) return;
+            const idx = cursor++;
+            if (idx >= targets.length) return;
+            const f = targets[idx];
+            const key = analysisCacheKey(f.fileId, f.modifiedTime);
+            setAnalyzingProgress({
+              done: completedCount,
+              total: targets.length,
+              currentName: f.name,
             });
-            analysisCacheRef.current[key] = analysis;
-            delete analysisErrorsRef.current[key];
-            successCount++;
-          } catch (err) {
-            if (err instanceof DriveAuthExpiredError) {
-              throw err;
-            }
-            const msg =
-              err instanceof Error ? err.message : 'Không thể phân tích tài liệu.';
-            analysisErrorsRef.current[key] = msg;
-            if (
-              msg.includes('GEMINI_API_KEY') ||
-              msg.includes('Settings > Secrets') ||
-              msg.includes('403')
-            ) {
-              fatalError = msg;
-              break;
+            setAnalyzingFileId(f.fileId);
+
+            try {
+              const analysis = await analyzeDriveFileWithAI({
+                accessToken: driveToken,
+                adminToken,
+                fileId: f.fileId,
+                fileName: f.name,
+                mimeType: f.mimeType,
+                knownCodes,
+              });
+              analysisCacheRef.current[key] = analysis;
+              delete analysisErrorsRef.current[key];
+              successCount++;
+            } catch (err) {
+              if (err instanceof DriveAuthExpiredError) {
+                throw err;
+              }
+              const msg =
+                err instanceof Error ? err.message : 'Không thể phân tích tài liệu.';
+              analysisErrorsRef.current[key] = msg;
+              if (
+                msg.includes('GEMINI_API_KEY') ||
+                msg.includes('Settings > Secrets') ||
+                msg.includes('403')
+              ) {
+                fatalError = msg;
+              }
+            } finally {
+              completedCount++;
+              setAnalyzingProgress({
+                done: completedCount,
+                total: targets.length,
+                currentName: f.name,
+              });
             }
           }
-        }
+        };
+
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
         if (targetScope === 'party') {
           if (lastPartyTreeRef.current) {

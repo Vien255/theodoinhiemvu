@@ -1076,6 +1076,90 @@ function formatGeminiHttpError(err: unknown): { status: number; message: string 
 
 type GenerateContentRequest = Parameters<GoogleGenAI['models']['generateContent']>[0];
 
+const geminiClientByKey = new Map<string, GoogleGenAI>();
+function getGeminiClient(apiKey: string): GoogleGenAI {
+  let client = geminiClientByKey.get(apiKey);
+  if (!client) {
+    client = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    geminiClientByKey.set(apiKey, client);
+  }
+  return client;
+}
+
+const AI_DOC_CACHE_TTL_MS = 15 * 60 * 1000;
+const AI_DOC_CACHE_MAX = 80;
+const aiDocResponseCache = new Map<string, { expiresAt: number; payload: unknown }>();
+const aiDocInFlight = new Map<string, Promise<unknown>>();
+
+function makeAiDocCacheKey(parts: unknown[]): string {
+  const hash = crypto.createHash('sha256');
+  for (const part of parts) {
+    if (Buffer.isBuffer(part) || part instanceof Uint8Array) {
+      hash.update(part);
+    } else {
+      hash.update(String(part ?? ''));
+    }
+    hash.update('|');
+  }
+  return hash.digest('hex');
+}
+
+function readAiDocCache<T>(key: string): T | null {
+  const hit = aiDocResponseCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    aiDocResponseCache.delete(key);
+    return null;
+  }
+  // Refresh LRU order
+  aiDocResponseCache.delete(key);
+  aiDocResponseCache.set(key, hit);
+  return hit.payload as T;
+}
+
+function writeAiDocCache(key: string, payload: unknown): void {
+  if (aiDocResponseCache.size >= AI_DOC_CACHE_MAX) {
+    const oldestKey = aiDocResponseCache.keys().next().value;
+    if (oldestKey) aiDocResponseCache.delete(oldestKey);
+  }
+  aiDocResponseCache.set(key, {
+    expiresAt: Date.now() + AI_DOC_CACHE_TTL_MS,
+    payload,
+  });
+}
+
+async function runCachedAiDocTask<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const cached = readAiDocCache<T>(key);
+  if (cached) return cached;
+  const inflight = aiDocInFlight.get(key) as Promise<T> | undefined;
+  if (inflight) return inflight;
+  const promise = task()
+    .then((result) => {
+      writeAiDocCache(key, result);
+      return result;
+    })
+    .finally(() => {
+      aiDocInFlight.delete(key);
+    });
+  aiDocInFlight.set(key, promise);
+  return promise;
+}
+
+function condenseDocumentTextForAI(text: string, maxChars = 46000): string {
+  const clean = text.trim();
+  if (clean.length <= maxChars) return clean;
+  const headLen = Math.floor(maxChars * 0.65);
+  const tailLen = maxChars - headLen - 80;
+  return (
+    clean.slice(0, headLen) +
+    '\n\n[... Đã lược bớt phần giữa tài liệu dài để tăng tốc đọc ...]\n\n' +
+    clean.slice(clean.length - tailLen)
+  );
+}
+
 async function generateContentWithRetry(
   ai: GoogleGenAI,
   request: Omit<GenerateContentRequest, 'model'> & { model?: string }
@@ -1110,8 +1194,8 @@ async function generateContentWithRetry(
           throw err;
         }
         if (attempt < maxAttempts) {
-          const jitter = Math.floor(Math.random() * 250);
-          await delayMs(700 * Math.pow(2, attempt - 1) + jitter);
+          const jitter = Math.floor(Math.random() * 150);
+          await delayMs(300 * Math.pow(2, attempt - 1) + jitter);
         }
       }
     }
@@ -1787,34 +1871,12 @@ async function startServer() {
       const knownCodes = Array.isArray(body.knownCodes)
         ? body.knownCodes
             .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
-            .slice(0, 200)
+            .slice(0, 120)
         : [];
 
-      const promptText = [
-        'Bạn là trợ lý phân tích văn bản hành chính Đảng và Nhà nước Việt Nam.',
-        `Hãy đọc kỹ nội dung tài liệu "${fileName}" để trích xuất chính xác thông tin phục vụ theo dõi tiến độ nhiệm vụ:`,
-        '1. docDate: Ngày ban hành chính thức của văn bản (định dạng YYYY-MM-DD). Chú ý tìm ở phần góc phải đầu văn bản (ví dụ: "Hướng Lập, ngày 15 tháng 11 năm 2026" hoặc "Quảng Trị, ngày ... tháng ... năm ...") hoặc phần chữ ký/dấu ban hành cuối văn bản. Không nhầm lẫn với ngày họp, ngày văn bản căn cứ được nhắc trong nội dung hoặc ngày tải tệp lên. Nếu hoàn toàn không có ngày ban hành, trả về chuỗi rỗng "".',
-        '2. docDateRaw: Cụm ngày ban hành nguyên văn đọc được trong tài liệu (ví dụ: "ngày 15 tháng 11 năm 2026").',
-        '3. docSymbol: Số và ký hiệu văn bản chính thức ở góc trái đầu văn bản (ví dụ: "12-CV/ĐU", "45/KH-UBND", "08-NQ/ĐU"). Không lấy số trang hay số điện thoại. Nếu không thấy, trả về "".',
-        `4. taskCode: Mã nhiệm vụ được đề cập trong tài liệu nếu có (ví dụ dạng NV-BT-01, NV-UBKT-02${knownCodes.length ? `; danh sách mã gợi ý: ${knownCodes.slice(0, 50).join(', ')}` : ''}). Nếu không có, trả về "".`,
-        '5. extractedDeadline: Nếu văn bản nêu rõ hạn hoàn thành / thời hạn báo cáo cụ thể cho nhiệm vụ (định dạng YYYY-MM-DD), trích xuất ngày đó; nếu chỉ là văn bản báo cáo kết quả đã thực hiện và không ấn định hạn mới thì trả về "".',
-        '6. extractedDeadlineRaw: Cụm thời hạn nguyên văn trong văn bản nếu có (ví dụ: "trước ngày 30/11/2026").',
-        '7. documentRole: Phân loại "evidence" nếu đây là báo cáo/kế hoạch/văn bản minh chứng kết quả thực hiện nhiệm vụ, "assignment" nếu đây là văn bản giao nhiệm vụ mới, hoặc "unknown".',
-        '8. summary: Tóm tắt ngắn gọn, súc tích 1–2 câu tiếng Việt (tối đa 350 ký tự) về loại văn bản, nội dung chính, kết quả nổi bật và ngày ban hành nhận diện được.',
-        '9. keyResults: Trích xuất tóm tắt kết quả thực hiện nhiệm vụ và các số liệu/sản phẩm hoàn thành chính đọc được từ tài liệu (tổng số, số lượng, tỷ lệ %, kinh phí, diện tích, số cuộc/lượt/hội nghị, kết quả hoàn thành cụ thể...). Trình bày ngắn gọn, rõ ý theo từng gạch đầu dòng "- " để điền trực tiếp vào ô Kết quả. Nếu là văn bản nhiệm vụ chưa có báo cáo số liệu cụ thể, tóm tắt ngắn gọn 2–4 đầu việc/kết quả đầu ra trọng tâm của nhiệm vụ; chỉ trả về "" nếu tệp hoàn toàn mờ hoặc không có nội dung.',
-        '10. confidence: "high" nếu thấy rõ dòng ngày ban hành/ký tên trong văn bản, "medium" nếu suy luận từ nội dung, "low" nếu mờ/không rõ.',
-        ...(includeContent
-          ? [
-              '11. docTitle: Tên loại văn bản và trích yếu đầy đủ (ví dụ: "Công văn về việc triển khai..."). Nếu không có, trả về "".',
-              '12. extractedContent: Toàn bộ nội dung chính, các mục nhiệm vụ, số liệu và kết quả đọc được từ văn bản (trình bày rõ ràng theo từng đoạn/mục để người dùng đọc chi tiết).',
-            ]
-          : []),
-      ].join('\n');
-
       try {
-        const contentParts: Array<
-          { text: string } | { inlineData: { mimeType: string; data: string } }
-        > = [{ text: promptText }];
+        let directServerText = '';
+        let binaryBuf: Buffer | null = null;
 
         const preExtractedText =
           typeof body.textContent === 'string' ? body.textContent.trim() : '';
@@ -1837,9 +1899,7 @@ async function startServer() {
             res.status(400).json({ error: 'Tài liệu văn bản trống, không có nội dung để phân tích.' });
             return;
           }
-          contentParts.push({
-            text: `\n--- NỘI DUNG TÀI LIỆU ---\n${textData.slice(0, 80000)}`,
-          });
+          directServerText = textData;
         } else if (
           preExtractedText &&
           (mimeType ===
@@ -1848,9 +1908,7 @@ async function startServer() {
               'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
             mimeType === 'application/pdf')
         ) {
-          contentParts.push({
-            text: `\n--- NỘI DUNG TÀI LIỆU ĐÃ TRÍCH XUẤT ---\n${preExtractedText.slice(0, 85000)}`,
-          });
+          directServerText = preExtractedText;
         } else {
           const b64 = typeof body.base64Data === 'string' ? body.base64Data.trim() : '';
           if (!b64) {
@@ -1878,9 +1936,7 @@ async function startServer() {
               });
               return;
             }
-            contentParts.push({
-              text: `\n--- NỘI DUNG VĂN BẢN DOCX ---\n${docxText}`,
-            });
+            directServerText = docxText.trim();
           } else if (
             mimeType ===
             'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -1892,122 +1948,165 @@ async function startServer() {
               });
               return;
             }
-            contentParts.push({
-              text: `\n--- NỘI DUNG BẢNG SỐ LIỆU EXCEL ---\n${xlsxText}`,
-            });
+            directServerText = xlsxText.trim();
           } else {
-            contentParts.push({
-              inlineData: {
-                mimeType,
-                data: buf.toString('base64'),
-              },
-            });
+            binaryBuf = buf;
           }
         }
 
-        const ai = new GoogleGenAI({
-          apiKey,
-          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-        });
+        // Only ask AI to emit extractedContent when we do NOT already have extracted text
+        const askAiForFullContent = includeContent && !directServerText;
+        const cacheKey = makeAiDocCacheKey([
+          'analyze-v2',
+          mimeType,
+          fileName,
+          askAiForFullContent ? '1' : '0',
+          knownCodes.join(','),
+          directServerText || binaryBuf || '',
+        ]);
 
-        const schemaProperties: Record<string, { type: Type; enum?: string[] }> = {
-          docDate: { type: Type.STRING },
-          docDateRaw: { type: Type.STRING },
-          docSymbol: { type: Type.STRING },
-          taskCode: { type: Type.STRING },
-          extractedDeadline: { type: Type.STRING },
-          extractedDeadlineRaw: { type: Type.STRING },
-          documentRole: {
-            type: Type.STRING,
-            enum: ['evidence', 'assignment', 'unknown'],
-          },
-          summary: { type: Type.STRING },
-          keyResults: { type: Type.STRING },
-          confidence: {
-            type: Type.STRING,
-            enum: ['high', 'medium', 'low'],
-          },
-        };
-        const schemaRequired = [
-          'docDate',
-          'docDateRaw',
-          'docSymbol',
-          'taskCode',
-          'extractedDeadline',
-          'extractedDeadlineRaw',
-          'documentRole',
-          'summary',
-          'keyResults',
-          'confidence',
-        ];
-        if (includeContent) {
-          schemaProperties.docTitle = { type: Type.STRING };
-          schemaProperties.extractedContent = { type: Type.STRING };
-          schemaRequired.push('docTitle', 'extractedContent');
-        }
+        const resultPayload = await runCachedAiDocTask(cacheKey, async () => {
+          const promptText = [
+            'Bạn là trợ lý phân tích văn bản hành chính Đảng và Nhà nước Việt Nam.',
+            `Đọc nhanh và chính xác tài liệu "${fileName}" để trích xuất JSON:`,
+            '1. docDate: Ngày ban hành chính thức ở phần đầu hoặc cuối ký tên (YYYY-MM-DD, hoặc ""). Không nhầm với ngày căn cứ.',
+            '2. docDateRaw: Cụm ngày ban hành nguyên văn (hoặc "").',
+            '3. docSymbol: Số và ký hiệu văn bản ở đầu văn bản (vd "12-CV/ĐU", "45/KH-UBND", hoặc "").',
+            `4. taskCode: Mã nhiệm vụ nếu có (vd NV-BT-01${knownCodes.length ? `; gợi ý: ${knownCodes.slice(0, 40).join(', ')}` : ''}; không có thì "").`,
+            '5. extractedDeadline: Hạn hoàn thành / báo cáo mới được giao (YYYY-MM-DD, hoặc "").',
+            '6. extractedDeadlineRaw: Cụm thời hạn nguyên văn nếu có (hoặc "").',
+            '7. documentRole: "evidence" (báo cáo/kế hoạch/minh chứng kết quả), "assignment" (giao nhiệm vụ), hoặc "unknown".',
+            '8. docTitle: Tên loại văn bản và trích yếu ngắn gọn (hoặc "").',
+            '9. summary: Tóm tắt súc tích 1–2 câu tiếng Việt (<= 300 ký tự) về nội dung & kết quả nổi bật.',
+            '10. keyResults: Tóm tắt kết quả thực hiện & số liệu chính (số lượng, tỷ lệ %, kinh phí, sản phẩm, đầu việc hoàn thành) theo 2–5 gạch đầu dòng "- " ngắn gọn, súc tích để điền vào ô Kết quả.',
+            '11. confidence: "high" | "medium" | "low".',
+            ...(askAiForFullContent
+              ? [
+                  '12. extractedContent: Nội dung chữ đọc được từ ảnh/scan theo từng đoạn ngắn gọn.',
+                ]
+              : []),
+          ].join('\n');
 
-        const response = await generateContentWithRetry(ai, {
-          model: 'gemini-4-hydrogen',
-          contents: contentParts,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: schemaProperties,
-              required: schemaRequired,
+          const contentParts: Array<
+            { text: string } | { inlineData: { mimeType: string; data: string } }
+          > = [{ text: promptText }];
+
+          if (directServerText) {
+            contentParts.push({
+              text: `\n--- NỘI DUNG TÀI LIỆU ---\n${condenseDocumentTextForAI(directServerText, 46000)}`,
+            });
+          } else if (binaryBuf) {
+            contentParts.push({
+              inlineData: {
+                mimeType,
+                data: binaryBuf.toString('base64'),
+              },
+            });
+          }
+
+          const ai = getGeminiClient(apiKey);
+          const schemaProperties: Record<string, { type: Type; enum?: string[] }> = {
+            docDate: { type: Type.STRING },
+            docDateRaw: { type: Type.STRING },
+            docSymbol: { type: Type.STRING },
+            taskCode: { type: Type.STRING },
+            extractedDeadline: { type: Type.STRING },
+            extractedDeadlineRaw: { type: Type.STRING },
+            documentRole: {
+              type: Type.STRING,
+              enum: ['evidence', 'assignment', 'unknown'],
             },
-          },
+            docTitle: { type: Type.STRING },
+            summary: { type: Type.STRING },
+            keyResults: { type: Type.STRING },
+            confidence: {
+              type: Type.STRING,
+              enum: ['high', 'medium', 'low'],
+            },
+          };
+          const schemaRequired = [
+            'docDate',
+            'docDateRaw',
+            'docSymbol',
+            'taskCode',
+            'extractedDeadline',
+            'extractedDeadlineRaw',
+            'documentRole',
+            'docTitle',
+            'summary',
+            'keyResults',
+            'confidence',
+          ];
+          if (askAiForFullContent) {
+            schemaProperties.extractedContent = { type: Type.STRING };
+            schemaRequired.push('extractedContent');
+          }
+
+          const response = await generateContentWithRetry(ai, {
+            model: 'gemini-4-hydrogen',
+            contents: contentParts,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: schemaProperties,
+                required: schemaRequired,
+              },
+            },
+          });
+
+          const rawText = (response.text || '')
+            .trim()
+            .replace(/^```(?:json)?\s*/i, '')
+            .replace(/\s*```$/i, '')
+            .trim();
+          const parsed = JSON.parse(rawText || '{}') as {
+            docDate?: string;
+            docDateRaw?: string;
+            docSymbol?: string;
+            taskCode?: string;
+            extractedDeadline?: string;
+            extractedDeadlineRaw?: string;
+            documentRole?: string;
+            docTitle?: string;
+            summary?: string;
+            keyResults?: string;
+            confidence?: string;
+            extractedContent?: string;
+          };
+
+          const role =
+            parsed.documentRole === 'evidence' || parsed.documentRole === 'assignment'
+              ? parsed.documentRole
+              : 'unknown';
+          const confidence =
+            parsed.confidence === 'high' || parsed.confidence === 'medium'
+              ? parsed.confidence
+              : 'low';
+
+          const resolvedContent = directServerText
+            ? directServerText.slice(0, 12000)
+            : String(parsed.extractedContent || '').trim().slice(0, 12000);
+
+          return {
+            docDate: isValidISODate(parsed.docDate),
+            docDateRaw: String(parsed.docDateRaw || '').trim().slice(0, 160),
+            docSymbol: String(parsed.docSymbol || '').trim().slice(0, 120),
+            taskCode: String(parsed.taskCode || '').trim().toUpperCase().slice(0, 60),
+            extractedDeadline: isValidISODate(parsed.extractedDeadline),
+            extractedDeadlineRaw: String(parsed.extractedDeadlineRaw || '').trim().slice(0, 160),
+            documentRole: role,
+            docTitle: String(parsed.docTitle || '').trim().slice(0, 400),
+            summary: String(parsed.summary || '').trim().slice(0, 500),
+            keyResults: String(parsed.keyResults || '').trim().slice(0, 2500),
+            confidence,
+            ...(includeContent ? { extractedContent: resolvedContent } : {}),
+            analyzedAt: new Date().toISOString(),
+          };
         });
 
-        const rawText = (response.text || '')
-          .trim()
-          .replace(/^```(?:json)?\s*/i, '')
-          .replace(/\s*```$/i, '')
-          .trim();
-        const parsed = JSON.parse(rawText || '{}') as {
-          docDate?: string;
-          docDateRaw?: string;
-          docSymbol?: string;
-          taskCode?: string;
-          extractedDeadline?: string;
-          extractedDeadlineRaw?: string;
-          documentRole?: string;
-          summary?: string;
-          keyResults?: string;
-          confidence?: string;
-          docTitle?: string;
-          extractedContent?: string;
-        };
-
-        const role =
-          parsed.documentRole === 'evidence' || parsed.documentRole === 'assignment'
-            ? parsed.documentRole
-            : 'unknown';
-        const confidence =
-          parsed.confidence === 'high' || parsed.confidence === 'medium'
-            ? parsed.confidence
-            : 'low';
-
-        res.json({
-          docDate: isValidISODate(parsed.docDate),
-          docDateRaw: String(parsed.docDateRaw || '').trim().slice(0, 160),
-          docSymbol: String(parsed.docSymbol || '').trim().slice(0, 120),
-          taskCode: String(parsed.taskCode || '').trim().toUpperCase().slice(0, 60),
-          extractedDeadline: isValidISODate(parsed.extractedDeadline),
-          extractedDeadlineRaw: String(parsed.extractedDeadlineRaw || '').trim().slice(0, 160),
-          documentRole: role,
-          summary: String(parsed.summary || '').trim().slice(0, 500),
-          keyResults: String(parsed.keyResults || '').trim().slice(0, 2500),
-          confidence,
-          ...(includeContent
-            ? {
-                docTitle: String(parsed.docTitle || '').trim().slice(0, 400),
-                extractedContent: String(parsed.extractedContent || '').trim().slice(0, 12000),
-              }
-            : {}),
-          analyzedAt: new Date().toISOString(),
-        });
+        res.json(resultPayload);
       } catch (err) {
         const formatted = formatGeminiHttpError(err);
         res.status(formatted.status).json({
@@ -2073,6 +2172,7 @@ async function startServer() {
       let directExtractedText = '';
 
       try {
+        let binaryBuf: Buffer | null = null;
         const contentParts: Array<
           { text: string } | { inlineData: { mimeType: string; data: string } }
         > = [];
@@ -2147,6 +2247,7 @@ async function startServer() {
               return;
             }
           } else {
+            binaryBuf = buf;
             contentParts.push({
               inlineData: {
                 mimeType,
@@ -2156,251 +2257,270 @@ async function startServer() {
           }
         }
 
-        const promptText = [
-          'Bạn là chuyên viên văn phòng Đảng ủy và UBND cấp xã tại Việt Nam, am hiểu thể thức văn bản hành chính của Đảng và Nhà nước.',
-          `Hãy đọc toàn bộ văn bản "${fileName}" và thực hiện ĐỒNG THỜI hai việc:`,
-          '',
-          'VIỆC 1 — ĐỌC NGUYÊN VĂN VĂN BẢN:',
-          directExtractedText
-            ? '- Tài liệu đã có phần chữ trích xuất thô kèm theo. Hãy rà soát, giữ nguyên cấu trúc và trả lại toàn bộ nguyên văn sạch sẽ trong trường `fullText` (không tóm tắt, không lược bỏ các điều, khoản, mục, bảng biểu).'
-            : '- Đọc (OCR nếu là bản scan/ảnh chụp) và chép lại NGUYÊN VĂN 100% toàn bộ văn bản từ đầu đến cuối vào trường `fullText` (gồm cơ quan ban hành, số ký hiệu, ngày tháng, trích yếu, các căn cứ, từng điều/khoản/mục, bảng phân công, phụ lục, nơi nhận, người ký). Giữ nguyên câu chữ, số liệu và mốc thời gian.',
-          '- Trích xuất `docSymbol` (số, ký hiệu văn bản, ví dụ "12-CV/ĐU", "45/KH-UBND"), `docDate` (YYYY-MM-DD), `docDateRaw`, `docTitle` (tên loại văn bản + trích yếu), và `nguonSuggested` (chọn khớp nhất trong danh sách nguồn giao nếu xác định rõ cơ quan ban hành: ' +
-            (nguonOptions.length ? nguonOptions.join(' | ') : 'Ban Thường vụ Tỉnh ủy | Ban Thường vụ Đảng ủy | Thường trực Đảng ủy | UBND xã') +
-            '; nếu không rõ thì trả về "").',
-          '',
-          'VIỆC 2 — TỔNG HỢP 1 NHIỆM VỤ CHUNG CỦA VĂN BẢN (`tasks`):',
-          '- Nguyên tắc bắt buộc: Mỗi văn bản giao nhiệm vụ chỉ tương ứng với 1 MÃ NHIỆM VỤ DUY NHẤT (trả về mảng `tasks` gồm 1 phần tử tổng hợp toàn bộ nội dung và danh sách đơn vị thực hiện trong văn bản).',
-          '- Rà soát toàn bộ các điều, khoản, gạch đầu dòng, bảng phân công nhiệm vụ, phụ lục trong văn bản để tổng hợp ĐẦY ĐỦ tất cả cơ quan, đơn vị được giao trực tiếp thực hiện/chủ trì vào trường `donVi` (nếu có nhiều đơn vị cùng thực hiện thì liệt kê đầy đủ, ngăn cách bởi "; "). Các cơ quan phối hợp ghi vào trường `phoiHop` (ngăn cách bởi "; ", không trùng lặp với `donVi`).',
-          unitOptions.length
-            ? `- Chuẩn hóa tên cơ quan vào \`donVi\` và \`phoiHop\` theo đúng danh sách đơn vị sau nếu tương ứng (ví dụ "UBND xã" -> "Ủy ban nhân dân xã", "Văn phòng HĐND-UBND" -> "Văn phòng HĐND và UBND", "Phòng VH-XH" -> "Phòng Văn hóa - Xã hội", "Trung tâm phục vụ hành chính công" -> "Trung tâm PVHCC", "MTTQ xã" -> "Ủy ban MTTQ Việt Nam xã", "Đoàn xã" -> "Đoàn TNCS Hồ Chí Minh xã", "Hội LHPN" -> "Hội Phụ nữ", "UBKT Đảng ủy" -> "Ủy ban kiểm tra Đảng ủy"): ${unitOptions.join(' | ')}. Nếu cơ quan nêu trong văn bản không nằm trong danh sách chuẩn thì giữ nguyên tên cơ quan trong văn bản.`
-            : '- Ghi rõ đầy đủ các cơ quan thực hiện/chủ trì vào `donVi` (ngăn cách bởi "; ").',
-          linhVucOptions.length
-            ? `- Trường \`linhVuc\` chọn giá trị phù hợp nhất trong: ${linhVucOptions.join(' | ')} (nếu không rõ trả về "").`
-            : '- Trường `linhVuc` ghi lĩnh vực phù hợp hoặc "".',
-          dauMoiOptions.length
-            ? `- Trường \`dauMoi\` (cơ quan đầu mối tham mưu/theo dõi) chọn trong: ${dauMoiOptions.join(' | ')} nếu xác định rõ, ngược lại "".`
-            : '- Trường `dauMoi` ghi "" nếu không có.',
-          '- Trường `noiDung`: mô tả rõ ràng, đầy đủ nội dung nhiệm vụ chung và phần việc trọng tâm của các cơ quan theo đúng tinh thần nguyên văn văn bản (giữ nguyên các chỉ tiêu, số liệu, địa bàn cụ thể).',
-          '- Trường `han`: hạn hoàn thành dạng YYYY-MM-DD (lấy mốc hạn sớm nhất hoặc hạn hoàn thành chung trong văn bản; nếu không có hạn cụ thể thì trả về "").',
-          '- Trường `hanRaw`: cụm từ thời hạn nguyên văn đọc được trong văn bản (ví dụ "trước ngày 25/12/2026", "trong tháng 12/2026", hoặc "").',
-          '- Trường `sourceQuote`: trích dẫn nguyên văn ngắn gọn câu/điều/khoản/dòng bảng làm căn cứ giao nhiệm vụ này.',
-          '- Tuyệt đối KHÔNG suy diễn hoặc bịa thêm nhiệm vụ không có trong văn bản. Chỉ trả về tối đa 1 phần tử trong mảng `tasks`.',
-        ].join('\n');
+        // Only require Gemini to emit fullText when no extracted text exists (e.g. scanned PDF / image)
+        const needAiFullText = !directExtractedText;
+        const decomposeCacheKey = makeAiDocCacheKey([
+          'decompose-v2',
+          mimeType,
+          fileName,
+          needAiFullText ? '1' : '0',
+          unitOptions.join('|'),
+          linhVucOptions.join('|'),
+          dauMoiOptions.join('|'),
+          nguonOptions.join('|'),
+          directExtractedText || binaryBuf || '',
+        ]);
 
-        const finalParts: Array<
-          { text: string } | { inlineData: { mimeType: string; data: string } }
-        > = [{ text: promptText }, ...contentParts];
+        const responsePayload = await runCachedAiDocTask(decomposeCacheKey, async () => {
+          const promptText = [
+            'Bạn là chuyên viên văn phòng Đảng ủy và UBND cấp xã tại Việt Nam.',
+            `Hãy đọc nhanh và chính xác văn bản "${fileName}" và thực hiện ĐỒNG THỜI hai việc:`,
+            '',
+            needAiFullText
+              ? 'VIỆC 1 — ĐỌC TOÀN VĂN VĂN BẢN (OCR) & THÔNG TIN ĐẦU VĂN BẢN:'
+              : 'VIỆC 1 — TRÍCH XUẤT THÔNG TIN ĐẦU VĂN BẢN (ĐÃ CÓ NGUYÊN VĂN KÈM THEO):',
+            needAiFullText
+              ? '- Đọc (OCR nếu là bản scan/ảnh chụp) nội dung chính văn bản vào `fullText` (số ký hiệu, ngày tháng, trích yếu, các điều/mục, bảng phân công, người ký).'
+              : '- Đã có phần chữ trích xuất thô kèm theo nên KHÔNG cần chép lại nguyên văn; chỉ cần trích xuất nhanh thông tin đầu văn bản.',
+            '- Trích xuất `docSymbol` (số, ký hiệu, vd "12-CV/ĐU"), `docDate` (YYYY-MM-DD), `docDateRaw`, `docTitle` (tên loại + trích yếu), `nguonSuggested` (' +
+              (nguonOptions.length
+                ? nguonOptions.join(' | ')
+                : 'Ban Thường vụ Tỉnh ủy | Ban Thường vụ Đảng ủy | Thường trực Đảng ủy | UBND xã') +
+              '; không rõ thì "").',
+            '',
+            'VIỆC 2 — TỔNG HỢP 1 NHIỆM VỤ CHUNG CỦA VĂN BẢN (`tasks`):',
+            '- Mỗi văn bản giao nhiệm vụ chỉ tương ứng với 1 MÃ NHIỆM VỤ DUY NHẤT (trả về mảng `tasks` gồm tối đa 1 phần tử).',
+            '- Tổng hợp ĐẦY ĐỦ tất cả cơ quan, đơn vị thực hiện/chủ trì vào `donVi` (ngăn cách bởi "; "). Các cơ quan phối hợp ghi vào `phoiHop` (ngăn cách bởi "; ", không trùng `donVi`).',
+            unitOptions.length
+              ? `- Chuẩn hóa tên cơ quan vào \`donVi\` và \`phoiHop\` theo danh sách sau nếu tương ứng: ${unitOptions.join(' | ')}. Nếu không có trong danh sách thì giữ tên gốc trong văn bản.`
+              : '- Ghi rõ các cơ quan thực hiện/chủ trì vào `donVi` (ngăn cách bởi "; ").',
+            linhVucOptions.length
+              ? `- \`linhVuc\` chọn trong: ${linhVucOptions.join(' | ')} (không rõ -> "").`
+              : '- `linhVuc` ghi lĩnh vực hoặc "".',
+            dauMoiOptions.length
+              ? `- \`dauMoi\` chọn trong: ${dauMoiOptions.join(' | ')} (không rõ -> "").`
+              : '- `dauMoi` ghi "" nếu không có.',
+            '- `noiDung`: mô tả rõ ràng, đầy đủ nhiệm vụ & chỉ tiêu trọng tâm của văn bản.',
+            '- `han`: hạn hoàn thành dạng YYYY-MM-DD (mốc sớm nhất hoặc hạn chung; không có -> "").',
+            '- `hanRaw`: cụm từ thời hạn nguyên văn (hoặc "").',
+            '- `sourceQuote`: trích dẫn ngắn câu/điều/mục làm căn cứ.',
+          ].join('\n');
 
-        if (directExtractedText) {
-          finalParts.push({
-            text: `\n--- NGUYÊN VĂN TÀI LIỆU ĐÃ TRÍCH XUẤT ---\n${directExtractedText.slice(0, 75000)}`,
-          });
-        }
+          const finalParts: Array<
+            { text: string } | { inlineData: { mimeType: string; data: string } }
+          > = [{ text: promptText }, ...contentParts];
 
-        const ai = new GoogleGenAI({
-          apiKey,
-          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-        });
+          if (directExtractedText) {
+            finalParts.push({
+              text: `\n--- NGUYÊN VĂN TÀI LIỆU ĐÃ TRÍCH XUẤT ---\n${condenseDocumentTextForAI(directExtractedText, 48000)}`,
+            });
+          }
 
-        const response = await generateContentWithRetry(ai, {
-          model: 'gemini-4-hydrogen',
-          contents: finalParts,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                docSymbol: { type: Type.STRING },
-                docDate: { type: Type.STRING },
-                docDateRaw: { type: Type.STRING },
-                docTitle: { type: Type.STRING },
-                nguonSuggested: { type: Type.STRING },
-                fullText: { type: Type.STRING },
-                tasks: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      donVi: { type: Type.STRING },
-                      phoiHop: { type: Type.STRING },
-                      dauMoi: { type: Type.STRING },
-                      noiDung: { type: Type.STRING },
-                      linhVuc: { type: Type.STRING },
-                      han: { type: Type.STRING },
-                      hanRaw: { type: Type.STRING },
-                      sourceQuote: { type: Type.STRING },
-                    },
-                    required: [
-                      'donVi',
-                      'phoiHop',
-                      'dauMoi',
-                      'noiDung',
-                      'linhVuc',
-                      'han',
-                      'hanRaw',
-                      'sourceQuote',
-                    ],
-                  },
+          const ai = getGeminiClient(apiKey);
+          const schemaProps: Record<string, unknown> = {
+            docSymbol: { type: Type.STRING },
+            docDate: { type: Type.STRING },
+            docDateRaw: { type: Type.STRING },
+            docTitle: { type: Type.STRING },
+            nguonSuggested: { type: Type.STRING },
+            ...(needAiFullText ? { fullText: { type: Type.STRING } } : {}),
+            tasks: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  donVi: { type: Type.STRING },
+                  phoiHop: { type: Type.STRING },
+                  dauMoi: { type: Type.STRING },
+                  noiDung: { type: Type.STRING },
+                  linhVuc: { type: Type.STRING },
+                  han: { type: Type.STRING },
+                  hanRaw: { type: Type.STRING },
+                  sourceQuote: { type: Type.STRING },
                 },
+                required: [
+                  'donVi',
+                  'phoiHop',
+                  'dauMoi',
+                  'noiDung',
+                  'linhVuc',
+                  'han',
+                  'hanRaw',
+                  'sourceQuote',
+                ],
               },
-              required: [
-                'docSymbol',
-                'docDate',
-                'docDateRaw',
-                'docTitle',
-                'nguonSuggested',
-                'fullText',
-                'tasks',
-              ],
             },
-          },
-        });
+          };
+          const schemaRequired = [
+            'docSymbol',
+            'docDate',
+            'docDateRaw',
+            'docTitle',
+            'nguonSuggested',
+            ...(needAiFullText ? ['fullText'] : []),
+            'tasks',
+          ];
 
-        const rawText = (response.text || '')
-          .trim()
-          .replace(/^```(?:json)?\s*/i, '')
-          .replace(/\s*```$/i, '')
-          .trim();
-        const parsed = JSON.parse(rawText || '{}') as {
-          docSymbol?: string;
-          docDate?: string;
-          docDateRaw?: string;
-          docTitle?: string;
-          nguonSuggested?: string;
-          fullText?: string;
-          tasks?: Array<{
-            donVi?: string;
-            phoiHop?: string;
-            dauMoi?: string;
-            noiDung?: string;
-            linhVuc?: string;
-            han?: string;
-            hanRaw?: string;
-            sourceQuote?: string;
-          }>;
-        };
+          const response = await generateContentWithRetry(ai, {
+            model: 'gemini-4-hydrogen',
+            contents: finalParts,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: schemaProps,
+                required: schemaRequired,
+              },
+            },
+          });
 
-        const aiFullText = String(parsed.fullText || '').trim();
-        // Prefer exact raw Unicode extraction for DOCX/TXT/XLSX if it is fuller than AI output
-        const resolvedFullText =
-          directExtractedText && directExtractedText.length >= aiFullText.length
-            ? directExtractedText
-            : aiFullText || directExtractedText;
+          const rawText = (response.text || '')
+            .trim()
+            .replace(/^```(?:json)?\s*/i, '')
+            .replace(/\s*```$/i, '')
+            .trim();
+          const parsed = JSON.parse(rawText || '{}') as {
+            docSymbol?: string;
+            docDate?: string;
+            docDateRaw?: string;
+            docTitle?: string;
+            nguonSuggested?: string;
+            fullText?: string;
+            tasks?: Array<{
+              donVi?: string;
+              phoiHop?: string;
+              dauMoi?: string;
+              noiDung?: string;
+              linhVuc?: string;
+              han?: string;
+              hanRaw?: string;
+              sourceQuote?: string;
+            }>;
+          };
 
-        const rawTasks = (Array.isArray(parsed.tasks) ? parsed.tasks : [])
-          .map((item) => ({
-            donVi: String(item.donVi || '').trim().slice(0, 600),
-            phoiHop: String(item.phoiHop || '').trim().slice(0, 600),
-            dauMoi: String(item.dauMoi || '').trim().slice(0, 160),
-            noiDung: String(item.noiDung || '').trim().slice(0, 2500),
-            linhVuc: String(item.linhVuc || '').trim().slice(0, 120),
-            han: isValidISODate(item.han),
-            hanRaw: String(item.hanRaw || '').trim().slice(0, 160),
-            sourceQuote: String(item.sourceQuote || '').trim().slice(0, 600),
-          }))
-          .filter((item) => Boolean(item.noiDung || item.donVi));
+          const aiFullText = String(parsed.fullText || '').trim();
+          const resolvedFullText =
+            directExtractedText && directExtractedText.length >= aiFullText.length
+              ? directExtractedText
+              : aiFullText || directExtractedText;
 
-        const splitUnits = (raw: string) =>
-          raw
-            .split(/[;\n]+/)
-            .map((s) => s.replace(/\s+/g, ' ').trim())
-            .filter(Boolean);
+          const rawTasks = (Array.isArray(parsed.tasks) ? parsed.tasks : [])
+            .map((item) => ({
+              donVi: String(item.donVi || '').trim().slice(0, 600),
+              phoiHop: String(item.phoiHop || '').trim().slice(0, 600),
+              dauMoi: String(item.dauMoi || '').trim().slice(0, 160),
+              noiDung: String(item.noiDung || '').trim().slice(0, 2500),
+              linhVuc: String(item.linhVuc || '').trim().slice(0, 120),
+              han: isValidISODate(item.han),
+              hanRaw: String(item.hanRaw || '').trim().slice(0, 160),
+              sourceQuote: String(item.sourceQuote || '').trim().slice(0, 600),
+            }))
+            .filter((item) => Boolean(item.noiDung || item.donVi));
 
-        let cleanTasks = rawTasks;
-        if (rawTasks.length > 1) {
-          const donViList: string[] = [];
-          const donViKeys = new Set<string>();
-          for (const item of rawTasks) {
-            for (const u of splitUnits(item.donVi)) {
+          const splitUnits = (raw: string) =>
+            raw
+              .split(/[;\n]+/)
+              .map((s) => s.replace(/\s+/g, ' ').trim())
+              .filter(Boolean);
+
+          let cleanTasks = rawTasks;
+          if (rawTasks.length > 1) {
+            const donViList: string[] = [];
+            const donViKeys = new Set<string>();
+            for (const item of rawTasks) {
+              for (const u of splitUnits(item.donVi)) {
+                const k = u.toLowerCase();
+                if (!donViKeys.has(k)) {
+                  donViKeys.add(k);
+                  donViList.push(u);
+                }
+              }
+            }
+            const phoiHopList: string[] = [];
+            const phoiHopKeys = new Set<string>();
+            for (const item of rawTasks) {
+              for (const u of splitUnits(item.phoiHop)) {
+                const k = u.toLowerCase();
+                if (!donViKeys.has(k) && !phoiHopKeys.has(k)) {
+                  phoiHopKeys.add(k);
+                  phoiHopList.push(u);
+                }
+              }
+            }
+            const contentLines: string[] = [];
+            const contentSeen = new Set<string>();
+            for (const item of rawTasks) {
+              const text = item.noiDung.trim();
+              if (!text) continue;
+              const formatted =
+                item.donVi && rawTasks.length > 1 && !text.toLowerCase().includes(item.donVi.toLowerCase())
+                  ? `- ${item.donVi}: ${text}`
+                  : text;
+              const key = formatted.toLowerCase();
+              if (!contentSeen.has(key)) {
+                contentSeen.add(key);
+                contentLines.push(formatted);
+              }
+            }
+            const validHans = rawTasks.map((t) => t.han).filter(Boolean).sort();
+            const quotes = [
+              ...new Set(rawTasks.map((t) => t.sourceQuote).filter(Boolean)),
+            ];
+            cleanTasks = [
+              {
+                donVi: donViList.join('; ').slice(0, 600),
+                phoiHop: phoiHopList.join('; ').slice(0, 600),
+                dauMoi: rawTasks.find((t) => t.dauMoi)?.dauMoi || '',
+                noiDung: contentLines.join('\n').slice(0, 3000),
+                linhVuc: rawTasks.find((t) => t.linhVuc)?.linhVuc || '',
+                han: validHans[0] || '',
+                hanRaw: rawTasks.find((t) => t.hanRaw)?.hanRaw || '',
+                sourceQuote: quotes.join(' | ').slice(0, 600),
+              },
+            ];
+          } else if (rawTasks.length === 1) {
+            const only = rawTasks[0];
+            const donViList: string[] = [];
+            const donViKeys = new Set<string>();
+            for (const u of splitUnits(only.donVi)) {
               const k = u.toLowerCase();
               if (!donViKeys.has(k)) {
                 donViKeys.add(k);
                 donViList.push(u);
               }
             }
-          }
-          const phoiHopList: string[] = [];
-          const phoiHopKeys = new Set<string>();
-          for (const item of rawTasks) {
-            for (const u of splitUnits(item.phoiHop)) {
+            const phoiHopList: string[] = [];
+            const phoiHopKeys = new Set<string>();
+            for (const u of splitUnits(only.phoiHop)) {
               const k = u.toLowerCase();
               if (!donViKeys.has(k) && !phoiHopKeys.has(k)) {
                 phoiHopKeys.add(k);
                 phoiHopList.push(u);
               }
             }
+            cleanTasks = [
+              {
+                ...only,
+                donVi: donViList.join('; '),
+                phoiHop: phoiHopList.join('; '),
+              },
+            ];
           }
-          const contentLines: string[] = [];
-          const contentSeen = new Set<string>();
-          for (const item of rawTasks) {
-            const text = item.noiDung.trim();
-            if (!text) continue;
-            const formatted =
-              item.donVi && rawTasks.length > 1 && !text.toLowerCase().includes(item.donVi.toLowerCase())
-                ? `- ${item.donVi}: ${text}`
-                : text;
-            const key = formatted.toLowerCase();
-            if (!contentSeen.has(key)) {
-              contentSeen.add(key);
-              contentLines.push(formatted);
-            }
-          }
-          const validHans = rawTasks.map((t) => t.han).filter(Boolean).sort();
-          const quotes = [
-            ...new Set(rawTasks.map((t) => t.sourceQuote).filter(Boolean)),
-          ];
-          cleanTasks = [
-            {
-              donVi: donViList.join('; ').slice(0, 600),
-              phoiHop: phoiHopList.join('; ').slice(0, 600),
-              dauMoi: rawTasks.find((t) => t.dauMoi)?.dauMoi || '',
-              noiDung: contentLines.join('\n').slice(0, 3000),
-              linhVuc: rawTasks.find((t) => t.linhVuc)?.linhVuc || '',
-              han: validHans[0] || '',
-              hanRaw: rawTasks.find((t) => t.hanRaw)?.hanRaw || '',
-              sourceQuote: quotes.join(' | ').slice(0, 600),
-            },
-          ];
-        } else if (rawTasks.length === 1) {
-          const only = rawTasks[0];
-          const donViList: string[] = [];
-          const donViKeys = new Set<string>();
-          for (const u of splitUnits(only.donVi)) {
-            const k = u.toLowerCase();
-            if (!donViKeys.has(k)) {
-              donViKeys.add(k);
-              donViList.push(u);
-            }
-          }
-          const phoiHopList: string[] = [];
-          const phoiHopKeys = new Set<string>();
-          for (const u of splitUnits(only.phoiHop)) {
-            const k = u.toLowerCase();
-            if (!donViKeys.has(k) && !phoiHopKeys.has(k)) {
-              phoiHopKeys.add(k);
-              phoiHopList.push(u);
-            }
-          }
-          cleanTasks = [
-            {
-              ...only,
-              donVi: donViList.join('; '),
-              phoiHop: phoiHopList.join('; '),
-            },
-          ];
-        }
 
-        res.json({
-          docSymbol: String(parsed.docSymbol || '').trim().slice(0, 120),
-          docDate: isValidISODate(parsed.docDate),
-          docDateRaw: String(parsed.docDateRaw || '').trim().slice(0, 160),
-          docTitle: String(parsed.docTitle || '').trim().slice(0, 400),
-          nguonSuggested: String(parsed.nguonSuggested || '').trim().slice(0, 140),
-          fullText: resolvedFullText.slice(0, 60000),
-          tasks: cleanTasks,
-          analyzedAt: new Date().toISOString(),
+          return {
+            docSymbol: String(parsed.docSymbol || '').trim().slice(0, 120),
+            docDate: isValidISODate(parsed.docDate),
+            docDateRaw: String(parsed.docDateRaw || '').trim().slice(0, 160),
+            docTitle: String(parsed.docTitle || '').trim().slice(0, 400),
+            nguonSuggested: String(parsed.nguonSuggested || '').trim().slice(0, 140),
+            fullText: resolvedFullText.slice(0, 60000),
+            tasks: cleanTasks,
+            analyzedAt: new Date().toISOString(),
+          };
         });
+
+        res.json(responsePayload);
       } catch (err) {
         const formatted = formatGeminiHttpError(err);
         res.status(formatted.status).json({

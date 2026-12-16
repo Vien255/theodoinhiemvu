@@ -387,76 +387,139 @@ export function extractMetadataFromVietnameseText(
   };
 }
 
-async function extractPdfTextFromBytes(bytes: Uint8Array, maxPages = 15): Promise<string> {
+function computeBytesFingerprint(bytes: Uint8Array): string {
+  const len = bytes.length;
+  let h = 2166136261 ^ len;
+  const step = Math.max(1, Math.floor(len / 64));
+  for (let i = 0; i < len; i += step) {
+    h ^= bytes[i];
+    h = Math.imul(h, 16777619);
+  }
+  if (len > 0) {
+    h ^= bytes[len - 1];
+    h = Math.imul(h, 16777619);
+  }
+  return `${len}:${(h >>> 0).toString(36)}`;
+}
+
+function isReadableExtractedText(text: string): boolean {
+  const clean = text.trim();
+  if (clean.length < 80) return false;
+  const replacementCount = (clean.match(/\uFFFD/g) || []).length;
+  if (replacementCount > clean.length * 0.05) return false;
+  const words = clean.match(/[A-Za-zÀ-ỹà-ỹ]{2,}/g);
+  return Boolean(words && words.length >= 12);
+}
+
+const MAX_CLIENT_CACHE_ENTRIES = 60;
+const localExtractCache = new Map<string, Promise<ExtractedAssignmentDocInfo>>();
+const aiAnalyzeCache = new Map<string, Promise<AssignmentDocAiAnalysis | null>>();
+const aiDecomposeCache = new Map<string, Promise<DecomposedAssignmentDocResult>>();
+
+function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V): void {
+  if (map.size >= MAX_CLIENT_CACHE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+async function extractPdfPageText(
+  doc: pdfjsLib.PDFDocumentProxy,
+  pageNum: number
+): Promise<string> {
+  const page = await doc.getPage(pageNum);
+  const textContent = await page.getTextContent();
+  type TextItemLike = { str: string; transform?: number[]; hasEOL?: boolean };
+  const items = (textContent.items as unknown[]).filter(
+    (it): it is TextItemLike =>
+      Boolean(
+        it &&
+          typeof it === 'object' &&
+          'str' in it &&
+          typeof (it as TextItemLike).str === 'string'
+      )
+  );
+
+  const lines: Array<{ y: number; parts: Array<{ x: number; text: string }> }> = [];
+  for (const item of items) {
+    const text = item.str;
+    if (!text.trim()) continue;
+    const x = Array.isArray(item.transform) ? Number(item.transform[4] || 0) : 0;
+    const y = Array.isArray(item.transform) ? Number(item.transform[5] || 0) : 0;
+
+    let line = lines.find((l) => Math.abs(l.y - y) <= 3.5);
+    if (!line) {
+      line = { y, parts: [] };
+      lines.push(line);
+    }
+    line.parts.push({ x, text });
+  }
+
+  lines.sort((a, b) => b.y - a.y);
+
+  const renderedLines: string[] = [];
+  for (const line of lines) {
+    line.parts.sort((a, b) => a.x - b.x);
+    let segment = '';
+    let prevX: number | null = null;
+    for (const part of line.parts) {
+      if (prevX !== null && part.x - prevX > 85 && segment.trim()) {
+        renderedLines.push(segment.trim());
+        segment = part.text;
+      } else {
+        segment +=
+          segment && !segment.endsWith(' ') && !part.text.startsWith(' ')
+            ? ` ${part.text}`
+            : part.text;
+      }
+      prevX = part.x + part.text.length * 4;
+    }
+    if (segment.trim()) renderedLines.push(segment.trim());
+  }
+
+  if (renderedLines.length === 0) return '';
+  return doc.numPages > 1
+    ? `[Trang ${pageNum}/${doc.numPages}]\n${renderedLines.join('\n')}`
+    : renderedLines.join('\n');
+}
+
+async function extractPdfTextFromBytes(bytes: Uint8Array, maxPages = 20): Promise<string> {
   const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(bytes) });
   try {
     const doc = await loadingTask.promise;
     const pageLimit = Math.min(doc.numPages, maxPages);
-    const pageTexts: string[] = [];
+    const pageTexts: string[] = new Array(pageLimit).fill('');
+    const concurrency = 5;
 
-    for (let pageNum = 1; pageNum <= pageLimit; pageNum++) {
-      const page = await doc.getPage(pageNum);
-      const textContent = await page.getTextContent();
-      type TextItemLike = { str: string; transform?: number[]; hasEOL?: boolean };
-      const items = (textContent.items as unknown[]).filter(
-        (it): it is TextItemLike =>
-          Boolean(
-            it &&
-              typeof it === 'object' &&
-              'str' in it &&
-              typeof (it as TextItemLike).str === 'string'
-          )
+    for (let start = 1; start <= pageLimit; start += concurrency) {
+      const batchNums: number[] = [];
+      for (let p = start; p < start + concurrency && p <= pageLimit; p++) {
+        batchNums.push(p);
+      }
+      const results = await Promise.all(
+        batchNums.map((p) => extractPdfPageText(doc, p).catch(() => ''))
       );
-
-      const lines: Array<{ y: number; parts: Array<{ x: number; text: string }> }> = [];
-      for (const item of items) {
-        const text = item.str;
-        if (!text.trim()) continue;
-        const x = Array.isArray(item.transform) ? Number(item.transform[4] || 0) : 0;
-        const y = Array.isArray(item.transform) ? Number(item.transform[5] || 0) : 0;
-
-        let line = lines.find((l) => Math.abs(l.y - y) <= 3.5);
-        if (!line) {
-          line = { y, parts: [] };
-          lines.push(line);
-        }
-        line.parts.push({ x, text });
-      }
-
-      lines.sort((a, b) => b.y - a.y);
-
-      const renderedLines: string[] = [];
-      for (const line of lines) {
-        line.parts.sort((a, b) => a.x - b.x);
-        let segment = '';
-        let prevX: number | null = null;
-        for (const part of line.parts) {
-          if (prevX !== null && part.x - prevX > 85 && segment.trim()) {
-            renderedLines.push(segment.trim());
-            segment = part.text;
-          } else {
-            segment +=
-              segment && !segment.endsWith(' ') && !part.text.startsWith(' ')
-                ? ` ${part.text}`
-                : part.text;
-          }
-          prevX = part.x + part.text.length * 4;
-        }
-        if (segment.trim()) renderedLines.push(segment.trim());
-      }
-
-      if (renderedLines.length > 0) {
-        pageTexts.push(
-          doc.numPages > 1
-            ? `[Trang ${pageNum}/${doc.numPages}]\n${renderedLines.join('\n')}`
-            : renderedLines.join('\n')
-        );
-      }
+      batchNums.forEach((p, idx) => {
+        pageTexts[p - 1] = results[idx];
+      });
     }
 
-    return pageTexts.join('\n\n');
+    return pageTexts.filter(Boolean).join('\n\n');
   } finally {
     void loadingTask.destroy();
+  }
+}
+
+export async function extractReadablePdfTextIfAny(
+  bytes: Uint8Array,
+  maxPages = 24
+): Promise<string> {
+  try {
+    const text = await extractPdfTextFromBytes(bytes, maxPages);
+    return isReadableExtractedText(text) ? text.trim() : '';
+  } catch {
+    return '';
   }
 }
 
@@ -651,39 +714,48 @@ export async function extractAssignmentDocDetails(input: {
   mimeType?: string;
   bytes: Uint8Array;
 }): Promise<ExtractedAssignmentDocInfo> {
-  const mime = (input.mimeType || '').toLowerCase();
-  const ext = input.name.split('.').pop()?.toLowerCase() || '';
-  const bytes = input.bytes;
+  const cacheKey = `${input.name}:${input.mimeType || ''}:${computeBytesFingerprint(input.bytes)}`;
+  const cached = localExtractCache.get(cacheKey);
+  if (cached) return cached;
 
-  let extractedText = '';
-  try {
-    const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
-    if (mime === 'application/pdf' || ext === 'pdf') {
-      extractedText = await extractPdfTextFromBytes(bytes);
-    } else if (isZip && (ext === 'docx' || mime.includes('wordprocessingml'))) {
-      extractedText = await extractDocxTextFromBytes(bytes);
-    } else if (isZip && (ext === 'xlsx' || mime.includes('spreadsheetml'))) {
-      const sheets = await parseXlsxSheetsFromBytes(bytes);
-      extractedText = sheets
-        .map(
-          (s) =>
-            `[${s.name}]\n` +
-            s.rows
-              .map((r) => r.filter(Boolean).join(' · '))
-              .filter(Boolean)
-              .join('\n')
-        )
-        .join('\n\n');
-    } else if (mime.startsWith('text/') || ext === 'txt' || ext === 'csv' || ext === 'html') {
-      extractedText = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-    } else if (ext === 'doc' || mime === 'application/msword') {
-      extractedText = extractLegacyDocText(bytes);
+  const task = (async (): Promise<ExtractedAssignmentDocInfo> => {
+    const mime = (input.mimeType || '').toLowerCase();
+    const ext = input.name.split('.').pop()?.toLowerCase() || '';
+    const bytes = input.bytes;
+
+    let extractedText = '';
+    try {
+      const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+      if (mime === 'application/pdf' || ext === 'pdf') {
+        extractedText = await extractPdfTextFromBytes(bytes, 24);
+      } else if (isZip && (ext === 'docx' || mime.includes('wordprocessingml'))) {
+        extractedText = await extractDocxTextFromBytes(bytes);
+      } else if (isZip && (ext === 'xlsx' || mime.includes('spreadsheetml'))) {
+        const sheets = await parseXlsxSheetsFromBytes(bytes);
+        extractedText = sheets
+          .map(
+            (s) =>
+              `[${s.name}]\n` +
+              s.rows
+                .map((r) => r.filter(Boolean).join(' · '))
+                .filter(Boolean)
+                .join('\n')
+          )
+          .join('\n\n');
+      } else if (mime.startsWith('text/') || ext === 'txt' || ext === 'csv' || ext === 'html') {
+        extractedText = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      } else if (ext === 'doc' || mime === 'application/msword') {
+        extractedText = extractLegacyDocText(bytes);
+      }
+    } catch {
+      extractedText = '';
     }
-  } catch {
-    extractedText = '';
-  }
 
-  return extractMetadataFromVietnameseText(extractedText, input.name);
+    return extractMetadataFromVietnameseText(extractedText, input.name);
+  })();
+
+  setBoundedCache(localExtractCache, cacheKey, task);
+  return task;
 }
 
 export async function extractAssignmentDocFromFile(
@@ -762,25 +834,50 @@ async function postDocumentAiEndpoint<T>(options: {
   fileName: string;
   targetMime: string;
   bytes: Uint8Array;
+  preExtractedText?: string;
   basePayload: Record<string, unknown>;
   fallbackErrorPrefix: string;
 }): Promise<T> {
-  const { endpoint, token, fileName, targetMime, bytes, basePayload, fallbackErrorPrefix } =
-    options;
+  const {
+    endpoint,
+    token,
+    fileName,
+    targetMime,
+    bytes,
+    preExtractedText,
+    basePayload,
+    fallbackErrorPrefix,
+  } = options;
 
   const payload: Record<string, unknown> = { ...basePayload };
   let sentBinaryBase64 = false;
+  const knownText = typeof preExtractedText === 'string' ? preExtractedText.trim() : '';
 
   if (targetMime === 'text/plain' || targetMime === 'text/csv' || targetMime === 'text/html') {
-    payload.textContent = new TextDecoder('utf-8', { fatal: false }).decode(bytes).slice(0, 85000);
+    payload.textContent = (
+      knownText || new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+    ).slice(0, 60000);
   } else if (targetMime === DOCX_MIME || targetMime === XLSX_MIME) {
-    const extracted = await extractPreprocessedTextForServer({
-      fileName,
-      targetMime,
-      bytes,
-    });
+    const extracted =
+      knownText.length >= 20
+        ? knownText
+        : await extractPreprocessedTextForServer({
+            fileName,
+            targetMime,
+            bytes,
+          });
     if (extracted.length >= 20) {
-      payload.textContent = extracted.slice(0, 85000);
+      payload.textContent = extracted.slice(0, 60000);
+    } else {
+      payload.base64Data = bytesToBase64(bytes);
+      sentBinaryBase64 = true;
+    }
+  } else if (targetMime === 'application/pdf') {
+    const pdfText = isReadableExtractedText(knownText)
+      ? knownText
+      : await extractReadablePdfTextIfAny(bytes, 30);
+    if (pdfText) {
+      payload.textContent = pdfText.slice(0, 60000);
     } else {
       payload.base64Data = bytesToBase64(bytes);
       sentBinaryBase64 = true;
@@ -810,14 +907,14 @@ async function postDocumentAiEndpoint<T>(options: {
           (res.status === 502 || res.status === 503 || res.status === 504) &&
           attempt < maxAttempts
         ) {
-          await new Promise((resolve) => setTimeout(resolve, 1100 * attempt));
+          await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
           continue;
         }
         return res;
       } catch (err) {
         lastNetworkErr = err;
         if (attempt < maxAttempts) {
-          await new Promise((resolve) => setTimeout(resolve, 900 * attempt));
+          await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
           continue;
         }
       }
@@ -882,9 +979,21 @@ export async function analyzeAssignmentDocWithAI(options: {
   mimeType?: string;
   bytes: Uint8Array;
   knownCodes?: string[];
+  preExtractedText?: string;
+  includeContent?: boolean;
+  forceRefresh?: boolean;
   throwOnError?: boolean;
 }): Promise<AssignmentDocAiAnalysis | null> {
-  const { fileName, mimeType, bytes, knownCodes = [], throwOnError = false } = options;
+  const {
+    fileName,
+    mimeType,
+    bytes,
+    knownCodes = [],
+    preExtractedText,
+    includeContent = true,
+    forceRefresh = false,
+    throwOnError = false,
+  } = options;
   let targetMime = inferSupportedAnalyzeMime(fileName, mimeType);
   let effectiveBytes = bytes;
 
@@ -916,18 +1025,35 @@ export async function analyzeAssignmentDocWithAI(options: {
     return null;
   }
 
-  try {
+  const cacheKey = `${fileName}:${targetMime}:${computeBytesFingerprint(effectiveBytes)}:${
+    includeContent ? 'full' : 'lite'
+  }`;
+  if (!forceRefresh) {
+    const cached = aiAnalyzeCache.get(cacheKey);
+    if (cached) {
+      try {
+        const hit = await cached;
+        if (hit || !throwOnError) return hit;
+      } catch (err) {
+        if (throwOnError) throw err;
+        return null;
+      }
+    }
+  }
+
+  const runPromise = (async (): Promise<AssignmentDocAiAnalysis | null> => {
     const data = await postDocumentAiEndpoint<Partial<AssignmentDocAiAnalysis>>({
       endpoint: '/api/drive/analyze-document',
       token: adminToken,
       fileName,
       targetMime,
       bytes: effectiveBytes,
+      preExtractedText,
       basePayload: {
         fileName,
         mimeType: targetMime,
-        includeContent: true,
-        knownCodes: knownCodes.slice(0, 150),
+        includeContent,
+        knownCodes: knownCodes.slice(0, 120),
       },
       fallbackErrorPrefix: 'Không phân tích được văn bản',
     });
@@ -944,11 +1070,17 @@ export async function analyzeAssignmentDocWithAI(options: {
       docTitle: String(data.docTitle || '').trim(),
       summary: String(data.summary || '').trim(),
       keyResults: String(data.keyResults || '').trim(),
-      extractedContent: String(data.extractedContent || '').trim(),
+      extractedContent: String(data.extractedContent || preExtractedText || '').trim(),
       confidence:
         data.confidence === 'high' || data.confidence === 'medium' ? data.confidence : 'low',
     };
+  })();
+
+  setBoundedCache(aiAnalyzeCache, cacheKey, runPromise);
+  try {
+    return await runPromise;
   } catch (err) {
+    aiAnalyzeCache.delete(cacheKey);
     if (throwOnError) {
       throw err instanceof Error
         ? err
@@ -1001,6 +1133,8 @@ export async function readTaskFileAndSummarizeResult(options: {
         mimeType,
         bytes,
         knownCodes,
+        preExtractedText: localInfo.extractedText,
+        includeContent: false,
         throwOnError: false,
       })
     : null;
@@ -1085,6 +1219,22 @@ export function matchCanonicalOption(raw: string, options: string[]): string {
   return cleaned;
 }
 
+export function matchCanonicalUnitList(raw: string, options: string[]): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of String(raw || '').split(/[;\n]+/)) {
+    const clean = part.replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+    const mapped = matchCanonicalOption(clean, options) || clean;
+    const key = mapped.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(mapped);
+    }
+  }
+  return out.join('; ');
+}
+
 export async function decomposeAssignmentDocWithAI(options: {
   fileName: string;
   mimeType?: string;
@@ -1093,6 +1243,8 @@ export async function decomposeAssignmentDocWithAI(options: {
   linhVucOptions: string[];
   dauMoiOptions: string[];
   nguonOptions: string[];
+  preExtractedText?: string;
+  forceRefresh?: boolean;
 }): Promise<DecomposedAssignmentDocResult> {
   const {
     fileName,
@@ -1102,15 +1254,30 @@ export async function decomposeAssignmentDocWithAI(options: {
     linhVucOptions,
     dauMoiOptions,
     nguonOptions,
+    preExtractedText,
+    forceRefresh = false,
   } = options;
 
-  const targetMime = inferSupportedAnalyzeMime(fileName, mimeType);
+  let targetMime = inferSupportedAnalyzeMime(fileName, mimeType);
+  let effectiveBytes = bytes;
+
+  if (!targetMime) {
+    const ext = fileName.split('.').pop()?.toLowerCase() || '';
+    if (ext === 'doc' || (mimeType || '').toLowerCase() === 'application/msword') {
+      const legacyText = extractLegacyDocText(bytes).trim();
+      if (legacyText.length >= 40) {
+        targetMime = 'text/plain';
+        effectiveBytes = new TextEncoder().encode(legacyText);
+      }
+    }
+  }
+
   if (!targetMime) {
     throw new Error(
       `Định dạng tệp "${fileName}" chưa hỗ trợ đọc nguyên văn và phân rả nhiệm vụ (hỗ trợ PDF, DOCX, XLSX, PNG/JPG/WEBP, TXT).`
     );
   }
-  if (bytes.byteLength > MAX_DECOMPOSE_FILE_BYTES) {
+  if (effectiveBytes.byteLength > MAX_DECOMPOSE_FILE_BYTES) {
     throw new Error('Tệp vượt quá giới hạn 15 MB để đọc và phân rả nhiệm vụ.');
   }
 
@@ -1121,51 +1288,68 @@ export async function decomposeAssignmentDocWithAI(options: {
     );
   }
 
-  const data = await postDocumentAiEndpoint<Partial<DecomposedAssignmentDocResult>>({
-    endpoint: '/api/tasks/decompose-document',
-    token,
-    fileName,
-    targetMime,
-    bytes,
-    basePayload: {
+  const cacheKey = `${fileName}:${targetMime}:${computeBytesFingerprint(effectiveBytes)}`;
+  if (!forceRefresh) {
+    const cached = aiDecomposeCache.get(cacheKey);
+    if (cached) return cached;
+  }
+
+  const runPromise = (async (): Promise<DecomposedAssignmentDocResult> => {
+    const data = await postDocumentAiEndpoint<Partial<DecomposedAssignmentDocResult>>({
+      endpoint: '/api/tasks/decompose-document',
+      token,
       fileName,
-      mimeType: targetMime,
-      unitOptions,
-      linhVucOptions,
-      dauMoiOptions,
-      nguonOptions,
-    },
-    fallbackErrorPrefix: 'Không thể đọc nguyên văn và phân rả nhiệm vụ',
-  });
+      targetMime,
+      bytes: effectiveBytes,
+      preExtractedText,
+      basePayload: {
+        fileName,
+        mimeType: targetMime,
+        unitOptions,
+        linhVucOptions,
+        dauMoiOptions,
+        nguonOptions,
+      },
+      fallbackErrorPrefix: 'Không thể đọc nguyên văn và phân rả nhiệm vụ',
+    });
 
-  const docSymbol = String(data.docSymbol || '').trim();
-  const docDate = String(data.docDate || '').trim();
-  const nguonSuggested = data.nguonSuggested
-    ? matchCanonicalOption(String(data.nguonSuggested), nguonOptions)
-    : '';
+    const docSymbol = String(data.docSymbol || '').trim();
+    const docDate = String(data.docDate || '').trim();
+    const nguonSuggested = data.nguonSuggested
+      ? matchCanonicalOption(String(data.nguonSuggested), nguonOptions)
+      : '';
 
-  const tasks: DecomposedTaskCandidate[] = (Array.isArray(data.tasks) ? data.tasks : [])
-    .map((item) => ({
-      donVi: matchCanonicalOption(String(item.donVi || ''), unitOptions),
-      phoiHop: String(item.phoiHop || '').trim(),
-      dauMoi: item.dauMoi ? matchCanonicalOption(String(item.dauMoi), dauMoiOptions) : '',
-      noiDung: String(item.noiDung || '').trim(),
-      linhVuc: item.linhVuc ? matchCanonicalOption(String(item.linhVuc), linhVucOptions) : '',
-      han: hopLeISO(item.han) ? String(item.han) : '',
-      hanRaw: String(item.hanRaw || '').trim(),
-      sourceQuote: String(item.sourceQuote || '').trim(),
-    }))
-    .filter((item) => Boolean(item.noiDung));
+    const tasks: DecomposedTaskCandidate[] = (Array.isArray(data.tasks) ? data.tasks : [])
+      .map((item) => ({
+        donVi: matchCanonicalUnitList(String(item.donVi || ''), unitOptions),
+        phoiHop: matchCanonicalUnitList(String(item.phoiHop || ''), unitOptions),
+        dauMoi: item.dauMoi ? matchCanonicalOption(String(item.dauMoi), dauMoiOptions) : '',
+        noiDung: String(item.noiDung || '').trim(),
+        linhVuc: item.linhVuc ? matchCanonicalOption(String(item.linhVuc), linhVucOptions) : '',
+        han: hopLeISO(item.han) ? String(item.han) : '',
+        hanRaw: String(item.hanRaw || '').trim(),
+        sourceQuote: String(item.sourceQuote || '').trim(),
+      }))
+      .filter((item) => Boolean(item.noiDung || item.donVi));
 
-  return {
-    docSymbol,
-    docDate,
-    docDateRaw: String(data.docDateRaw || '').trim(),
-    formattedVanBan: formatVanBanSymbolAndDate(docSymbol, docDate),
-    docTitle: String(data.docTitle || '').trim(),
-    nguonSuggested: nguonOptions.includes(nguonSuggested) ? nguonSuggested : '',
-    fullText: String(data.fullText || '').trim(),
-    tasks,
-    analyzedAt: String(data.analyzedAt || new Date().toISOString()),
-  };
+    return {
+      docSymbol,
+      docDate,
+      docDateRaw: String(data.docDateRaw || '').trim(),
+      formattedVanBan: formatVanBanSymbolAndDate(docSymbol, docDate),
+      docTitle: String(data.docTitle || '').trim(),
+      nguonSuggested: nguonOptions.includes(nguonSuggested) ? nguonSuggested : '',
+      fullText: String(data.fullText || preExtractedText || '').trim(),
+      tasks,
+      analyzedAt: String(data.analyzedAt || new Date().toISOString()),
+    };
+  })();
+
+  setBoundedCache(aiDecomposeCache, cacheKey, runPromise);
+  try {
+    return await runPromise;
+  } catch (err) {
+    aiDecomposeCache.delete(cacheKey);
+    throw err;
+  }
 }

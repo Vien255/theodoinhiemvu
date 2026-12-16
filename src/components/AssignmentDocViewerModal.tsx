@@ -482,6 +482,8 @@ export function AssignmentDocViewerModal({
         mimeType: activeMimeRaw,
         bytes: rawBytes,
         knownCodes: activeMa ? [activeMa] : [],
+        preExtractedText: docInfo?.extractedText,
+        includeContent: !docInfo?.hasTextLayer,
         throwOnError: true,
       });
       if (result) {

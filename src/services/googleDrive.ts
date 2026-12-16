@@ -27,6 +27,7 @@ import {
   tachDV,
   tinhTrang,
 } from '../utils/missionHelpers';
+import { extractReadablePdfTextIfAny } from '../utils/assignmentDocParser';
 
 export const DEFAULT_DRIVE_FOLDER_URL =
   'https://drive.google.com/drive/folders/1smkgJn6tyCEofjvdfMqsdm7R31PlaU6a?usp=sharing';
@@ -192,8 +193,8 @@ export async function analyzeDriveFileWithAI(options: {
     payload = {
       fileName,
       mimeType: targetMime,
-      textContent: textContent.slice(0, 80000),
-      knownCodes: knownCodes.slice(0, 150),
+      textContent: textContent.slice(0, 60000),
+      knownCodes: knownCodes.slice(0, 120),
     };
   } else {
     const buf = await driveRes.arrayBuffer();
@@ -203,12 +204,25 @@ export async function analyzeDriveFileWithAI(options: {
     if (buf.byteLength > maxBytes) {
       throw new Error(`Tệp "${fileName}" vượt quá giới hạn 15MB để phân tích nội dung.`);
     }
-    payload = {
-      fileName,
-      mimeType: targetMime,
-      base64Data: arrayBufferToBase64(buf),
-      knownCodes: knownCodes.slice(0, 150),
-    };
+    const pdfText =
+      targetMime === 'application/pdf'
+        ? await extractReadablePdfTextIfAny(new Uint8Array(buf), 24)
+        : '';
+    if (pdfText) {
+      payload = {
+        fileName,
+        mimeType: targetMime,
+        textContent: pdfText.slice(0, 60000),
+        knownCodes: knownCodes.slice(0, 120),
+      };
+    } else {
+      payload = {
+        fileName,
+        mimeType: targetMime,
+        base64Data: arrayBufferToBase64(buf),
+        knownCodes: knownCodes.slice(0, 120),
+      };
+    }
   }
 
   const bodyJson = JSON.stringify(payload);
@@ -226,7 +240,7 @@ export async function analyzeDriveFileWithAI(options: {
       (apiRes.status === 502 || apiRes.status === 503 || apiRes.status === 504) &&
       attempt < 3
     ) {
-      await new Promise((resolve) => setTimeout(resolve, 1100 * attempt));
+      await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
       continue;
     }
     break;
