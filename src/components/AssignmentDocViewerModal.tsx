@@ -10,7 +10,6 @@ import {
 } from '../services/firestoreSync';
 import {
   analyzeAssignmentDocWithAI,
-  buildEvidenceResultText,
   extractAssignmentDocDetails,
   parseXlsxSheetsFromBytes,
   type AssignmentDocAiAnalysis,
@@ -37,7 +36,6 @@ interface AssignmentDocViewerModalProps {
   localDoc?: LocalAssignmentDocPreview | null;
   viewerKey?: string;
   canAnalyzeAI?: boolean;
-  onApplyExtractedResult?: (resultText: string, docDate?: string) => void;
   onClose: () => void;
 }
 
@@ -296,7 +294,6 @@ export function AssignmentDocViewerModal({
   localDoc = null,
   viewerKey,
   canAnalyzeAI = false,
-  onApplyExtractedResult,
   onClose,
 }: AssignmentDocViewerModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -516,16 +513,6 @@ export function AssignmentDocViewerModal({
   const detectedKeyResults = aiAnalysis?.keyResults || docInfo?.keyResults || '';
   const detailedText = aiAnalysis?.extractedContent || docInfo?.extractedText || '';
 
-  const formattedResultForTask = buildEvidenceResultText({
-    fileName: activeFileName,
-    docSymbol: detectedSymbol,
-    docDate: detectedDate,
-    docTitle: detectedTitle,
-    keyResults: detectedKeyResults,
-    summary: aiAnalysis?.summary || docInfo?.summary,
-    kind: effectiveKind === 'evidence' ? 'evidence' : 'task',
-  });
-
   return (
     <dialog
       ref={dialogRef}
@@ -642,18 +629,6 @@ export function AssignmentDocViewerModal({
                 </button>
               </div>
               <div className="vb-upload-actions">
-                {onApplyExtractedResult && (
-                  <button
-                    type="button"
-                    className="btn nho chinh"
-                    onClick={() => {
-                      onApplyExtractedResult(formattedResultForTask, detectedDate || undefined);
-                      onClose();
-                    }}
-                  >
-                    Trích tóm tắt vào Kết quả
-                  </button>
-                )}
                 {canAnalyzeAI && (
                   <button
                     type="button"

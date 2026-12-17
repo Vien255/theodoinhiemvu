@@ -1,6 +1,7 @@
 import type {
   DashboardCounts,
   DateFilterType,
+  DriveEvidenceItem,
   LeadershipAssignment,
   LeadershipRole,
   LeadershipTitle,
@@ -474,6 +475,68 @@ export function generateSequentialTaskCodes(
     virtualTasks.push({ ma: code });
   }
   return codes;
+}
+
+export function ensureUniqueTaskCodes(tasks: Task[]): {
+  tasks: Task[];
+  reassignedCount: number;
+} {
+  if (!tasks.length) return { tasks, reassignedCount: 0 };
+
+  const orderedIndices = tasks
+    .map((t, idx) => ({
+      idx,
+      stamp: coerceTaskText(t.taoLuc || t.capNhat || '').trim() || '9999-12-31T23:59:59.999Z',
+    }))
+    .sort((a, b) => a.stamp.localeCompare(b.stamp) || a.idx - b.idx)
+    .map((item) => item.idx);
+
+  const reservedCodes = new Set<string>();
+  const keepIndices = new Set<number>();
+  const reassignIndices: number[] = [];
+
+  for (const idx of orderedIndices) {
+    const normMa = coerceTaskText(tasks[idx].ma).trim().toUpperCase();
+    if (normMa && !reservedCodes.has(normMa)) {
+      reservedCodes.add(normMa);
+      keepIndices.add(idx);
+    } else {
+      reassignIndices.push(idx);
+    }
+  }
+
+  if (reassignIndices.length === 0) {
+    return { tasks, reassignedCount: 0 };
+  }
+
+  const virtualTasks: Array<Pick<Task, 'ma'>> = [...reservedCodes].map((ma) => ({ ma }));
+  const nowISO = new Date().toISOString();
+  const nextTasks = [...tasks];
+
+  for (const idx of reassignIndices) {
+    const original = tasks[idx];
+    const oldMa = coerceTaskText(original.ma).trim();
+    const nextMa = generateNextTaskCode(original.nguon, virtualTasks);
+    virtualTasks.push({ ma: nextMa });
+
+    const history = Array.isArray(original.lichSu) ? [...original.lichSu] : [];
+    history.push({
+      luc: nowISO,
+      tt: original.trangThai || 'Đang thực hiện',
+      td: Number(original.tienDo ?? 0),
+      nd: oldMa
+        ? `Chuyển sang mã nhiệm vụ riêng ${nextMa} (tách từ mã ${oldMa})`
+        : `Cấp mã nhiệm vụ riêng ${nextMa}`,
+    });
+
+    nextTasks[idx] = {
+      ...original,
+      ma: nextMa,
+      lichSu: history,
+    };
+  }
+
+  return { tasks: nextTasks, reassignedCount: reassignIndices.length };
 }
 
 export const TT_TEN: Record<StatusKey, string> = {
@@ -1063,5 +1126,537 @@ export function hasTaskMissingField(
   const missing = getTaskMissingFields(t);
   if (key === 'any') return missing.length > 0;
   return missing.includes(key);
+}
+
+const splitAndDedupeUnits = (raw?: string): string[] => {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of String(raw || '').split(/[;\n]+/)) {
+    const clean = part.replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+};
+
+const normNoiDungKey = (raw?: string): string =>
+  coerceTaskText(raw)
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+
+const docYearOf = (vbKey: string): string => {
+  const idx = vbKey.indexOf('@');
+  return idx >= 0 ? vbKey.slice(idx + 1) : '';
+};
+
+const docBaseOf = (vbKey: string): string => {
+  const idx = vbKey.indexOf('@');
+  return idx >= 0 ? vbKey.slice(0, idx) : vbKey;
+};
+
+export interface TaskGroupUnitEntry {
+  task: Task;
+  taskId: string;
+  units: string[];
+  noiDung: string;
+  han: string;
+  status: StatusInfo;
+  ketQua: string;
+}
+
+export interface TaskGroupUniqueAssignment {
+  key: string;
+  taskId: string;
+  units: string[];
+  noiDung: string;
+  han: string;
+  status: StatusInfo;
+}
+
+export interface GroupedTaskItem {
+  key: string;
+  tasks: Task[];
+  memberIds: string[];
+  representative: Task;
+  leadUnits: string[];
+  coordinatingUnits: string[];
+  unitEntries: TaskGroupUnitEntry[];
+  uniqueAssignments: TaskGroupUniqueAssignment[];
+  uniqueDeadlines: string[];
+  completedUnitCount: number;
+  vbSourceTask?: Task;
+  evSourceTask?: Task;
+}
+
+function getDocumentIdentity(t: Task): { vbKey: string; vbBase: string; vbYear: string; maKey: string } {
+  const vbKey = khoaVB(coerceTaskText(t.vanBan));
+  const vbBase = docBaseOf(vbKey);
+  const vbYear = docYearOf(vbKey);
+  const maKey = coerceTaskText(t.ma).trim().toUpperCase();
+  return { vbKey, vbBase, vbYear, maKey };
+}
+
+function findMatchingGroupIndex(
+  tasks: Task[],
+  target: Task
+): {
+  groups: Array<{
+    key: string;
+    vbKey: string;
+    vbBase: string;
+    vbYear: string;
+    maKey: string;
+    tasks: Task[];
+  }>;
+  targetGroupIndex: number;
+} {
+  const groups: Array<{
+    key: string;
+    vbKey: string;
+    vbBase: string;
+    vbYear: string;
+    maKey: string;
+    tasks: Task[];
+  }> = [];
+  const byVbKey = new Map<string, number>();
+  const byVbBase = new Map<string, number[]>();
+  const byMaKey = new Map<string, number[]>();
+  let targetGroupIndex = -1;
+
+  for (const t of tasks) {
+    const { vbKey, vbBase, vbYear, maKey } = getDocumentIdentity(t);
+    let matchedIdx = -1;
+
+    if (vbKey && byVbKey.has(vbKey)) {
+      matchedIdx = byVbKey.get(vbKey)!;
+    }
+
+    if (matchedIdx === -1 && vbBase && byVbBase.has(vbBase)) {
+      for (const idx of byVbBase.get(vbBase)!) {
+        const g = groups[idx];
+        if (!vbYear || !g.vbYear || vbYear === g.vbYear) {
+          matchedIdx = idx;
+          break;
+        }
+      }
+    }
+
+    if (matchedIdx === -1 && maKey && byMaKey.has(maKey)) {
+      for (const idx of byMaKey.get(maKey)!) {
+        const g = groups[idx];
+        const sameOrContainedBase =
+          vbBase === g.vbBase || vbBase.includes(g.vbBase) || g.vbBase.includes(vbBase);
+        const compatibleDoc =
+          !vbBase ||
+          !g.vbBase ||
+          (sameOrContainedBase && (!vbYear || !g.vbYear || vbYear === g.vbYear));
+        if (compatibleDoc) {
+          matchedIdx = idx;
+          break;
+        }
+      }
+    }
+
+    if (matchedIdx === -1) {
+      const baseKey = vbKey ? `vb:${vbKey}` : maKey ? `ma:${maKey}` : `id:${t.id}`;
+      const existingSameKey = groups.some((g) => g.key === baseKey);
+      const groupKey = existingSameKey ? `${baseKey}__${t.id}` : baseKey;
+      matchedIdx = groups.length;
+      groups.push({
+        key: groupKey,
+        vbKey,
+        vbBase,
+        vbYear,
+        maKey,
+        tasks: [t],
+      });
+    } else {
+      const g = groups[matchedIdx];
+      g.tasks.push(t);
+      if (!g.vbKey && vbKey) g.vbKey = vbKey;
+      if (!g.vbBase && vbBase) g.vbBase = vbBase;
+      if (!g.vbYear && vbYear) g.vbYear = vbYear;
+      if (!g.maKey && maKey) g.maKey = maKey;
+    }
+
+    if (vbKey && !byVbKey.has(vbKey)) byVbKey.set(vbKey, matchedIdx);
+    if (vbBase) {
+      const arr = byVbBase.get(vbBase) || [];
+      if (!arr.includes(matchedIdx)) arr.push(matchedIdx);
+      byVbBase.set(vbBase, arr);
+    }
+    if (maKey) {
+      const arr = byMaKey.get(maKey) || [];
+      if (!arr.includes(matchedIdx)) arr.push(matchedIdx);
+      byMaKey.set(maKey, arr);
+    }
+    if (t.id === target.id) {
+      targetGroupIndex = matchedIdx;
+    }
+  }
+
+  return { groups, targetGroupIndex };
+}
+
+export function getDocumentRelatedTasks(tasks: Task[], targetTask: Task | null): Task[] {
+  if (!targetTask) return [];
+  const { groups, targetGroupIndex } = findMatchingGroupIndex(tasks, targetTask);
+  if (targetGroupIndex >= 0 && groups[targetGroupIndex]) {
+    return groups[targetGroupIndex].tasks;
+  }
+  return [targetTask];
+}
+
+export function groupTasksByDocument(tasks: Task[]): GroupedTaskItem[] {
+  if (!tasks.length) return [];
+  const dummyTarget = tasks[0];
+  const { groups } = findMatchingGroupIndex(tasks, dummyTarget);
+
+  const statusSeverity: Record<StatusKey, number> = {
+    quahan: 4,
+    saphan: 3,
+    dang: 2,
+    xong: 1,
+  };
+
+  return groups.map((g) => {
+    const memberTasks = g.tasks;
+    if (memberTasks.length === 1) {
+      const t = memberTasks[0];
+      const leadUnits = splitAndDedupeUnits(t.donVi);
+      const leadKeys = new Set(leadUnits.map((u) => u.toLowerCase()));
+      const coordinatingUnits = splitAndDedupeUnits(t.phoiHop).filter(
+        (u) => !leadKeys.has(u.toLowerCase())
+      );
+      const st = tinhTrang(t);
+      const noiDung = coerceTaskText(t.noiDung).trim();
+      const han = hopLeISO(t.han) ? t.han! : '';
+      return {
+        key: g.key,
+        tasks: memberTasks,
+        memberIds: [t.id],
+        representative: {
+          ...t,
+          donVi: leadUnits.join('; ') || coerceTaskText(t.donVi).trim(),
+          phoiHop: coordinatingUnits.join('; ') || undefined,
+        },
+        leadUnits,
+        coordinatingUnits,
+        unitEntries: [
+          {
+            task: t,
+            taskId: t.id,
+            units: leadUnits,
+            noiDung,
+            han,
+            status: st,
+            ketQua: coerceTaskText(t.ketQua).trim(),
+          },
+        ],
+        uniqueAssignments: noiDung
+          ? [
+              {
+                key: `${t.id}`,
+                taskId: t.id,
+                units: leadUnits,
+                noiDung,
+                han,
+                status: st,
+              },
+            ]
+          : [],
+        uniqueDeadlines: han ? [han] : [],
+        completedUnitCount: st.k === 'xong' ? 1 : 0,
+        vbSourceTask: t.vbGiaoFile ? t : undefined,
+        evSourceTask: t.minhChungFile ? t : undefined,
+      };
+    }
+
+    const leadUnits: string[] = [];
+    const leadSeen = new Set<string>();
+    const rawCoordUnits: string[] = [];
+    const coordSeen = new Set<string>();
+
+    const mas: string[] = [];
+    const maSeen = new Set<string>();
+    const nguons: string[] = [];
+    const linhVucs: string[] = [];
+    const dauMois: string[] = [];
+    const chuTriUBs: string[] = [];
+    const vbPhanCongs: string[] = [];
+    const hanGocs: string[] = [];
+    const dinhKys: string[] = [];
+    const vanBanCandidates: string[] = [];
+    const evidenceMap = new Map<string, DriveEvidenceItem>();
+    const ketQuaList: string[] = [];
+    const ketQuaSeen = new Set<string>();
+    const leadershipMap = new Map<LeadershipTitle, LeadershipRole>();
+    let maxWeight: TaskWeight = 1;
+    let latestBanHanh = '';
+    let latestCapNhat = '';
+    let earliestTaoLuc = '';
+    let vbSourceTask: Task | undefined;
+    let evSourceTask: Task | undefined;
+
+    const unitEntrySeen = new Set<string>();
+    const unitEntries: TaskGroupUnitEntry[] = [];
+    const uniqueDeadlinesSet = new Set<string>();
+    let completedUnitCount = 0;
+
+    for (const m of memberTasks) {
+      const mLead = splitAndDedupeUnits(m.donVi);
+      for (const u of mLead) {
+        const k = u.toLowerCase();
+        if (!leadSeen.has(k)) {
+          leadSeen.add(k);
+          leadUnits.push(u);
+        }
+      }
+      for (const u of splitAndDedupeUnits(m.phoiHop)) {
+        const k = u.toLowerCase();
+        if (!coordSeen.has(k)) {
+          coordSeen.add(k);
+          rawCoordUnits.push(u);
+        }
+      }
+
+      const maVal = coerceTaskText(m.ma).trim();
+      if (maVal && !maSeen.has(maVal.toUpperCase())) {
+        maSeen.add(maVal.toUpperCase());
+        mas.push(maVal);
+      }
+
+      const vbVal = coerceTaskText(m.vanBan).trim();
+      if (vbVal) vanBanCandidates.push(vbVal);
+
+      const nguonVal = canonicalNguon(coerceTaskText(m.nguon));
+      if (nguonVal && !nguons.includes(nguonVal)) nguons.push(nguonVal);
+
+      const lvVal = canonicalLinhVuc(coerceTaskText(m.linhVuc));
+      if (lvVal && !linhVucs.some((x) => x.toLowerCase() === lvVal.toLowerCase())) {
+        linhVucs.push(lvVal);
+      }
+
+      const dmVal = canonicalDauMoi(coerceTaskText(m.dauMoi));
+      if (dmVal && !dauMois.some((x) => x.toLowerCase() === dmVal.toLowerCase())) {
+        dauMois.push(dmVal);
+      }
+
+      const ctVal = coerceTaskText(m.chuTriUB).trim();
+      if (ctVal && !chuTriUBs.some((x) => x.toLowerCase() === ctVal.toLowerCase())) {
+        chuTriUBs.push(ctVal);
+      }
+
+      const vpcVal = coerceTaskText(m.vbPhanCong).trim();
+      if (vpcVal && !vbPhanCongs.some((x) => x.toLowerCase() === vpcVal.toLowerCase())) {
+        vbPhanCongs.push(vpcVal);
+      }
+
+      const hgVal = coerceTaskText(m.hanGoc).trim();
+      if (hgVal && !hanGocs.includes(hgVal)) hanGocs.push(hgVal);
+
+      const dkVal = coerceTaskText(m.dinhKy).trim();
+      if (dkVal && !dinhKys.includes(dkVal)) dinhKys.push(dkVal);
+
+      for (const ld of normalizeLeadershipAssignments(m.lanhDaoPhuTrach)) {
+        const cur = leadershipMap.get(ld.chucDanh);
+        if (!cur || ld.vaiTro === 'direct') {
+          leadershipMap.set(ld.chucDanh, ld.vaiTro);
+        }
+      }
+
+      const w = normalizeTaskWeight(m.trongSo);
+      if (w > maxWeight) maxWeight = w;
+
+      const bh = ngayBanHanhCua(m);
+      if (bh && (!latestBanHanh || bh > latestBanHanh)) latestBanHanh = bh;
+
+      const cn = coerceTaskText(m.capNhat).trim();
+      if (cn && (!latestCapNhat || cn > latestCapNhat)) latestCapNhat = cn;
+
+      const tl = coerceTaskText(m.taoLuc).trim();
+      if (tl && (!earliestTaoLuc || tl < earliestTaoLuc)) earliestTaoLuc = tl;
+
+      if (!vbSourceTask && m.vbGiaoFile && typeof m.vbGiaoFile === 'object') {
+        vbSourceTask = m;
+      }
+      if (!evSourceTask && m.minhChungFile && typeof m.minhChungFile === 'object') {
+        evSourceTask = m;
+      }
+
+      if (Array.isArray(m.minhChung)) {
+        for (const mc of m.minhChung) {
+          if (mc && typeof mc === 'object' && mc.fileId && !evidenceMap.has(mc.fileId)) {
+            evidenceMap.set(mc.fileId, mc);
+          }
+        }
+      }
+
+      const kq = coerceTaskText(m.ketQua).trim();
+      if (kq) {
+        const kqNorm = kq.replace(/\s+/g, ' ').toLowerCase();
+        if (!ketQuaSeen.has(kqNorm)) {
+          ketQuaSeen.add(kqNorm);
+          ketQuaList.push(kq);
+        }
+      }
+
+      const st = tinhTrang(m);
+      if (st.k === 'xong') completedUnitCount++;
+      const hanIso = hopLeISO(m.han) ? m.han! : '';
+      if (hanIso) uniqueDeadlinesSet.add(hanIso);
+
+      const nd = coerceTaskText(m.noiDung).trim();
+      const ndKey = normNoiDungKey(nd);
+      const unitSig = mLead.map((u) => u.toLowerCase()).sort().join('|');
+      const entrySig = `${unitSig}::${ndKey}`;
+      if (!unitEntrySeen.has(entrySig)) {
+        unitEntrySeen.add(entrySig);
+        unitEntries.push({
+          task: m,
+          taskId: m.id,
+          units: mLead,
+          noiDung: nd,
+          han: hanIso,
+          status: st,
+          ketQua: kq,
+        });
+      }
+    }
+
+    const coordinatingUnits = rawCoordUnits.filter((u) => !leadSeen.has(u.toLowerCase()));
+
+    // Deduplicate identical noiDung across units for clean non-repetitive display
+    const uniqueAssignments: TaskGroupUniqueAssignment[] = [];
+    const byContentKey = new Map<string, number>();
+    for (const entry of unitEntries) {
+      if (!entry.noiDung) continue;
+      const contentKey = `${normNoiDungKey(entry.noiDung)}::${entry.han}`;
+      const existingIdx = byContentKey.get(contentKey);
+      if (existingIdx !== undefined) {
+        const existing = uniqueAssignments[existingIdx];
+        const existingUnitKeys = new Set(existing.units.map((u) => u.toLowerCase()));
+        for (const u of entry.units) {
+          if (!existingUnitKeys.has(u.toLowerCase())) {
+            existing.units.push(u);
+            existingUnitKeys.add(u.toLowerCase());
+          }
+        }
+        if (statusSeverity[entry.status.k] > statusSeverity[existing.status.k]) {
+          existing.status = entry.status;
+        }
+      } else {
+        byContentKey.set(contentKey, uniqueAssignments.length);
+        uniqueAssignments.push({
+          key: `${entry.taskId}-${uniqueAssignments.length}`,
+          taskId: entry.taskId,
+          units: [...entry.units],
+          noiDung: entry.noiDung,
+          han: entry.han,
+          status: entry.status,
+        });
+      }
+    }
+
+    const bestVanBan =
+      [...vanBanCandidates].sort((a, b) => {
+        const aHasDate = /\d{1,2}\/\d{1,2}\/\d{4}/.test(a) ? 1 : 0;
+        const bHasDate = /\d{1,2}\/\d{1,2}\/\d{4}/.test(b) ? 1 : 0;
+        if (aHasDate !== bHasDate) return bHasDate - aHasDate;
+        return b.length - a.length;
+      })[0] || '';
+
+    // Pick representative urgency/deadline
+    const allCompleted = memberTasks.every((m) => m.trangThai === 'Đã hoàn thành');
+    const allNotStarted = memberTasks.every((m) => m.trangThai === 'Chưa thực hiện');
+    const activeTasks = memberTasks.filter((m) => m.trangThai !== 'Đã hoàn thành');
+    const deadlineSourceTasks = (activeTasks.length > 0 ? activeTasks : memberTasks)
+      .slice()
+      .sort((a, b) => {
+        const sa = statusSeverity[tinhTrang(a).k];
+        const sb = statusSeverity[tinhTrang(b).k];
+        if (sa !== sb) return sb - sa;
+        const ha = hopLeISO(a.han) ? a.han! : '9999-99-99';
+        const hb = hopLeISO(b.han) ? b.han! : '9999-99-99';
+        return ha.localeCompare(hb);
+      });
+    const urgentTask = deadlineSourceTasks[0] || memberTasks[0];
+    const urgentHan = hopLeISO(urgentTask.han)
+      ? urgentTask.han
+      : [...uniqueDeadlinesSet].sort()[0] || undefined;
+
+    const avgProgress = allCompleted
+      ? 100
+      : Math.round(
+          memberTasks.reduce(
+            (sum, m) => sum + (m.trangThai === 'Đã hoàn thành' ? 100 : Number(m.tienDo ?? 0)),
+            0
+          ) / memberTasks.length
+        );
+
+    const combinedNoiDung =
+      uniqueAssignments.length === 1
+        ? uniqueAssignments[0].noiDung
+        : uniqueAssignments.length > 1
+          ? uniqueAssignments
+              .map((ua) => (ua.units.length ? `${ua.units.join(', ')}: ${ua.noiDung}` : ua.noiDung))
+              .join(' | ')
+          : coerceTaskText(memberTasks[0].noiDung).trim();
+
+    const first = memberTasks[0];
+    const representative: Task = {
+      ...first,
+      ma: mas.join(', ') || coerceTaskText(first.ma).trim(),
+      nguon: nguons[0] || coerceTaskText(first.nguon).trim(),
+      vanBan: bestVanBan || coerceTaskText(first.vanBan).trim(),
+      linhVuc: linhVucs.join(', '),
+      noiDung: combinedNoiDung,
+      donVi: leadUnits.join('; '),
+      phoiHop: coordinatingUnits.join('; ') || undefined,
+      lanhDaoPhuTrach: [...leadershipMap.entries()].map(([chucDanh, vaiTro]) => ({
+        chucDanh,
+        vaiTro,
+      })),
+      trongSo: maxWeight,
+      han: urgentHan,
+      hanGoc: hanGocs[0] || first.hanGoc,
+      dinhKy: dinhKys.join('; ') || first.dinhKy,
+      chuTriUB: chuTriUBs.join('; ') || first.chuTriUB,
+      dauMoi: dauMois.join('; ') || first.dauMoi,
+      vbPhanCong: vbPhanCongs.join('; ') || first.vbPhanCong,
+      vbGiaoFile: vbSourceTask?.vbGiaoFile,
+      minhChungFile: evSourceTask?.minhChungFile,
+      trangThai: allCompleted
+        ? 'Đã hoàn thành'
+        : allNotStarted
+          ? 'Chưa thực hiện'
+          : 'Đang thực hiện',
+      tienDo: avgProgress,
+      ketQua: ketQuaList.join('\n\n'),
+      ngayBanHanh: latestBanHanh || undefined,
+      minhChung: [...evidenceMap.values()],
+      taoLuc: earliestTaoLuc || first.taoLuc,
+      capNhat: latestCapNhat || first.capNhat,
+    };
+
+    return {
+      key: g.key,
+      tasks: memberTasks,
+      memberIds: memberTasks.map((m) => m.id),
+      representative,
+      leadUnits,
+      coordinatingUnits,
+      unitEntries,
+      uniqueAssignments,
+      uniqueDeadlines: [...uniqueDeadlinesSet].sort(),
+      completedUnitCount,
+      vbSourceTask,
+      evSourceTask,
+    };
+  });
 }
 

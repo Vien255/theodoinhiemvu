@@ -12,11 +12,6 @@ export const DRIVE_SCOPES = [
   'https://www.googleapis.com/auth/drive',
 ] as const;
 
-const baseProvider = new GoogleAuthProvider();
-baseProvider.setCustomParameters({
-  prompt: 'select_account',
-});
-
 const driveProvider = new GoogleAuthProvider();
 for (const scope of DRIVE_SCOPES) {
   driveProvider.addScope(scope);
@@ -52,11 +47,22 @@ export const initAuth = (
   });
 };
 
-export const appGoogleSignIn = async (): Promise<User> => {
+export const appGoogleSignIn = async (): Promise<{
+  user: User;
+  accessToken: string | null;
+}> => {
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, baseProvider);
-    return result.user;
+    driveProvider.setCustomParameters({
+      prompt: 'select_account',
+    });
+    const result = await signInWithPopup(auth, driveProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    const accessToken = credential?.accessToken || null;
+    if (accessToken) {
+      cachedAccessToken = accessToken;
+    }
+    return { user: result.user, accessToken };
   } finally {
     isSigningIn = false;
   }

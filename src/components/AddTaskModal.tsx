@@ -12,7 +12,6 @@ import {
 } from '../services/firestoreSync';
 import {
   analyzeAssignmentDocWithAI,
-  buildEvidenceResultText,
   decomposeAssignmentDocWithAI,
   extractAssignmentDocDetails,
   formatVanBanSymbolAndDate,
@@ -23,6 +22,7 @@ import {
   CO_QUAN_DAU_MOI,
   formatLeadershipSummary,
   generateNextTaskCode,
+  generateSequentialTaskCodes,
   hopLeISO,
   khoaVB,
   LINH_VUC,
@@ -35,6 +35,7 @@ import { LeadershipAssignmentField } from './LeadershipAssignmentField';
 interface DecomposedDraftItem {
   id: string;
   selected: boolean;
+  ma: string;
   donVi: string;
   phoiHop: string;
   dauMoi: string;
@@ -79,7 +80,6 @@ export function AddTaskModal({
   const parseRunIdRef = useRef(0);
   const lastAutoVanBanRef = useRef('');
   const lastAutoHanRef = useRef('');
-  const lastAutoKetQuaRef = useRef('');
   const manualDonViTouchedRef = useRef(false);
   const selectedFileBytesRef = useRef<Uint8Array | null>(null);
 
@@ -136,10 +136,13 @@ export function AddTaskModal({
     return tasks.filter((t) => khoaVB(t.vanBan) === vanBanKey);
   }, [tasks, vanBanKey]);
 
-  const existingDocMa = useMemo(() => {
-    const first = existingTasksForVanBan.find((t) => String(t.ma || '').trim());
-    return first ? String(first.ma).trim().toUpperCase() : '';
-  }, [existingTasksForVanBan]);
+  const usedMaSet = useMemo(
+    () =>
+      new Set(
+        tasks.map((t) => String(t.ma || '').trim().toUpperCase()).filter(Boolean)
+      ),
+    [tasks]
+  );
 
   const isMultiDecomposeMode = decomposedItems.length > 0;
   const selectedDecomposedItems = useMemo(
@@ -161,18 +164,12 @@ export function AddTaskModal({
     }
   }, [open, donVi, unitNames]);
 
-  // Enforce 1 document -> 1 shared task code across all units
   useEffect(() => {
     if (!open) return;
-    if (existingDocMa) {
-      setMa(existingDocMa);
-      setIsManualMa(false);
-      return;
-    }
     if (!isManualMa) {
       setMa(suggestedMa);
     }
-  }, [open, existingDocMa, isManualMa, suggestedMa]);
+  }, [open, isManualMa, suggestedMa]);
 
   useEffect(() => {
     if (!manualLeadershipTouched) {
@@ -180,22 +177,20 @@ export function AddTaskModal({
     }
   }, [linhVuc, donVi, nguon, manualLeadershipTouched]);
 
-  const effectiveDocMa = (existingDocMa || ma).trim().toUpperCase();
-  const conflictingDocTask = useMemo(() => {
-    if (!effectiveDocMa || existingDocMa) return null;
-    return (
-      tasks.find((t) => {
-        const tMa = String(t.ma || '').trim().toUpperCase();
-        if (tMa !== effectiveDocMa) return false;
-        const tVbKey = khoaVB(t.vanBan);
-        if (vanBanKey && tVbKey && tVbKey === vanBanKey) return false;
-        return true;
-      }) || null
-    );
-  }, [effectiveDocMa, existingDocMa, tasks, vanBanKey]);
-  const isDuplicateMa = Boolean(conflictingDocTask);
+  const normalizedMa = ma.trim().toUpperCase();
+  const isDuplicateMa = Boolean(normalizedMa && usedMaSet.has(normalizedMa));
 
   const implementingUnitsCount = useMemo(() => parseUnitList(donVi).length, [donVi]);
+  const multiUnitPreviewCodes = useMemo(() => {
+    if (implementingUnitsCount <= 1) return normalizedMa ? [normalizedMa] : [];
+    const baseCode = normalizedMa || suggestedMa;
+    const extraCodes = generateSequentialTaskCodes(
+      nguon,
+      [...tasks, { ma: baseCode }],
+      implementingUnitsCount - 1
+    );
+    return [baseCode, ...extraCodes];
+  }, [implementingUnitsCount, normalizedMa, suggestedMa, nguon, tasks]);
 
   const handleDonViChange = (nextDonVi: string) => {
     manualDonViTouchedRef.current = true;
@@ -240,19 +235,6 @@ export function AddTaskModal({
       if (!prev || prev === lastAutoHanRef.current) {
         lastAutoHanRef.current = isoDate;
         return isoDate;
-      }
-      return prev;
-    });
-  };
-
-  const applyDetectedKetQua = (snippet: string, mode: 'auto' | 'replace' = 'auto') => {
-    const clean = snippet.trim();
-    if (!clean) return;
-    setKetQua((prev) => {
-      const current = prev.trim();
-      if (mode === 'replace' || !current || current === lastAutoKetQuaRef.current) {
-        lastAutoKetQuaRef.current = clean;
-        return clean;
       }
       return prev;
     });
@@ -316,20 +298,6 @@ export function AddTaskModal({
         if (localInfo.formattedVanBan) {
           applyDetectedVanBan(localInfo.formattedVanBan);
         }
-        if (localInfo.keyResults || localInfo.summary || localInfo.docTitle) {
-          applyDetectedKetQua(
-            buildEvidenceResultText({
-              fileName: file.name,
-              docSymbol: localInfo.docSymbol,
-              docDate: localInfo.docDate,
-              docTitle: localInfo.docTitle,
-              keyResults: localInfo.keyResults,
-              summary: localInfo.summary,
-              kind: 'task',
-            }),
-            'auto'
-          );
-        }
 
         if (localInfo.hasTextLayer && (localInfo.formattedVanBan || localInfo.keyResults || localInfo.docTitle)) {
           const existingCount = localInfo.formattedVanBan
@@ -339,14 +307,14 @@ export function AddTaskModal({
             existingCount > 0
               ? `Văn bản (${localInfo.formattedVanBan}) đã có ${existingCount} nhiệm vụ trước đó. Bấm "Đọc nguyên văn & phân rả nhiệm vụ" để tách nhiệm vụ cho từng đơn vị khác.`
               : localInfo.formattedVanBan
-                ? `Đã đọc tệp (${localInfo.formattedVanBan}) và trích xuất tóm tắt vào ô Kết quả. Bấm "Đọc nguyên văn & phân rả nhiệm vụ" để phân rả nhiệm vụ cụ thể cho từng đơn vị.`
-                : 'Đã đọc nội dung chữ từ tệp và trích xuất tóm tắt vào ô Kết quả. Bấm "Đọc nguyên văn & phân rả nhiệm vụ" để phân rả nhiệm vụ cụ thể cho từng đơn vị.'
+                ? `Đã đọc tệp (${localInfo.formattedVanBan}). Bấm "Đọc nguyên văn & phân rả nhiệm vụ" để phân rả nhiệm vụ cụ thể cho từng đơn vị.`
+                : 'Đã đọc nội dung chữ từ tệp. Bấm "Đọc nguyên văn & phân rả nhiệm vụ" để phân rả nhiệm vụ cụ thể cho từng đơn vị.'
           );
           setReadingDoc(false);
           return;
         }
 
-        setDocReadNote('Đang đọc sâu và trích xuất tóm tắt kết quả từ tệp…');
+        setDocReadNote('Đang đọc sâu số, ký hiệu và thời hạn từ tệp…');
         const aiResult = await analyzeAssignmentDocWithAI({
           fileName: file.name,
           mimeType: file.type,
@@ -372,20 +340,6 @@ export function AddTaskModal({
           if (aiFormatted) {
             applyDetectedVanBan(aiFormatted);
           }
-          if (aiResult.keyResults || aiResult.summary || aiResult.docTitle) {
-            applyDetectedKetQua(
-              buildEvidenceResultText({
-                fileName: file.name,
-                docSymbol: aiResult.docSymbol || localInfo.docSymbol,
-                docDate: aiResult.docDate || localInfo.docDate,
-                docTitle: aiResult.docTitle || localInfo.docTitle,
-                keyResults: aiResult.keyResults || localInfo.keyResults,
-                summary: aiResult.summary || localInfo.summary,
-                kind: 'task',
-              }),
-              'auto'
-            );
-          }
           const resolvedVanBan = aiFormatted || localInfo.formattedVanBan;
           const existingCount = resolvedVanBan
             ? tasks.filter((t) => khoaVB(t.vanBan) === khoaVB(resolvedVanBan)).length
@@ -394,8 +348,8 @@ export function AddTaskModal({
             existingCount > 0
               ? `Văn bản (${resolvedVanBan}) đã có ${existingCount} nhiệm vụ trước đó. Bấm "Đọc nguyên văn & phân rả nhiệm vụ" để tách nhiệm vụ cho từng đơn vị.`
               : resolvedVanBan
-                ? `Đã đọc tệp (${resolvedVanBan}) và trích xuất tóm tắt vào ô Kết quả. Bấm "Đọc nguyên văn & phân rả nhiệm vụ" để phân rả nhiệm vụ cụ thể cho từng đơn vị.`
-                : 'Đã tự động đọc tệp và trích xuất tóm tắt kết quả vào ô Kết quả.'
+                ? `Đã đọc tệp (${resolvedVanBan}). Bấm "Đọc nguyên văn & phân rả nhiệm vụ" để phân rả nhiệm vụ cụ thể cho từng đơn vị.`
+                : 'Đã tự động đọc thông tin từ tệp văn bản giao nhiệm vụ.'
           );
           setReadingDoc(false);
           return;
@@ -483,18 +437,13 @@ export function AddTaskModal({
         setNguon(result.nguonSuggested);
       }
 
-      const resolvedVanBanText = result.formattedVanBan || vanBan;
-      const resolvedVanBanKey = khoaVB(resolvedVanBanText);
-      const existingForDoc = resolvedVanBanKey
-        ? tasks.filter((t) => khoaVB(t.vanBan) === resolvedVanBanKey)
-        : [];
-      const docMaForResult =
-        existingForDoc.find((t) => String(t.ma || '').trim())?.ma.trim().toUpperCase() ||
-        (!isManualMa ? generateNextTaskCode(nextNguon, tasks) : ma.trim().toUpperCase()) ||
-        generateNextTaskCode(nextNguon, tasks);
-      if (existingForDoc.length > 0) {
-        setMa(docMaForResult);
-        setIsManualMa(false);
+      const nextCodes = generateSequentialTaskCodes(
+        nextNguon,
+        tasks,
+        Math.max(1, result.tasks.length)
+      );
+      if (!isManualMa && nextCodes[0]) {
+        setMa(nextCodes[0]);
       }
 
       if (result.tasks.length === 0) {
@@ -509,6 +458,7 @@ export function AddTaskModal({
         const drafts: DecomposedDraftItem[] = result.tasks.map((cand, idx) => ({
           id: `dec-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
           selected: true,
+          ma: nextCodes[idx] || generateNextTaskCode(nextNguon, tasks),
           donVi: cand.donVi || unitNames[0] || '',
           phoiHop: cand.phoiHop || '',
           dauMoi: cand.dauMoi || '',
@@ -526,7 +476,7 @@ export function AddTaskModal({
             result.usedLocalFallback
               ? `Đã đọc nguyên văn trực tiếp từ tệp (${result.fullText.length.toLocaleString('vi-VN')} ký tự)`
               : `Đã đọc và phân tích nguyên văn (${result.fullText.length.toLocaleString('vi-VN')} ký tự)`
-          }, phân rả thành ${drafts.length} nhiệm vụ cụ thể cho ${uniqueUnits.length || drafts.length} đơn vị, dùng chung 1 mã nhiệm vụ (${docMaForResult}).`
+          }, phân rả thành ${drafts.length} nhiệm vụ riêng cho ${uniqueUnits.length || drafts.length} đơn vị (mỗi đơn vị 1 mã riêng: ${drafts[0].ma} → ${drafts[drafts.length - 1].ma}).`
         );
         return;
       }
@@ -565,7 +515,7 @@ export function AddTaskModal({
           result.usedLocalFallback
             ? `Đã đọc nguyên văn trực tiếp từ tệp (${result.fullText.length.toLocaleString('vi-VN')} ký tự)`
             : `Đã đọc nguyên văn (${result.fullText.length.toLocaleString('vi-VN')} ký tự)`
-        } và điền thông tin nhiệm vụ theo mã chung ${docMaForResult}.`
+        } và điền thông tin nhiệm vụ (${nextCodes[0] || ma}).`
       );
     } catch (err) {
       setError(
@@ -581,9 +531,11 @@ export function AddTaskModal({
   const handleSwitchToMultiDecompose = () => {
     const baseUnits = parseUnitList(donVi);
     const seedUnits = baseUnits.length > 0 ? baseUnits : [unitNames[0] || ''];
+    const allocatedCodes = generateSequentialTaskCodes(nguon, tasks, seedUnits.length);
     const drafts: DecomposedDraftItem[] = seedUnits.map((unit, idx) => ({
       id: `dec-${Date.now()}-${idx}`,
       selected: true,
+      ma: allocatedCodes[idx] || generateNextTaskCode(nguon, tasks),
       donVi: unit,
       phoiHop: phoiHop,
       dauMoi,
@@ -597,21 +549,28 @@ export function AddTaskModal({
   };
 
   const handleAddDecomposedRow = () => {
-    setDecomposedItems((prev) => [
-      ...prev,
-      {
-        id: `dec-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        selected: true,
-        donVi: unitNames[0] || '',
-        phoiHop: '',
-        dauMoi: '',
-        linhVuc: linhVuc || '',
-        han: han || '',
-        noiDung: detectedSubject || '',
-        trongSo: 1,
-        sourceQuote: '',
-      },
-    ]);
+    setDecomposedItems((prev) => {
+      const nextCode = generateNextTaskCode(nguon, [
+        ...tasks,
+        ...prev.map((it) => ({ ma: it.ma })),
+      ]);
+      return [
+        ...prev,
+        {
+          id: `dec-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          selected: true,
+          ma: nextCode,
+          donVi: unitNames[0] || '',
+          phoiHop: '',
+          dauMoi: '',
+          linhVuc: linhVuc || '',
+          han: han || '',
+          noiDung: detectedSubject || '',
+          trongSo: 1,
+          sourceQuote: '',
+        },
+      ];
+    });
   };
 
   const handleCopyVerbatim = async () => {
@@ -645,7 +604,6 @@ export function AddTaskModal({
     setSelectedFile(null);
     lastAutoVanBanRef.current = '';
     lastAutoHanRef.current = '';
-    lastAutoKetQuaRef.current = '';
     resetDetectedDocState();
     onClose();
   };
@@ -654,26 +612,30 @@ export function AddTaskModal({
     e.preventDefault();
     if (saving) return;
 
-    const sharedDocMa = (existingDocMa || ma).trim().toUpperCase();
-    if (!sharedDocMa) {
-      setError(`Vui lòng nhập mã nhiệm vụ chung của văn bản (ví dụ: ${suggestedMa}).`);
-      return;
-    }
-    if (conflictingDocTask) {
-      setError(
-        `Mã nhiệm vụ "${sharedDocMa}" đang thuộc về văn bản khác (${conflictingDocTask.vanBan || 'khác văn bản'}). Mỗi văn bản chỉ dùng 1 mã riêng — vui lòng dùng mã tự động (${suggestedMa}).`
-      );
-      return;
-    }
-
     if (isMultiDecomposeMode) {
       if (selectedDecomposedItems.length === 0) {
         setError('Vui lòng chọn ít nhất 1 nhiệm vụ đã phân rả để lưu.');
         return;
       }
 
+      const batchCodes = new Set<string>();
       for (let i = 0; i < selectedDecomposedItems.length; i++) {
         const item = selectedDecomposedItems[i];
+        const itemMa = item.ma.trim().toUpperCase();
+        if (!itemMa) {
+          setError(`Vui lòng nhập mã nhiệm vụ riêng cho mục #${i + 1}.`);
+          return;
+        }
+        if (usedMaSet.has(itemMa)) {
+          setError(`Mã nhiệm vụ "${itemMa}" (#${i + 1}) đã tồn tại. Mỗi đơn vị cần mã nhiệm vụ riêng.`);
+          return;
+        }
+        if (batchCodes.has(itemMa)) {
+          setError(`Mã nhiệm vụ "${itemMa}" bị trùng giữa các đơn vị đang tạo. Vui lòng đặt mã riêng cho từng đơn vị.`);
+          return;
+        }
+        batchCodes.add(itemMa);
+
         if (!formatUnitList(parseUnitList(item.donVi))) {
           setError(`Vui lòng chọn đơn vị thực hiện cho nhiệm vụ phân rả #${i + 1}.`);
           return;
@@ -700,6 +662,7 @@ export function AddTaskModal({
 
         const nowISO = new Date().toISOString();
         const createdTasks: Task[] = selectedDecomposedItems.map((item, idx) => {
+          const itemMa = item.ma.trim().toUpperCase();
           const cleanItemDonVi = formatUnitList(parseUnitList(item.donVi));
           const leadKeySet = new Set(parseUnitList(cleanItemDonVi).map((u) => u.toLowerCase()));
           const cleanItemPhoiHop = formatUnitList(
@@ -721,7 +684,7 @@ export function AddTaskModal({
 
           return {
             id: idx === 0 ? firstTaskId : `task-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-            ma: sharedDocMa,
+            ma: itemMa,
             nguon: nguon.trim(),
             vanBan: vanBan.trim(),
             linhVuc: cleanItemLinhVuc,
@@ -745,7 +708,7 @@ export function AddTaskModal({
                 luc: nowISO,
                 tt: 'Đang thực hiện',
                 td: 0,
-                nd: `Phân rả nhiệm vụ ${sharedDocMa} cho ${cleanItemDonVi}${
+                nd: `Tạo mới nhiệm vụ ${itemMa} cho ${cleanItemDonVi}${
                   vanBan.trim() ? ` (${vanBan.trim()})` : ''
                 }${leadershipSummary ? ` · phụ trách: ${leadershipSummary}` : ''}${
                   vbGiaoFile ? ` · đính kèm VB giao: ${vbGiaoFile.name}` : ''
@@ -777,15 +740,24 @@ export function AddTaskModal({
       return;
     }
 
-    const cleanMa = sharedDocMa;
+    const cleanMa = ma.trim().toUpperCase();
     const cleanNoiDung = noiDung.trim();
-    const cleanDonVi = formatUnitList(parseUnitList(donVi));
-    const leadKeySet = new Set(parseUnitList(cleanDonVi).map((u) => u.toLowerCase()));
+    const leadUnits = parseUnitList(donVi);
+    const cleanDonVi = formatUnitList(leadUnits);
+    const leadKeySet = new Set(leadUnits.map((u) => u.toLowerCase()));
     const cleanPhoiHop = formatUnitList(
       parseUnitList(phoiHop).filter((u) => !leadKeySet.has(u.toLowerCase()))
     );
 
-    if (!cleanDonVi) {
+    if (!cleanMa) {
+      setError(`Vui lòng nhập mã nhiệm vụ (ví dụ: ${suggestedMa}).`);
+      return;
+    }
+    if (usedMaSet.has(cleanMa)) {
+      setError(`Mã nhiệm vụ "${cleanMa}" đã tồn tại. Vui lòng chọn mã khác hoặc dùng mã tự động (${suggestedMa}).`);
+      return;
+    }
+    if (leadUnits.length === 0 || !cleanDonVi) {
       setError('Vui lòng chọn hoặc nhập ít nhất 1 đơn vị thực hiện.');
       return;
     }
@@ -809,6 +781,68 @@ export function AddTaskModal({
         : undefined;
 
       const nowISO = new Date().toISOString();
+
+      if (leadUnits.length > 1) {
+        const extraCodes = generateSequentialTaskCodes(
+          nguon,
+          [...tasks, { ma: cleanMa }],
+          leadUnits.length - 1
+        );
+        const unitCodes = [cleanMa, ...extraCodes];
+        const createdTasks: Task[] = leadUnits.map((unitName, idx) => {
+          const unitMa = unitCodes[idx] || generateNextTaskCode(nguon, tasks);
+          const unitLeaders = manualLeadershipTouched
+            ? lanhDaoPhuTrach
+            : suggestLeadershipForTask({ linhVuc, donVi: unitName, nguon }).assignments;
+          const leadershipSummary = formatLeadershipSummary(unitLeaders);
+          return {
+            id:
+              idx === 0
+                ? targetTaskId
+                : `task-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            ma: unitMa,
+            nguon: nguon.trim(),
+            vanBan: vanBan.trim(),
+            linhVuc: linhVuc.trim(),
+            noiDung: cleanNoiDung,
+            donVi: unitName,
+            dauMoi: dauMoi.trim() || undefined,
+            phoiHop: cleanPhoiHop || undefined,
+            lanhDaoPhuTrach: unitLeaders.length > 0 ? unitLeaders : undefined,
+            trongSo,
+            han: han || undefined,
+            hanGoc: han ? `${han.slice(8, 10)}/${han.slice(5, 7)}/${han.slice(0, 4)}` : undefined,
+            vbGiaoFile,
+            trangThai: 'Đang thực hiện',
+            tienDo: 0,
+            ketQua: ketQua.trim(),
+            ghiChu: ghiChu.trim() || undefined,
+            lichSu: [
+              {
+                luc: nowISO,
+                tt: 'Đang thực hiện',
+                td: 0,
+                nd: `Tạo mới nhiệm vụ ${unitMa} (${unitName})${
+                  leadershipSummary ? ` · phụ trách: ${leadershipSummary}` : ''
+                }${trongSo > 1 ? ` · trọng số ×${trongSo}` : ''}${
+                  vbGiaoFile ? ` · đính kèm VB giao: ${vbGiaoFile.name}` : ''
+                }`,
+              },
+            ],
+            taoLuc: nowISO,
+            capNhat: nowISO,
+          };
+        });
+
+        if (onSaveMany) {
+          onSaveMany(createdTasks);
+        } else {
+          createdTasks.forEach((t) => onSave(t));
+        }
+        resetFormAndClose();
+        return;
+      }
+
       const leadershipSummary = formatLeadershipSummary(lanhDaoPhuTrach);
 
       const newTask: Task = {
@@ -1071,7 +1105,7 @@ export function AddTaskModal({
             {existingTasksForVanBan.length > 0 && (
               <div className="vb-read-status">
                 <span>
-                  Văn bản này đã có {existingTasksForVanBan.length} nhiệm vụ dùng mã <b>{existingDocMa}</b>. Các đơn vị mới từ văn bản này sẽ dùng chung mã <b>{existingDocMa}</b>.
+                  Văn bản này đã có {existingTasksForVanBan.length} nhiệm vụ trước đó. Mỗi đơn vị mới sẽ được cấp mã nhiệm vụ riêng.
                 </span>
               </div>
             )}
@@ -1092,60 +1126,56 @@ export function AddTaskModal({
             )}
           </label>
 
-          <label className="o">
-            <span>Mã nhiệm vụ (chung 1 mã cho cả văn bản) *</span>
-            <input
-              type="text"
-              value={existingDocMa || ma}
-              readOnly={Boolean(existingDocMa)}
-              onChange={(e) => {
-                if (existingDocMa) return;
-                setIsManualMa(true);
-                setMa(e.target.value);
-              }}
-              placeholder={`Ví dụ: ${suggestedMa}`}
-              required
-            />
-            {existingDocMa ? (
-              <span className="chuthich">
-                1 văn bản chỉ dùng 1 mã nhiệm vụ ({existingDocMa}); mọi đơn vị thuộc văn bản này dùng chung mã này.
-              </span>
-            ) : isDuplicateMa && conflictingDocTask ? (
-              <div className="vb-read-status">
-                <span>
-                  Mã {effectiveDocMa} đang dùng cho văn bản khác ({conflictingDocTask.vanBan || 'đã có'}).
+          {!isMultiDecomposeMode && (
+            <label className="o">
+              <span>Mã nhiệm vụ *</span>
+              <input
+                type="text"
+                value={ma}
+                onChange={(e) => {
+                  setIsManualMa(true);
+                  setMa(e.target.value);
+                }}
+                placeholder={`Ví dụ: ${suggestedMa}`}
+                required
+              />
+              {isDuplicateMa ? (
+                <div className="vb-read-status">
+                  <span>Mã {normalizedMa} đã tồn tại trong danh sách.</span>
+                  <button
+                    type="button"
+                    className="btn nho"
+                    onClick={() => {
+                      setIsManualMa(false);
+                      setMa(suggestedMa);
+                    }}
+                  >
+                    Dùng mã tự động ({suggestedMa})
+                  </button>
+                </div>
+              ) : isManualMa && normalizedMa !== suggestedMa ? (
+                <div className="vb-read-status">
+                  <span>Mã tự động tiếp theo: {suggestedMa}</span>
+                  <button
+                    type="button"
+                    className="btn nho"
+                    onClick={() => {
+                      setIsManualMa(false);
+                      setMa(suggestedMa);
+                    }}
+                  >
+                    Dùng mã tự động
+                  </button>
+                </div>
+              ) : (
+                <span className="chuthich">
+                  {implementingUnitsCount > 1
+                    ? `Tự động cấp ${implementingUnitsCount} mã riêng cho từng đơn vị: ${multiUnitPreviewCodes.join(', ')}.`
+                    : `Tự động cấp mã riêng tiếp theo (${suggestedMa}).`}
                 </span>
-                <button
-                  type="button"
-                  className="btn nho"
-                  onClick={() => {
-                    setIsManualMa(false);
-                    setMa(suggestedMa);
-                  }}
-                >
-                  Dùng mã tự động ({suggestedMa})
-                </button>
-              </div>
-            ) : isManualMa && effectiveDocMa !== suggestedMa ? (
-              <div className="vb-read-status">
-                <span>Mã tự động tiếp theo: {suggestedMa}</span>
-                <button
-                  type="button"
-                  className="btn nho"
-                  onClick={() => {
-                    setIsManualMa(false);
-                    setMa(suggestedMa);
-                  }}
-                >
-                  Dùng mã tự động
-                </button>
-              </div>
-            ) : (
-              <span className="chuthich">
-                Tự động cấp 1 mã duy nhất ({suggestedMa}) dùng chung cho tất cả đơn vị trong văn bản này.
-              </span>
-            )}
-          </label>
+              )}
+            </label>
+          )}
 
           {isMultiDecomposeMode ? (
             <div className="o day">
@@ -1154,7 +1184,7 @@ export function AddTaskModal({
                   <div>
                     <b>Nhiệm vụ phân rả cho từng đơn vị cụ thể</b>
                     <span className="chuthich" style={{ marginLeft: '8px' }}>
-                      (Đã chọn {selectedDecomposedItems.length}/{decomposedItems.length} nhiệm vụ · dùng chung mã {effectiveDocMa || suggestedMa})
+                      (Đã chọn {selectedDecomposedItems.length}/{decomposedItems.length} nhiệm vụ · mỗi đơn vị một mã riêng)
                     </span>
                   </div>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
@@ -1214,7 +1244,7 @@ export function AddTaskModal({
                           <b>
                             #{idx + 1} · {item.donVi || 'Chưa chọn đơn vị'}
                           </b>
-                          <span className="chuthich">· Mã chung: {effectiveDocMa || suggestedMa}</span>
+                          <span className="chuthich">· Mã: {item.ma || '...'}</span>
                         </label>
                         {decomposedItems.length > 1 && (
                           <button
@@ -1231,6 +1261,21 @@ export function AddTaskModal({
 
                       <div className="vb-decompose-grid">
                         <label className="o nua">
+                          <span>Mã nhiệm vụ riêng *</span>
+                          <input
+                            type="text"
+                            value={item.ma}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setDecomposedItems((prev) =>
+                                prev.map((it) => (it.id === item.id ? { ...it, ma: val } : it))
+                              );
+                            }}
+                            placeholder={`Ví dụ: ${suggestedMa}`}
+                          />
+                        </label>
+
+                        <label className="o nua">
                           <span>Đơn vị thực hiện (chủ trì) *</span>
                           <input
                             type="text"
@@ -1246,7 +1291,7 @@ export function AddTaskModal({
                           />
                         </label>
 
-                        <label className="o nua">
+                        <label className="o">
                           <span>Hạn hoàn thành</span>
                           <input
                             type="date"
@@ -1363,7 +1408,7 @@ export function AddTaskModal({
                   style={{ alignSelf: 'flex-start' }}
                   onClick={handleSwitchToMultiDecompose}
                 >
-                  + Phân rả từng đơn vị (dùng chung mã {effectiveDocMa || suggestedMa})
+                  + Phân rả từng đơn vị (mỗi đơn vị 1 mã riêng)
                 </button>
               </div>
 
@@ -1467,64 +1512,16 @@ export function AddTaskModal({
 
           <div className="o day">
             <div className="vb-detail-heading">
-              <span>Kết quả, tóm tắt kết quả (tự động trích từ file)</span>
-              {selectedFile && (
-                <button
-                  type="button"
-                  className="btn nho"
-                  disabled={saving || readingDoc || decomposingDoc}
-                  onClick={() => {
-                    if (!selectedFile) return;
-                    const bytes = selectedFileBytesRef.current;
-                    if (!bytes) return;
-                    const runId = ++parseRunIdRef.current;
-                    setReadingDoc(true);
-                    void (async () => {
-                      try {
-                        const localInfo = await extractAssignmentDocDetails({
-                          name: selectedFile.name,
-                          mimeType: selectedFile.type,
-                          bytes,
-                        });
-                        const aiRes = await analyzeAssignmentDocWithAI({
-                          fileName: selectedFile.name,
-                          mimeType: selectedFile.type,
-                          bytes,
-                          knownCodes: ma.trim() ? [ma.trim().toUpperCase()] : [],
-                          preExtractedText: verbatimText || localInfo.extractedText,
-                          includeContent: false,
-                          forceRefresh: true,
-                          throwOnError: false,
-                        });
-                        if (parseRunIdRef.current !== runId) return;
-                        const snippet = buildEvidenceResultText({
-                          fileName: selectedFile.name,
-                          docSymbol: aiRes?.docSymbol || localInfo.docSymbol,
-                          docDate: aiRes?.docDate || localInfo.docDate,
-                          docTitle: aiRes?.docTitle || localInfo.docTitle,
-                          keyResults: aiRes?.keyResults || localInfo.keyResults,
-                          summary: aiRes?.summary || localInfo.summary,
-                          kind: 'task',
-                        });
-                        applyDetectedKetQua(snippet, 'replace');
-                        setDocReadNote('Đã cập nhật tóm tắt kết quả từ tệp vào ô Kết quả.');
-                      } finally {
-                        if (parseRunIdRef.current === runId) {
-                          setReadingDoc(false);
-                        }
-                      }
-                    })();
-                  }}
-                >
-                  {readingDoc ? 'Đang tóm tắt…' : 'Trích tóm tắt lại từ tệp'}
-                </button>
-              )}
+              <span>Kết quả, văn bản đã ban hành</span>
+              <span className="chuthich" style={{ margin: 0 }}>
+                Chỉ trích từ văn bản minh chứng gửi trong Google Drive
+              </span>
             </div>
             <textarea
               rows={3}
               value={ketQua}
               onChange={(e) => setKetQua(e.target.value)}
-              placeholder="Hệ thống sẽ tự động đọc tệp và trích xuất tóm tắt kết quả vào đây (hoặc tự nhập)..."
+              placeholder="Mục này chỉ trích tự động từ văn bản minh chứng gửi trong Google Drive (để trống khi giao nhiệm vụ mới)..."
             />
           </div>
 
@@ -1543,12 +1540,15 @@ export function AddTaskModal({
           <span className="chuthich">
             {isMultiDecomposeMode ? (
               <>
-                Sẽ lưu <b>{selectedDecomposedItems.length}</b> nhiệm vụ riêng cho từng đơn vị, dùng chung mã <b>{effectiveDocMa || suggestedMa}</b> (tự động liên kết minh chứng Google Drive).
+                Sẽ lưu <b>{selectedDecomposedItems.length}</b> nhiệm vụ riêng (mỗi đơn vị một mã riêng) và tự động liên kết minh chứng Google Drive.
+              </>
+            ) : implementingUnitsCount > 1 ? (
+              <>
+                Sẽ tạo <b>{implementingUnitsCount}</b> nhiệm vụ riêng cho từng đơn vị ({multiUnitPreviewCodes.join(', ')}) và tự động liên kết minh chứng Google Drive.
               </>
             ) : (
               <>
-                Mã <b>{effectiveDocMa || '...'}</b> ({implementingUnitsCount} đơn vị
-                thực hiện) sẽ tự động liên kết minh chứng Google Drive.
+                Mã <b>{normalizedMa || '...'}</b> ({implementingUnitsCount} đơn vị thực hiện) sẽ tự động liên kết minh chứng Google Drive.
               </>
             )}
           </span>

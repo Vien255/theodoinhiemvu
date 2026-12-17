@@ -546,8 +546,48 @@ function isValidISODate(raw: unknown): string {
   return s;
 }
 
-function stripDocxXml(xml: string): string {
+function stripDocxRuns(xml: string): string {
   return xml
+    .replace(/<w:tab\b[^>]*\/>/g, ' ')
+    .replace(/<w:br\b[^>]*\/>/g, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+}
+
+function stripDocxXml(xml: string): string {
+  // Replace tables row-by-row with pipe-separated cells so numeric/result tables stay readable
+  const withTables = xml.replace(/<w:tbl\b[^>]*>[\s\S]*?<\/w:tbl>/g, (tblXml) => {
+    const rowMatches = tblXml.match(/<w:tr\b[^>]*>[\s\S]*?<\/w:tr>/g) || [];
+    const formattedRows: string[] = [];
+    for (const rowXml of rowMatches) {
+      const cellMatches = rowXml.match(/<w:tc\b[^>]*>[\s\S]*?<\/w:tc>/g) || [];
+      const cells = cellMatches
+        .map((cellXml) => {
+          const pMatches = cellXml.match(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g) || [];
+          const cellText =
+            pMatches.length > 0
+              ? pMatches
+                  .map((p) => stripDocxRuns(p))
+                  .filter(Boolean)
+                  .join('; ')
+              : stripDocxRuns(cellXml);
+          return cellText.replace(/\s+/g, ' ').trim();
+        })
+        .filter(Boolean);
+      if (cells.length > 0) {
+        formattedRows.push(cells.join(' | '));
+      }
+    }
+    return formattedRows.length > 0 ? `\n${formattedRows.join('\n')}\n` : '\n';
+  });
+
+  return withTables
     .replace(/<\/w:p>/g, '\n')
     .replace(/<\/w:tr>/g, '\n')
     .replace(/<w:tab\b[^>]*\/>/g, '\t')
@@ -559,6 +599,7 @@ function stripDocxXml(xml: string): string {
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
     .replace(/[ \t]+/g, ' ')
+    .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -581,7 +622,7 @@ async function extractDocxText(buffer: Buffer): Promise<string> {
     const clean = stripDocxXml(xml);
     if (clean) sections.push(clean);
   }
-  return sections.join('\n\n').slice(0, 80000);
+  return sections.join('\n\n').slice(0, 95000);
 }
 
 function decodeXmlEntities(raw: string): string {
@@ -1148,16 +1189,75 @@ async function runCachedAiDocTask<T>(key: string, task: () => Promise<T>): Promi
   return promise;
 }
 
-function condenseDocumentTextForAI(text: string, maxChars = 46000): string {
+function condenseDocumentTextForAI(
+  text: string,
+  maxChars = 76000,
+  priorityHints: string[] = []
+): string {
   const clean = text.trim();
   if (clean.length <= maxChars) return clean;
-  const headLen = Math.floor(maxChars * 0.65);
-  const tailLen = maxChars - headLen - 80;
-  return (
-    clean.slice(0, headLen) +
-    '\n\n[... Đã lược bớt phần giữa tài liệu dài để tăng tốc đọc ...]\n\n' +
-    clean.slice(clean.length - tailLen)
-  );
+
+  const headLen = Math.floor(maxChars * 0.28);
+  const tailLen = Math.floor(maxChars * 0.18);
+  const midBudget = Math.max(2000, maxChars - headLen - tailLen - 140);
+
+  const headPart = clean.slice(0, headLen);
+  const tailPart = clean.slice(clean.length - tailLen);
+  const middleRaw = clean.slice(headLen, clean.length - tailLen);
+
+  const hintTokens = priorityHints
+    .join(' ')
+    .toLowerCase()
+    .split(/[^a-z0-9à-ỹ]+/i)
+    .filter((w) => w.length >= 3)
+    .slice(0, 20);
+
+  const paragraphs = middleRaw.split(/\n{2,}/);
+  if (paragraphs.length <= 1) {
+    return (
+      headPart +
+      '\n\n[... Đã lược bớt phần giữa tài liệu dài ...]\n\n' +
+      middleRaw.slice(0, midBudget) +
+      '\n\n[...]\n\n' +
+      tailPart
+    );
+  }
+
+  const scored = paragraphs.map((p, idx) => {
+    const lower = p.toLowerCase();
+    let score = 0;
+    if (/kết quả|đạt được|tổng hợp|số liệu|hoàn thành|tỷ lệ|tỉ lệ|kinh phí|đánh giá/.test(lower)) {
+      score += 5;
+    }
+    if (/\d+(?:[.,]\d+)?\s*%|\d+\s*\/\s*\d+|\|/.test(p)) score += 4;
+    if (/\d/.test(p)) score += 1;
+    for (const h of hintTokens) {
+      if (lower.includes(h)) score += 3;
+    }
+    return { idx, p, score };
+  });
+
+  const selectedIndices = new Set<number>();
+  let used = 0;
+  for (const item of [...scored].sort((a, b) => b.score - a.score || a.idx - b.idx)) {
+    if (used + item.p.length + 2 > midBudget) continue;
+    selectedIndices.add(item.idx);
+    used += item.p.length + 2;
+  }
+
+  const middleSelected = paragraphs
+    .filter((_, idx) => selectedIndices.has(idx))
+    .join('\n\n');
+
+  return [
+    headPart,
+    '[... Lọc trọng tâm kết quả và số liệu từ phần giữa tài liệu dài ...]',
+    middleSelected || middleRaw.slice(0, midBudget),
+    '[... Phần cuối và ký ban hành ...]',
+    tailPart,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 }
 
 function isModelFallbackEligibleError(err: unknown): boolean {
@@ -1868,10 +1968,26 @@ async function startServer() {
         textContent?: unknown;
         knownCodes?: unknown;
         includeContent?: unknown;
+        taskContext?: {
+          code?: unknown;
+          content?: unknown;
+          unit?: unknown;
+          doc?: unknown;
+        };
       };
 
       const fileName = String(body.fileName || '').trim().slice(0, 300);
       const mimeType = String(body.mimeType || '').trim().toLowerCase();
+      const taskCtx =
+        body.taskContext && typeof body.taskContext === 'object'
+          ? {
+              code: String(body.taskContext.code || '').trim().slice(0, 60),
+              content: String(body.taskContext.content || '').trim().slice(0, 800),
+              unit: String(body.taskContext.unit || '').trim().slice(0, 200),
+              doc: String(body.taskContext.doc || '').trim().slice(0, 200),
+            }
+          : null;
+      const hasTaskCtx = Boolean(taskCtx && (taskCtx.code || taskCtx.content || taskCtx.unit));
 
       if (!fileName) {
         res.status(400).json({ error: 'Thiếu tên tệp cần phân tích.' });
@@ -1974,43 +2090,64 @@ async function startServer() {
         // Only ask AI to emit extractedContent when we do NOT already have extracted text
         const askAiForFullContent = includeContent && !directServerText;
         const cacheKey = makeAiDocCacheKey([
-          'analyze-v2',
+          'analyze-v3',
           mimeType,
           fileName,
           askAiForFullContent ? '1' : '0',
           knownCodes.join(','),
+          hasTaskCtx ? `${taskCtx?.code}|${taskCtx?.unit}|${taskCtx?.content}` : '',
           directServerText || binaryBuf || '',
         ]);
 
         const resultPayload = await runCachedAiDocTask(cacheKey, async () => {
-          const promptText = [
-            'Bạn là trợ lý phân tích văn bản hành chính Đảng và Nhà nước Việt Nam.',
-            `Đọc nhanh và chính xác tài liệu "${fileName}" để trích xuất JSON:`,
-            '1. docDate: Ngày ban hành chính thức ở phần đầu hoặc cuối ký tên (YYYY-MM-DD, hoặc ""). Không nhầm với ngày căn cứ.',
-            '2. docDateRaw: Cụm ngày ban hành nguyên văn (hoặc "").',
-            '3. docSymbol: Số và ký hiệu văn bản ở đầu văn bản (vd "12-CV/ĐU", "45/KH-UBND", hoặc "").',
-            `4. taskCode: Mã nhiệm vụ nếu có (vd NV-BT-01${knownCodes.length ? `; gợi ý: ${knownCodes.slice(0, 40).join(', ')}` : ''}; không có thì "").`,
-            '5. extractedDeadline: Hạn hoàn thành / báo cáo mới được giao (YYYY-MM-DD, hoặc "").',
-            '6. extractedDeadlineRaw: Cụm thời hạn nguyên văn nếu có (hoặc "").',
-            '7. documentRole: "evidence" (báo cáo/kế hoạch/minh chứng kết quả), "assignment" (giao nhiệm vụ), hoặc "unknown".',
-            '8. docTitle: Tên loại văn bản và trích yếu ngắn gọn (hoặc "").',
-            '9. summary: Tóm tắt súc tích 1–2 câu tiếng Việt (<= 300 ký tự) về nội dung & kết quả nổi bật.',
-            '10. keyResults: Tóm tắt kết quả thực hiện & số liệu chính (số lượng, tỷ lệ %, kinh phí, sản phẩm, đầu việc hoàn thành) theo 2–5 gạch đầu dòng "- " ngắn gọn, súc tích để điền vào ô Kết quả.',
-            '11. confidence: "high" | "medium" | "low".',
-            ...(askAiForFullContent
+          const promptLines = [
+            'Bạn là chuyên viên tổng hợp văn bản hành chính Đảng và UBND cấp xã tại Việt Nam.',
+            `Hãy đọc kỹ, chính xác toàn bộ tài liệu "${fileName}" (bao gồm cả bảng biểu, chữ viết/đóng dấu trên bản scan hoặc ảnh chụp nếu có) để trích xuất JSON chuẩn xác:`,
+            ...(hasTaskCtx
               ? [
-                  '12. extractedContent: Nội dung chữ đọc được từ ảnh/scan theo từng đoạn ngắn gọn.',
+                  '',
+                  'NGỮ CẢNH NHIỆM VỤ ĐANG ĐỐI CHIẾU MINH CHỨNG:',
+                  ...(taskCtx?.code ? [`- Mã nhiệm vụ: ${taskCtx.code}`] : []),
+                  ...(taskCtx?.unit ? [`- Đơn vị thực hiện: ${taskCtx.unit}`] : []),
+                  ...(taskCtx?.doc ? [`- Văn bản giao liên quan: ${taskCtx.doc}`] : []),
+                  ...(taskCtx?.content ? [`- Nội dung nhiệm vụ: ${taskCtx.content}`] : []),
+                  '=> Khi trích xuất `summary` và `keyResults`, hãy ưu tiên nêu đậm kết quả, đầu việc, số liệu và sản phẩm trực tiếp chứng minh việc hoàn thành nhiệm vụ trên (nhưng vẫn đảm bảo trung thực tuyệt đối với tài liệu).',
                 ]
               : []),
-          ].join('\n');
+            '',
+            'YÊU CẦU TỪNG TRƯỜNG JSON:',
+            '1. docDate: Ngày ban hành chính thức của văn bản (định dạng YYYY-MM-DD, hoặc ""). Kiểm tra kỹ CẢ phần tiêu đề đầu trang ("..., ngày ... tháng ... năm ...") LẪN phần chữ ký/con dấu cuối văn bản; KHÔNG nhầm với ngày của các văn bản "Căn cứ" hay ngày trong năm báo cáo.',
+            '2. docDateRaw: Cụm ngày ban hành nguyên văn đọc được (hoặc "").',
+            '3. docSymbol: Số và ký hiệu văn bản chính thức (vd "12-BC/ĐU", "45/BC-UBND", "08/QĐ-UBND", hoặc ""). Đọc kỹ cả số viết tay hoặc đóng dấu mực đỏ trên bản scan.',
+            `4. taskCode: Mã nhiệm vụ liên quan nếu nêu trong văn bản hoặc tên tệp (vd NV-BT-01${knownCodes.length ? `; danh sách mã gợi ý: ${knownCodes.slice(0, 40).join(', ')}` : ''}; không rõ -> "").`,
+            '5. extractedDeadline: Thời hạn hoàn thành / nộp báo cáo mới được giao trong văn bản nếu có (YYYY-MM-DD, hoặc "").',
+            '6. extractedDeadlineRaw: Cụm thời hạn nguyên văn nếu có (hoặc "").',
+            '7. documentRole: "evidence" (báo cáo, minh chứng kết quả, biên bản, tờ trình, quyết định/kế hoạch do đơn vị ban hành để thực hiện nhiệm vụ), "assignment" (văn bản giao nhiệm vụ cấp trên), hoặc "unknown".',
+            '8. docTitle: Tên loại văn bản và trích yếu ngắn gọn, rõ ràng (vd "Báo cáo kết quả thực hiện công tác chuyển đổi số tháng 11/2026", hoặc "").',
+            '9. summary: Tóm tắt cốt lõi 1–2 câu tiếng Việt (<= 350 ký tự) về kết quả thực hiện, kết luận hoặc nội dung quyết định/triển khai thực chất của văn bản. KHÔNG lặp lại nguyên văn tiêu đề `docTitle`, KHÔNG viết chung chung.',
+            '10. keyResults: Trích xuất cụ thể, đầy đủ KẾT QUẢ THỰC HIỆN & SẢN PHẨM CHÍNH thành 2–7 gạch đầu dòng ("- ...") súc tích, rõ nghĩa để ghi trực tiếp vào ô "Kết quả, văn bản đã ban hành":',
+            '   - Với Báo cáo / Tổng hợp / Biên bản: nêu rõ từng kết quả đã hoàn thành, số lượng/khối lượng, tỷ lệ %, diện tích, kinh phí, số hộ/người/tổ chức tham gia, tiến độ đạt được, và kết luận/kiến nghị chính.',
+            '   - Với Quyết định / Kế hoạch / Công văn / Chương trình / Tờ trình đã ban hành: nêu rõ tên văn bản/chủ trương đã ban hành, nội dung trọng tâm, đối tượng/phạm vi áp dụng, tổ chức bộ máy hoặc các chỉ tiêu/mốc thực hiện chính.',
+            '   - Với Bảng số liệu Excel hoặc Ảnh chụp hoạt động: tổng hợp số liệu then chốt theo cột/dòng quan trọng nhất hoặc mô tả rõ sự kiện, địa điểm, thành phần, kết quả ghi nhận.',
+            '   - Chỉ dùng thông tin có thật trong tài liệu, tuyệt đối không bịa số liệu.',
+            '11. confidence: "high" (đọc rõ toàn văn và thông tin), "medium" (đọc được ý chính nhưng thiếu vài chi tiết/mờ nhẹ), hoặc "low".',
+            ...(askAiForFullContent
+              ? [
+                  '12. extractedContent: Nội dung chữ đọc được từ bản scan/ảnh theo từng đoạn ngắn gọn để đối chiếu.',
+                ]
+              : []),
+          ];
 
           const contentParts: Array<
             { text: string } | { inlineData: { mimeType: string; data: string } }
-          > = [{ text: promptText }];
+          > = [{ text: promptLines.join('\n') }];
 
           if (directServerText) {
+            const hints = hasTaskCtx
+              ? [taskCtx?.code || '', taskCtx?.unit || '', taskCtx?.content || '']
+              : [];
             contentParts.push({
-              text: `\n--- NỘI DUNG TÀI LIỆU ---\n${condenseDocumentTextForAI(directServerText, 46000)}`,
+              text: `\n--- NỘI DUNG TÀI LIỆU ---\n${condenseDocumentTextForAI(directServerText, 76000, hints)}`,
             });
           } else if (binaryBuf) {
             contentParts.push({
@@ -2063,7 +2200,7 @@ async function startServer() {
             model: 'gemini-4-hydrogen',
             contents: contentParts,
             config: {
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
               responseMimeType: 'application/json',
               responseSchema: {
                 type: Type.OBJECT,

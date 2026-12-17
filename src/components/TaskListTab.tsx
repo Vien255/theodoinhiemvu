@@ -223,6 +223,13 @@ export function TaskListTab({
       filters.nhanh
   );
 
+  const activeUnitFilter = useMemo(() => {
+    if (filters.donVi) return filters.donVi;
+    const qTho = coerceTaskText(filters.q).trim();
+    const mDV = /^Đơn vị:\s*(.+)$/.exec(qTho);
+    return mDV ? mDV[1].trim() : '';
+  }, [filters.donVi, filters.q]);
+
   const filteredTasks = useMemo(() => {
     const qTho = coerceTaskText(filters.q).trim();
     const mDV = /^Đơn vị:\s*(.+)$/.exec(qTho);
@@ -231,7 +238,19 @@ export function TaskListTab({
     const isOtherNguon = filters.nguon === '__OTHER__';
     const targetNguon = isOtherNguon ? '' : canonicalNguon(filters.nguon);
 
-    const ds = tasks.filter((t) => {
+    const matchesStatusFilter = (t: Task) => {
+      if (!filters.tt) return true;
+      const st = tinhTrang(t);
+      const k = st.k;
+      if (filters.tt === 'khonghan') return !hopLeISO(t.han) && k !== 'xong';
+      if (filters.tt === 'canchuy') return k === 'quahan' || k === 'saphan';
+      if (filters.tt === 'tronghan') return k === 'dang';
+      if (filters.tt === 'trehan') return Boolean(st.treHan);
+      if (filters.tt === 'dunghan') return k === 'xong' && !st.treHan;
+      return k === filters.tt;
+    };
+
+    const matchesTask = (t: Task) => {
       if (isOtherNguon) {
         const taskNguon = canonicalNguon(coerceTaskText(t.nguon));
         if (primaryNguonSet.has(taskNguon)) return false;
@@ -318,22 +337,8 @@ export function TaskListTab({
         return false;
       }
 
-      if (filters.tt) {
-        const st = tinhTrang(t);
-        const k = st.k;
-        if (filters.tt === 'khonghan') {
-          if (hopLeISO(t.han) || k === 'xong') return false;
-        } else if (filters.tt === 'canchuy') {
-          if (k !== 'quahan' && k !== 'saphan') return false;
-        } else if (filters.tt === 'tronghan') {
-          if (k !== 'dang') return false;
-        } else if (filters.tt === 'trehan') {
-          if (!st.treHan) return false;
-        } else if (filters.tt === 'dunghan') {
-          if (!(k === 'xong' && !st.treHan)) return false;
-        } else if (k !== filters.tt) {
-          return false;
-        }
+      if (!matchesStatusFilter(t)) {
+        return false;
       }
 
       if (filters.tu || filters.den) {
@@ -377,21 +382,26 @@ export function TaskListTab({
       }
 
       return true;
-    });
+    };
 
+    const ds = tasks.filter(matchesTask);
     const xong = (t: Task) => (t.trangThai === 'Đã hoàn thành' ? 1 : 0);
     const sorted = [...ds];
-    if (filters.sx === 'ma') sorted.sort((a, b) => soMa(a.ma) - soMa(b.ma));
-    else if (filters.sx === 'moi')
+    if (filters.sx === 'ma') {
+      sorted.sort((a, b) => soMa(a.ma) - soMa(b.ma));
+    } else if (filters.sx === 'moi') {
       sorted.sort((a, b) =>
         coerceTaskText(b.capNhat).localeCompare(coerceTaskText(a.capNhat))
       );
-    else if (filters.sx === 'dv')
+    } else if (filters.sx === 'dv') {
       sorted.sort(
         (a, b) =>
-          coerceTaskText(a.donVi).localeCompare(coerceTaskText(b.donVi), 'vi') || sapHan(a, b)
+          coerceTaskText(a.donVi).localeCompare(coerceTaskText(b.donVi), 'vi') ||
+          sapHan(a, b)
       );
-    else sorted.sort((a, b) => xong(a) - xong(b) || sapHan(a, b));
+    } else {
+      sorted.sort((a, b) => xong(a) - xong(b) || sapHan(a, b));
+    }
 
     return sorted;
   }, [tasks, filters, vanbanMap, primaryNguonSet]);
@@ -402,10 +412,12 @@ export function TaskListTab({
   const allVisibleSelected =
     visibleTasks.length > 0 && visibleTasks.every((t) => selectedSet.has(t.id));
 
-  const toggleSelectTask = (id: string) => {
-    setSelectedIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
+  const toggleSelectTask = (taskId: string) => {
+    if (selectedSet.has(taskId)) {
+      setSelectedIds((prev) => prev.filter((id) => id !== taskId));
+    } else {
+      setSelectedIds((prev) => [...prev, taskId]);
+    }
   };
 
   const toggleSelectAllVisible = () => {
@@ -1009,23 +1021,33 @@ export function TaskListTab({
                 const xaText = demXa(t);
                 const isSelected = selectedSet.has(t.id);
                 const maText = coerceTaskText(t.ma).trim() || '?';
-                const noiDungText = coerceTaskText(t.noiDung);
                 const vanBanText = coerceTaskText(t.vanBan);
                 const linhVucText = coerceTaskText(t.linhVuc);
                 const nguonText = coerceTaskText(t.nguon);
-                const donViText = coerceTaskText(t.donVi);
-                const phoiHopText = coerceTaskText(t.phoiHop);
                 const chuTriUBText = coerceTaskText(t.chuTriUB);
                 const dauMoiText = coerceTaskText(t.dauMoi);
                 const vbPhanCongText = coerceTaskText(t.vbPhanCong);
                 const hanGocText = coerceTaskText(t.hanGoc);
                 const dinhKyText = coerceTaskText(t.dinhKy);
+                const leadUnits = donViCua(t);
+                const rawDonViText = coerceTaskText(t.donVi).trim();
+                const coordinatingUnits = coerceTaskText(t.phoiHop)
+                  .split(';')
+                  .map((s) => s.trim())
+                  .filter(Boolean);
                 const driveEvidences = (Array.isArray(t.minhChung) ? t.minhChung : []).filter(
                   (mc): mc is NonNullable<typeof mc> => Boolean(mc && typeof mc === 'object')
                 );
                 const banHanhISO = ngayBanHanhCua(t);
                 const leadershipList = normalizeLeadershipAssignments(t.lanhDaoPhuTrach);
                 const weightVal = normalizeTaskWeight(t.trongSo);
+
+                const unitFilterNorm = activeUnitFilter.trim().toLowerCase();
+                const isSpecificUnitFiltered =
+                  Boolean(unitFilterNorm) &&
+                  activeUnitFilter !== 'Chưa ghi' &&
+                  activeUnitFilter !== 'Chưa rõ đơn vị';
+
                 return (
                   <tr key={t.id} onClick={() => onSelectTask(t.id)}>
                     {allowDelete && (
@@ -1062,7 +1084,7 @@ export function TaskListTab({
                       ) : null}
                     </td>
                     <td className="c-nd">
-                      <div className="nd">{noiDungText}</div>
+                      <div className="nd">{coerceTaskText(t.noiDung)}</div>
                       <small>{[vanBanText, linhVucText, nguonText].filter(Boolean).join(' · ')}</small>
                       {t.vbGiaoFile && typeof t.vbGiaoFile === 'object' ? (
                         <button
@@ -1073,7 +1095,8 @@ export function TaskListTab({
                             onViewAssignmentFile?.(t);
                           }}
                         >
-                          Đọc văn bản giao: {coerceTaskText(t.vbGiaoFile.name) || 'Tệp đính kèm'}
+                          Đọc văn bản giao:{' '}
+                          {coerceTaskText(t.vbGiaoFile.name) || 'Tệp đính kèm'}
                         </button>
                       ) : null}
                       {t.minhChungFile && typeof t.minhChungFile === 'object' ? (
@@ -1086,7 +1109,8 @@ export function TaskListTab({
                             onViewEvidenceFile?.(t);
                           }}
                         >
-                          Đọc minh chứng: {coerceTaskText(t.minhChungFile.name) || 'Tệp đính kèm'}
+                          Đọc minh chứng:{' '}
+                          {coerceTaskText(t.minhChungFile.name) || 'Tệp đính kèm'}
                         </button>
                       ) : null}
                       {xaText ? (
@@ -1103,8 +1127,27 @@ export function TaskListTab({
                       {renderResultSummary(t)}
                     </td>
                     <td className="c-dv">
-                      {donViText}
-                      {phoiHopText ? <small>Phối hợp: {phoiHopText}</small> : null}
+                      {leadUnits.length > 0 ? (
+                        <div>
+                          {leadUnits.map((u, idx) => {
+                            const isHighlighted =
+                              isSpecificUnitFiltered && u.toLowerCase() === unitFilterNorm;
+                            return (
+                              <span key={`${u}-${idx}`}>
+                                {idx > 0 ? '; ' : ''}
+                                {isHighlighted ? <b>{u}</b> : u}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      ) : rawDonViText ? (
+                        <div>{rawDonViText}</div>
+                      ) : (
+                        <span style={{ color: 'var(--ink-3)' }}>Chưa ghi</span>
+                      )}
+                      {coordinatingUnits.length > 0 ? (
+                        <small>Phối hợp: {coordinatingUnits.join('; ')}</small>
+                      ) : null}
                     </td>
                     <td
                       className={`c-dm${

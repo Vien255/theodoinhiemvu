@@ -31,6 +31,7 @@ export interface DriveEvidenceItem {
   dateSource?: 'document' | 'filename' | 'modifiedTime';
   docDateRaw?: string;
   extractedDeadline?: string;
+  docTitle?: string;
   aiSummary?: string;
   keyResults?: string;
   documentRole?: 'evidence' | 'assignment' | 'unknown';
@@ -72,6 +73,7 @@ export interface DriveScannedFile {
   dateSource?: 'document' | 'filename' | 'modifiedTime';
   docDateRaw?: string;
   extractedDeadline?: string;
+  docTitle?: string;
   aiSummary?: string;
   keyResults?: string;
   documentRole?: 'evidence' | 'assignment' | 'unknown';
@@ -209,12 +211,14 @@ export interface CommuneTaskDetail {
   qh: string[];
   tn?: Record<string, number>;
   qn?: Record<string, number>;
+  codes?: Record<string, string>;
 }
 
 export interface CommuneDataset {
   moc: string;
   rows: CommuneRow[];
   nv: Record<string, [string, string]>;
+  unitNv?: Record<string, Record<string, [string, string]>>;
   ds: Record<string, CommuneTaskDetail>;
 }
 

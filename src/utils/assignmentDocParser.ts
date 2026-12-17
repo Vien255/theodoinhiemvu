@@ -114,12 +114,12 @@ function normalizeTextForRegex(text: string): string {
 
 function extractDocSymbolFromText(text: string): string {
   const normalized = normalizeTextForRegex(text);
-  const head = normalized.slice(0, 3500);
+  const head = normalized.slice(0, 4500);
   const searchPool = [head, normalized];
 
   for (const chunk of searchPool) {
     const labelRegex =
-      /(?:^|[\n\r\s(])(?:S[ốôo]|So)\s*[:.]?\s*([0-9]{1,5}(?:\s*\/\s*20\d{2})?\s*[-/–—]\s*[A-ZĐÂĂÊÔƠƯa-zđâăêôơư0-9./\-–—]{2,40})/gmu;
+      /(?:^|[\n\r\s(])(?:S[ốôổo]|So)\s*[:.]?\s*\n?\s*([0-9]{1,5}(?:\s*\/\s*20\d{2})?\s*[-/–—]\s*[A-ZĐÂĂÊÔƠƯa-zđâăêôơư0-9./\-–—]{2,45})/gmu;
     let m: RegExpExecArray | null;
     while ((m = labelRegex.exec(chunk)) !== null) {
       const candidate = cleanDocSymbolCandidate(m[1]);
@@ -127,7 +127,7 @@ function extractDocSymbolFromText(text: string): string {
     }
 
     const docTypeRegex =
-      /(?:^|[\n\r\s(])(\d{1,5}(?:\/20\d{2})?\s*[-/]\s*(?:CV|QĐ|KH|TB|BC|CTr|CT|NQ|KL|HD|GM|TTr|ĐA|QC|PA|VB|TT|NĐ|QD|BCHD|ĐU|UBND|HĐND|MTTQ|UBKT)\s*(?:[-/]\s*[A-ZĐÂĂÊÔƠƯa-z0-9.]{1,20})+)(?=$|[\s,.;:)\n])/gmu;
+      /(?:^|[\n\r\s(])(\d{1,5}(?:\/20\d{2})?\s*[-/]\s*(?:CV|QĐ|KH|TB|BC|CTr|CT|NQ|KL|HD|GM|TTr|ĐA|QC|PA|VB|TT|NĐ|QD|BCHD|ĐU|UBND|HĐND|MTTQ|UBKT|HPN|CCB|HND|ĐTN)\s*(?:[-/]\s*[A-ZĐÂĂÊÔƠƯa-z0-9.]{1,20})+)(?=$|[\s,.;:)\n])/gmu;
     while ((m = docTypeRegex.exec(chunk)) !== null) {
       const candidate = cleanDocSymbolCandidate(m[1]);
       if (candidate) return candidate;
@@ -138,27 +138,51 @@ function extractDocSymbolFromText(text: string): string {
 }
 
 function extractIssuedDateFromText(text: string): { docDate: string; docDateRaw: string } {
-  const head = normalizeTextForRegex(text).slice(0, 3500);
+  const normalized = normalizeTextForRegex(text);
+  const head = normalized.slice(0, 4500);
+  const tail = normalized.length > 4500 ? normalized.slice(-3000) : '';
+  const pools = tail ? [head, tail] : [head];
 
-  const longDateRe = /ngày\s+(\d{1,2})\s+tháng\s+(\d{1,2})\s+năm\s+(20\d{2})/iu;
-  const mLong = longDateRe.exec(head);
-  if (mLong) {
-    const iso = `${mLong[3]}-${p2(mLong[2])}-${p2(mLong[1])}`;
-    if (hopLeISO(iso)) {
-      return { docDate: iso, docDateRaw: mLong[0].trim() };
+  for (const pool of pools) {
+    const placeDateRe =
+      /(?:^|[\n,])\s*[A-ZĐÂĂÊÔƠƯa-zđâăêôơư\s]{2,40},?\s*ngày\s+(\d{1,2})\s+tháng\s+(\d{1,2})\s+năm\s+(20\d{2})/imu;
+    const mPlace = placeDateRe.exec(pool);
+    if (mPlace) {
+      const iso = `${mPlace[3]}-${p2(mPlace[2])}-${p2(mPlace[1])}`;
+      if (hopLeISO(iso)) {
+        return {
+          docDate: iso,
+          docDateRaw: `ngày ${mPlace[1]} tháng ${mPlace[2]} năm ${mPlace[3]}`,
+        };
+      }
     }
   }
 
-  const shortHeaderRe =
-    /(?:^|[\n,])\s*[A-ZĐÂĂÊÔƠƯa-zđâăêôơư\s]{0,35},?\s*ngày\s+(\d{1,2})[./-](\d{1,2})[./-](20\d{2})/imu;
-  const mShort = shortHeaderRe.exec(head);
-  if (mShort) {
-    const iso = `${mShort[3]}-${p2(mShort[2])}-${p2(mShort[1])}`;
-    if (hopLeISO(iso)) {
-      return {
-        docDate: iso,
-        docDateRaw: `ngày ${mShort[1]}/${mShort[2]}/${mShort[3]}`,
-      };
+  for (const pool of pools) {
+    const lines = pool.split('\n');
+    for (const line of lines) {
+      if (/^\s*Căn cứ\b/i.test(line)) continue;
+      const longDateRe = /ngày\s+(\d{1,2})\s+tháng\s+(\d{1,2})\s+năm\s+(20\d{2})/iu;
+      const mLong = longDateRe.exec(line);
+      if (mLong) {
+        const iso = `${mLong[3]}-${p2(mLong[2])}-${p2(mLong[1])}`;
+        if (hopLeISO(iso)) {
+          return { docDate: iso, docDateRaw: mLong[0].trim() };
+        }
+      }
+    }
+
+    const shortHeaderRe =
+      /(?:^|[\n,])\s*[A-ZĐÂĂÊÔƠƯa-zđâăêôơư\s]{0,40},?\s*ngày\s+(\d{1,2})[./-](\d{1,2})[./-](20\d{2})/imu;
+    const mShort = shortHeaderRe.exec(pool);
+    if (mShort) {
+      const iso = `${mShort[3]}-${p2(mShort[2])}-${p2(mShort[1])}`;
+      if (hopLeISO(iso)) {
+        return {
+          docDate: iso,
+          docDateRaw: `ngày ${mShort[1]}/${mShort[2]}/${mShort[3]}`,
+        };
+      }
     }
   }
 
@@ -223,13 +247,16 @@ function extractSubjectFromText(text: string): string {
 }
 
 const NOISE_LINE_RE =
-  /^(?:CỘNG HÒA XÃ HỘI|Độc lập\s*-\s*Tự do|ĐẢNG CỘNG SẢN VIỆT NAM|Nơi nhận:|Lưu:|Kính gửi:|TM\.|KT\.|CHỦ TỊCH|BÍ THƯ|PHÓ BÍ THƯ|\[Trang\s+\d+\/\d+\]|Số\s*[:.]|Hướng Lập,\s*ngày)/iu;
+  /^(?:CỘNG HÒA XÃ HỘI|Độc lập\s*-\s*Tự do|ĐẢNG CỘNG SẢN VIỆT NAM|Nơi nhận:|Lưu:|Kính gửi:|TM\.|KT\.|CHỦ TỊCH|BÍ THƯ|PHÓ BÍ THƯ|\[Trang\s+\d+\/\d+\]|Số\s*[:.]|Hướng Lập,\s*ngày|Thực hiện\s+(?:Công văn|Kế hoạch|Thông báo|Quyết định|Kết luận|Chương trình|Chỉ thị)\s+số|Căn cứ\s+(?:Luật|Nghị định|Thông tư|Quyết định|Kế hoạch|Công văn|Điều lệ)|Trên đây là\s+(?:báo cáo|kết quả)|-\s*Như trên\b|-\s*Lưu\b)/iu;
 
 const METRIC_CUE_RE =
   /(?:\d+(?:[.,]\d+)?\s*(?:%|hộ|người|đồng chí|cán bộ|đảng viên|học sinh|lao động|gia đình|công trình|cuộc|lượt|hội nghị|lớp|tuyến|mô hình|sản phẩm|văn bản|nhiệm vụ|hồ sơ|giấy|ha|m2|km|m|kg|tấn|con|cây|đồng|nghìn|triệu|tỷ|tỉ|điểm|xã|thôn|bản|đơn vị|trường)|\b(?:tổng số|đạt|tỷ lệ|tỉ lệ|hoàn thành|thực hiện được|đã giải quyết|kinh phí|ngân sách|tổng thu|tổng chi|vượt|tăng|giảm)\b.*\d)/iu;
 
 const RESULT_SECTION_RE =
-  /^(?:I+\.|[1-9]\.|[a-z]\)|-\s|\*\s|Kết quả|Tình hình thực hiện|Đánh giá chung|Tổng hợp|Số liệu)/iu;
+  /^(?:I+\.|[1-9]\.|[a-z]\)|-\s|\*\s|•\s|Điều\s+\d+|Kết quả|Tình hình thực hiện|Đánh giá chung|Tổng hợp|Số liệu|Nội dung thực hiện)/iu;
+
+const RESULT_SECTION_HEADING_RE =
+  /(?:kết quả thực hiện|kết quả đạt được|tình hình thực hiện|nội dung đã thực hiện|đánh giá kết quả|số liệu tổng hợp)/iu;
 
 export function extractKeyResultsAndMetricsFromText(text: string): string {
   const normalized = normalizeTextForRegex(text);
@@ -238,13 +265,20 @@ export function extractKeyResultsAndMetricsFromText(text: string): string {
   const rawLines = normalized
     .split('\n')
     .map((l) => l.replace(/\s+/g, ' ').trim())
-    .filter((l) => l.length >= 12 && l.length <= 420);
+    .filter((l) => l.length >= 12 && l.length <= 480);
 
   const scored: Array<{ line: string; score: number; idx: number }> = [];
   const seen = new Set<string>();
+  let inResultSection = false;
 
   for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i];
+    if (RESULT_SECTION_HEADING_RE.test(line)) {
+      inResultSection = true;
+    }
+    if (/^(?:Nơi nhận:|TM\.|KT\.|KIẾN NGHỊ VÀ ĐỀ XUẤT$)/i.test(line)) {
+      inResultSection = false;
+    }
     if (NOISE_LINE_RE.test(line)) continue;
     // Skip pure date header lines
     if (/^ngày\s+\d{1,2}\s+tháng\s+\d{1,2}\s+năm\s+\d{4}$/i.test(line)) continue;
@@ -253,18 +287,24 @@ export function extractKeyResultsAndMetricsFromText(text: string): string {
     if (!dedupeKey || seen.has(dedupeKey)) continue;
 
     let score = 0;
+    if (inResultSection) score += 2;
     if (METRIC_CUE_RE.test(line)) score += 5;
     if (/\d+(?:[.,]\d+)?\s*%/.test(line)) score += 3;
     if (/\d+\s*\/\s*\d+/.test(line)) score += 2;
+    if (line.includes(' | ') && /\d/.test(line)) score += 3;
     if (/\b(?:triệu|tỷ|tỉ|đồng|ha|km|hộ|người|đảng viên|công trình|hồ sơ|cuộc|lượt)\b/i.test(line)) {
       score += 2;
     }
     if (RESULT_SECTION_RE.test(line)) score += 2;
-    if (/\b(?:hoàn thành|triển khai|ban hành|tổ chức|đã thực hiện|nghiệm thu|bàn giao|hỗ trợ|kiểm tra|giám sát)\b/i.test(line)) {
+    if (
+      /\b(?:hoàn thành|triển khai|ban hành|tổ chức|đã thực hiện|nghiệm thu|bàn giao|hỗ trợ|kiểm tra|giám sát|xây dựng|duy trì|đạt được|thành lập|phê duyệt|giải ngân)\b/i.test(
+        line
+      )
+    ) {
       score += 2;
     }
-    // Slight preference against early header metadata lines (top 4 lines) unless rich with metrics
-    if (i < 4 && score < 5) score -= 2;
+    // Slight preference against early header metadata lines (top 5 lines) unless rich with metrics
+    if (i < 5 && score < 5) score -= 3;
 
     if (score >= 4) {
       seen.add(dedupeKey);
@@ -272,17 +312,18 @@ export function extractKeyResultsAndMetricsFromText(text: string): string {
     }
   }
 
-  // Fallback: if no strong metric lines, take meaningful summary lines
+  // Fallback: if no strong metric lines, take meaningful body lines (skipping formal headers)
   if (scored.length === 0) {
     const fallbackLines: string[] = [];
-    for (let i = 0; i < rawLines.length && fallbackLines.length < 4; i++) {
+    for (let i = 0; i < rawLines.length && fallbackLines.length < 5; i++) {
       const line = rawLines[i];
       if (NOISE_LINE_RE.test(line)) continue;
+      if (i < 4 && line.length < 60 && !/\d/.test(line)) continue;
       if (line.length >= 25 && /[a-zà-ỹ]/i.test(line)) {
         fallbackLines.push(line.startsWith('-') ? line : `- ${line}`);
       }
     }
-    return fallbackLines.join('\n').slice(0, 1000);
+    return fallbackLines.join('\n').slice(0, 1200);
   }
 
   // Pick top 8 scored lines and preserve original document order
@@ -290,9 +331,11 @@ export function extractKeyResultsAndMetricsFromText(text: string): string {
     .sort((a, b) => b.score - a.score || a.idx - b.idx)
     .slice(0, 8)
     .sort((a, b) => a.idx - b.idx)
-    .map((item) => (item.line.startsWith('-') || item.line.startsWith('•') ? item.line : `- ${item.line}`));
+    .map((item) =>
+      item.line.startsWith('-') || item.line.startsWith('•') ? item.line : `- ${item.line}`
+    );
 
-  return top.join('\n').slice(0, 1400);
+  return top.join('\n').slice(0, 1600);
 }
 
 export function base64ToUint8Array(b64: string): Uint8Array {
@@ -403,13 +446,27 @@ function computeBytesFingerprint(bytes: Uint8Array): string {
   return `${len}:${(h >>> 0).toString(36)}`;
 }
 
-function isReadableExtractedText(text: string): boolean {
+function hasBrokenLegacyVietnameseEncoding(text: string): boolean {
+  const legacyGlyphs = (text.match(/[§¸¹»¼½¾ÆÇÈËÌÍÎÏÐÑÒÓÕÖ×ØÙÛÜÞßæçëîïðñòö÷øûüþ]/g) || []).length;
+  if (legacyGlyphs >= 6) return true;
+  if (text.length > 200 && legacyGlyphs / text.length > 0.015) return true;
+  return false;
+}
+
+function isReadableExtractedText(text: string, expectedPages = 1): boolean {
   const clean = text.trim();
-  if (clean.length < 80) return false;
+  if (clean.length < 140) return false;
   const replacementCount = (clean.match(/\uFFFD/g) || []).length;
-  if (replacementCount > clean.length * 0.05) return false;
+  if (replacementCount > clean.length * 0.04) return false;
+  if (hasBrokenLegacyVietnameseEncoding(clean)) return false;
   const words = clean.match(/[A-Za-zÀ-ỹà-ỹ]{2,}/g);
-  return Boolean(words && words.length >= 12);
+  if (!words || words.length < 22) return false;
+  // For multi-page PDFs, reject sparse text layers (e.g. only stamp/watermark/cover text on a scanned PDF)
+  if (expectedPages >= 2) {
+    const minTotalChars = Math.min(expectedPages * 160, 650);
+    if (clean.length < minTotalChars) return false;
+  }
+  return true;
 }
 
 const MAX_CLIENT_CACHE_ENTRIES = 60;
@@ -431,7 +488,7 @@ async function extractPdfPageText(
 ): Promise<string> {
   const page = await doc.getPage(pageNum);
   const textContent = await page.getTextContent();
-  type TextItemLike = { str: string; transform?: number[]; hasEOL?: boolean };
+  type TextItemLike = { str: string; transform?: number[]; width?: number; hasEOL?: boolean };
   const items = (textContent.items as unknown[]).filter(
     (it): it is TextItemLike =>
       Boolean(
@@ -442,19 +499,20 @@ async function extractPdfPageText(
       )
   );
 
-  const lines: Array<{ y: number; parts: Array<{ x: number; text: string }> }> = [];
+  const lines: Array<{ y: number; parts: Array<{ x: number; w: number; text: string }> }> = [];
   for (const item of items) {
     const text = item.str;
     if (!text.trim()) continue;
     const x = Array.isArray(item.transform) ? Number(item.transform[4] || 0) : 0;
     const y = Array.isArray(item.transform) ? Number(item.transform[5] || 0) : 0;
+    const w = typeof item.width === 'number' && item.width > 0 ? item.width : text.length * 4.2;
 
     let line = lines.find((l) => Math.abs(l.y - y) <= 3.5);
     if (!line) {
       line = { y, parts: [] };
       lines.push(line);
     }
-    line.parts.push({ x, text });
+    line.parts.push({ x, w, text });
   }
 
   lines.sort((a, b) => b.y - a.y);
@@ -463,18 +521,22 @@ async function extractPdfPageText(
   for (const line of lines) {
     line.parts.sort((a, b) => a.x - b.x);
     let segment = '';
-    let prevX: number | null = null;
+    let prevEndX: number | null = null;
     for (const part of line.parts) {
-      if (prevX !== null && part.x - prevX > 85 && segment.trim()) {
-        renderedLines.push(segment.trim());
-        segment = part.text;
+      if (prevEndX !== null) {
+        const gap = part.x - prevEndX;
+        if (gap > 28 && segment.trim()) {
+          segment += ` | ${part.text.trim()}`;
+        } else {
+          segment +=
+            segment && !segment.endsWith(' ') && !part.text.startsWith(' ')
+              ? ` ${part.text}`
+              : part.text;
+        }
       } else {
-        segment +=
-          segment && !segment.endsWith(' ') && !part.text.startsWith(' ')
-            ? ` ${part.text}`
-            : part.text;
+        segment = part.text;
       }
-      prevX = part.x + part.text.length * 4;
+      prevEndX = Math.max(prevEndX ?? 0, part.x + part.w);
     }
     if (segment.trim()) renderedLines.push(segment.trim());
   }
@@ -485,7 +547,10 @@ async function extractPdfPageText(
     : renderedLines.join('\n');
 }
 
-async function extractPdfTextFromBytes(bytes: Uint8Array, maxPages = 20): Promise<string> {
+async function extractPdfTextWithStats(
+  bytes: Uint8Array,
+  maxPages = 24
+): Promise<{ text: string; numPages: number; nonEmptyPages: number }> {
   const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(bytes) });
   try {
     const doc = await loadingTask.promise;
@@ -506,10 +571,20 @@ async function extractPdfTextFromBytes(bytes: Uint8Array, maxPages = 20): Promis
       });
     }
 
-    return pageTexts.filter(Boolean).join('\n\n');
+    const nonEmptyPages = pageTexts.filter((p) => p.replace(/^\[Trang\s+\d+\/\d+\]\s*/i, '').trim().length >= 30).length;
+    return {
+      text: pageTexts.filter(Boolean).join('\n\n'),
+      numPages: doc.numPages,
+      nonEmptyPages,
+    };
   } finally {
     void loadingTask.destroy();
   }
+}
+
+async function extractPdfTextFromBytes(bytes: Uint8Array, maxPages = 20): Promise<string> {
+  const { text } = await extractPdfTextWithStats(bytes, maxPages);
+  return text;
 }
 
 export async function extractReadablePdfTextIfAny(
@@ -517,8 +592,12 @@ export async function extractReadablePdfTextIfAny(
   maxPages = 24
 ): Promise<string> {
   try {
-    const text = await extractPdfTextFromBytes(bytes, maxPages);
-    return isReadableExtractedText(text) ? text.trim() : '';
+    const { text, numPages, nonEmptyPages } = await extractPdfTextWithStats(bytes, maxPages);
+    const checkedPages = Math.min(numPages, maxPages);
+    if (checkedPages >= 2 && nonEmptyPages < Math.ceil(checkedPages * 0.5)) {
+      return '';
+    }
+    return isReadableExtractedText(text, checkedPages) ? text.trim() : '';
   } catch {
     return '';
   }
@@ -691,7 +770,7 @@ export async function parseXlsxSheetsFromBytes(
   return sheets;
 }
 
-function extractLegacyDocText(bytes: Uint8Array): string {
+export function extractLegacyDocText(bytes: Uint8Array): string {
   const utf16 = new TextDecoder('utf-16le', { fatal: false }).decode(bytes);
   const utf16Matches = utf16.match(/[0-9A-Za-zÀ-ỹà-ỹ.,:;!?/()\-–—\s]{6,}/g) || [];
   const utf16Text = utf16Matches

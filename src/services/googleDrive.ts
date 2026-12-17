@@ -19,15 +19,20 @@ import {
   PARTY_ADVISORY_UNIT_NAMES,
   PARTY_ORG_NAMES,
   boDau,
+  coerceTaskText,
   diffDaysISO,
+  ensureUniqueTaskCodes,
+  generateNextTaskCode,
   hopLeISO,
   isoHomNay,
+  khoaVB,
   ngayVN,
   p2,
   tachDV,
   tinhTrang,
 } from '../utils/missionHelpers';
 import {
+  extractLegacyDocText,
   extractMetadataFromVietnameseText,
   extractReadablePdfTextIfAny,
 } from '../utils/assignmentDocParser';
@@ -41,26 +46,7 @@ export const DEFAULT_PARTY_DRIVE_FOLDER_ID = '1HWr8qSxxRLW1f9H26xJL7dX0FCeLWAHo'
 
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
-export const DRIVE_VIDEO_FOLDER_NAME = 'Video tải lên';
-
-export interface DriveVideoFolderInfo {
-  folderId: string;
-  folderName: string;
-  folderUrl: string;
-  rootFolderId: string;
-}
-
-export interface DriveUploadedVideoFile {
-  fileId: string;
-  name: string;
-  mimeType: string;
-  size: number;
-  webViewLink: string;
-  createdTime?: string;
-  modifiedTime?: string;
-  folderId: string;
-  folderUrl: string;
-}
+const DRIVE_VIDEO_FOLDER_NAME = 'Video tải lên';
 
 interface RawDriveFile {
   id: string;
@@ -91,10 +77,18 @@ export interface DriveDocumentAnalysisResult {
   extractedDeadline: string;
   extractedDeadlineRaw: string;
   documentRole: 'evidence' | 'assignment' | 'unknown';
+  docTitle?: string;
   summary: string;
   keyResults?: string;
   confidence: 'high' | 'medium' | 'low';
   analyzedAt: string;
+}
+
+export interface DriveTaskAnalysisContext {
+  code?: string;
+  content?: string;
+  unit?: string;
+  doc?: string;
 }
 
 export function analysisCacheKey(fileId: string, modifiedTime?: string): string {
@@ -105,6 +99,7 @@ const GOOGLE_DOC_MIME = 'application/vnd.google-apps.document';
 const GOOGLE_SLIDE_MIME = 'application/vnd.google-apps.presentation';
 const GOOGLE_SHEET_MIME = 'application/vnd.google-apps.spreadsheet';
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const DOC_MIME = 'application/msword';
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const DIRECT_ANALYZABLE_MIMES = new Set([
   'application/pdf',
@@ -116,16 +111,42 @@ const DIRECT_ANALYZABLE_MIMES = new Set([
   'text/csv',
   'text/html',
   DOCX_MIME,
+  DOC_MIME,
   XLSX_MIME,
 ]);
 
-export function isDriveFileAnalyzable(mimeType?: string): boolean {
+function resolveEffectiveDriveMime(mimeType?: string, fileName?: string): string {
   const m = String(mimeType || '').toLowerCase();
-  return (
+  if (
     m === GOOGLE_DOC_MIME ||
     m === GOOGLE_SLIDE_MIME ||
     m === GOOGLE_SHEET_MIME ||
     DIRECT_ANALYZABLE_MIMES.has(m)
+  ) {
+    return m;
+  }
+  const ext = String(fileName || '').split('.').pop()?.toLowerCase() || '';
+  if (ext === 'pdf') return 'application/pdf';
+  if (ext === 'docx') return DOCX_MIME;
+  if (ext === 'doc') return DOC_MIME;
+  if (ext === 'xlsx') return XLSX_MIME;
+  if (ext === 'png') return 'image/png';
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'txt') return 'text/plain';
+  if (ext === 'csv') return 'text/csv';
+  if (ext === 'html' || ext === 'htm') return 'text/html';
+  return m;
+}
+
+export function isDriveFileAnalyzable(mimeType?: string, fileName?: string): boolean {
+  const resolved = resolveEffectiveDriveMime(mimeType, fileName);
+  return (
+    resolved === GOOGLE_DOC_MIME ||
+    resolved === GOOGLE_SLIDE_MIME ||
+    resolved === GOOGLE_SHEET_MIME ||
+    DIRECT_ANALYZABLE_MIMES.has(resolved)
   );
 }
 
@@ -147,37 +168,85 @@ export async function analyzeDriveFileWithAI(options: {
   fileName: string;
   mimeType: string;
   knownCodes?: string[];
+  taskContext?: DriveTaskAnalysisContext;
 }): Promise<DriveDocumentAnalysisResult> {
-  const { accessToken, adminToken, fileId, fileName, mimeType, knownCodes = [] } = options;
-  const normalizedMime = String(mimeType || '').toLowerCase();
+  const {
+    accessToken,
+    adminToken,
+    fileId,
+    fileName,
+    mimeType,
+    knownCodes = [],
+    taskContext,
+  } = options;
+  const normalizedMime = resolveEffectiveDriveMime(mimeType, fileName);
 
-  let downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
-    fileId
-  )}?alt=media&supportsAllDrives=true`;
+  const fetchDriveExportOrMedia = async (
+    url: string
+  ): Promise<Response> => {
+    const res = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+    if (res.status === 401) {
+      throw new DriveAuthExpiredError();
+    }
+    return res;
+  };
+
   let targetMime = normalizedMime;
+  let driveRes: Response;
 
-  if (normalizedMime === GOOGLE_DOC_MIME || normalizedMime === GOOGLE_SLIDE_MIME) {
+  if (normalizedMime === GOOGLE_DOC_MIME) {
+    // Prefer DOCX export to preserve tables, headers, footers, and clean Vietnamese Unicode
+    targetMime = DOCX_MIME;
+    driveRes = await fetchDriveExportOrMedia(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+        fileId
+      )}/export?mimeType=${encodeURIComponent(DOCX_MIME)}`
+    );
+    if (!driveRes.ok) {
+      targetMime = 'application/pdf';
+      driveRes = await fetchDriveExportOrMedia(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          fileId
+        )}/export?mimeType=${encodeURIComponent('application/pdf')}`
+      );
+    }
+  } else if (normalizedMime === GOOGLE_SLIDE_MIME) {
     targetMime = 'application/pdf';
-    downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
-      fileId
-    )}/export?mimeType=${encodeURIComponent(targetMime)}`;
+    driveRes = await fetchDriveExportOrMedia(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+        fileId
+      )}/export?mimeType=${encodeURIComponent(targetMime)}`
+    );
   } else if (normalizedMime === GOOGLE_SHEET_MIME) {
-    targetMime = 'text/csv';
-    downloadUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
-      fileId
-    )}/export?mimeType=${encodeURIComponent(targetMime)}`;
-  } else if (!DIRECT_ANALYZABLE_MIMES.has(normalizedMime)) {
+    // Prefer XLSX export to capture all worksheet tabs instead of only the first CSV tab
+    targetMime = XLSX_MIME;
+    driveRes = await fetchDriveExportOrMedia(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+        fileId
+      )}/export?mimeType=${encodeURIComponent(XLSX_MIME)}`
+    );
+    if (!driveRes.ok) {
+      targetMime = 'text/csv';
+      driveRes = await fetchDriveExportOrMedia(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          fileId
+        )}/export?mimeType=${encodeURIComponent('text/csv')}`
+      );
+    }
+  } else if (DIRECT_ANALYZABLE_MIMES.has(normalizedMime)) {
+    driveRes = await fetchDriveExportOrMedia(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+        fileId
+      )}?alt=media&supportsAllDrives=true`
+    );
+  } else {
     throw new Error(`Định dạng tệp "${fileName}" chưa hỗ trợ phân tích nội dung.`);
   }
 
-  const driveRes = await fetch(downloadUrl, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  });
-  if (driveRes.status === 401) {
-    throw new DriveAuthExpiredError();
-  }
   if (!driveRes.ok) {
     let detail = '';
     try {
@@ -196,8 +265,9 @@ export async function analyzeDriveFileWithAI(options: {
     payload = {
       fileName,
       mimeType: targetMime,
-      textContent: textContent.slice(0, 60000),
+      textContent: textContent.slice(0, 76000),
       knownCodes: knownCodes.slice(0, 120),
+      ...(taskContext ? { taskContext } : {}),
     };
   } else {
     const buf = await driveRes.arrayBuffer();
@@ -207,24 +277,43 @@ export async function analyzeDriveFileWithAI(options: {
     if (buf.byteLength > maxBytes) {
       throw new Error(`Tệp "${fileName}" vượt quá giới hạn 15MB để phân tích nội dung.`);
     }
-    const pdfText =
-      targetMime === 'application/pdf'
-        ? await extractReadablePdfTextIfAny(new Uint8Array(buf), 24)
-        : '';
-    if (pdfText) {
+    if (targetMime === DOC_MIME) {
+      const legacyText = extractLegacyDocText(new Uint8Array(buf)).trim();
+      if (legacyText.length < 30) {
+        throw new Error(
+          `Không trích xuất được nội dung chữ từ tệp Word cũ (.doc) "${fileName}".`
+        );
+      }
+      targetMime = 'text/plain';
       payload = {
         fileName,
-        mimeType: targetMime,
-        textContent: pdfText.slice(0, 60000),
+        mimeType: 'text/plain',
+        textContent: legacyText.slice(0, 76000),
         knownCodes: knownCodes.slice(0, 120),
+        ...(taskContext ? { taskContext } : {}),
       };
     } else {
-      payload = {
-        fileName,
-        mimeType: targetMime,
-        base64Data: arrayBufferToBase64(buf),
-        knownCodes: knownCodes.slice(0, 120),
-      };
+      const pdfText =
+        targetMime === 'application/pdf'
+          ? await extractReadablePdfTextIfAny(new Uint8Array(buf), 30)
+          : '';
+      if (pdfText) {
+        payload = {
+          fileName,
+          mimeType: targetMime,
+          textContent: pdfText.slice(0, 76000),
+          knownCodes: knownCodes.slice(0, 120),
+          ...(taskContext ? { taskContext } : {}),
+        };
+      } else {
+        payload = {
+          fileName,
+          mimeType: targetMime,
+          base64Data: arrayBufferToBase64(buf),
+          knownCodes: knownCodes.slice(0, 120),
+          ...(taskContext ? { taskContext } : {}),
+        };
+      }
     }
   }
 
@@ -269,6 +358,7 @@ export async function analyzeDriveFileWithAI(options: {
       extractedDeadline: localInfo.extractedDeadline,
       extractedDeadlineRaw: localInfo.extractedDeadline ? ngayVN(localInfo.extractedDeadline) : '',
       documentRole: 'evidence',
+      docTitle: localInfo.docTitle,
       summary: localInfo.summary,
       keyResults: localInfo.keyResults,
       confidence: localInfo.docSymbol || localInfo.keyResults ? 'medium' : 'low',
@@ -322,6 +412,7 @@ export async function analyzeDriveFileWithAI(options: {
     extractedDeadline: data.extractedDeadline || '',
     extractedDeadlineRaw: data.extractedDeadlineRaw || '',
     documentRole: data.documentRole || 'unknown',
+    docTitle: data.docTitle || '',
     summary: data.summary || '',
     keyResults: data.keyResults || '',
     confidence: data.confidence || 'low',
@@ -1291,10 +1382,11 @@ export function applyDriveSync({
   analysisErrors = {},
 }: ApplyDriveSyncInput): ApplyDriveSyncOutput {
   const nowISO = new Date().toISOString();
-  const knownCodes = tasks.map((t) => t.ma).filter(Boolean);
+  const { tasks: uniqueInitialTasks } = ensureUniqueTaskCodes(tasks);
+  const knownCodes = uniqueInitialTasks.map((t) => t.ma).filter(Boolean);
 
   // Clone tasks safely for immutable update
-  const nextTasks: Task[] = tasks.map((t) => ({
+  const nextTasks: Task[] = uniqueInitialTasks.map((t) => ({
     ...t,
     lichSu: Array.isArray(t.lichSu) ? [...t.lichSu] : [],
     minhChung: Array.isArray(t.minhChung) ? [...t.minhChung] : [],
@@ -1341,35 +1433,54 @@ export function applyDriveSync({
     const webViewLink =
       raw.webViewLink || `https://drive.google.com/file/d/${encodeURIComponent(raw.id)}/view`;
 
-    // Find matching task(s): prefer task whose donVi/phoiHop matches unitName, else match by code
+    const matchesUnitForTask = (t: Task, unit: string) =>
+      Boolean(unit) &&
+      [...tachDV(t.donVi), ...tachDV(t.phoiHop)].some((o) => unitMatchesTaskOwner(o, unit));
+
+    // Find matching task(s): prioritize unit-specific match so each unit keeps its own task and unique code
     const normalizedCode = extractedCode ? normCode(extractedCode) : '';
+    const docKey = docSymbol ? khoaVB(docSymbol) : '';
     let matchedTask: Task | undefined;
 
     if (normalizedCode) {
       const codeMatches = nextTasks.filter((t) => normCode(t.ma) === normalizedCode);
       if (codeMatches.length > 0) {
-        matchedTask =
-          codeMatches.find(
-            (t) =>
-              unitName &&
-              [...tachDV(t.donVi), ...tachDV(t.phoiHop)].some((o) =>
-                unitMatchesTaskOwner(o, unitName)
-              )
-          ) || codeMatches[0];
-      } else if (autoCreateMissingTasks && unitName) {
+        if (unitName) {
+          matchedTask =
+            codeMatches.find((t) => matchesUnitForTask(t, unitName)) ||
+            (docKey
+              ? nextTasks.find((t) => khoaVB(t.vanBan) === docKey && matchesUnitForTask(t, unitName))
+              : undefined) ||
+            codeMatches.find(
+              (t) => tachDV(t.donVi).length === 0 && tachDV(t.phoiHop).length === 0
+            );
+        } else {
+          matchedTask = codeMatches[0];
+        }
+      } else if (docKey && unitName) {
+        matchedTask = nextTasks.find(
+          (t) => khoaVB(t.vanBan) === docKey && matchesUnitForTask(t, unitName)
+        );
+      }
+
+      if (!matchedTask && autoCreateMissingTasks && unitName) {
+        const assignedMa =
+          codeMatches.length > 0
+            ? generateNextTaskCode('Thường trực Đảng ủy', nextTasks)
+            : extractedCode;
         const newDeadline =
           analysis?.extractedDeadline && hopLeISO(analysis.extractedDeadline)
             ? analysis.extractedDeadline
             : undefined;
         const newTask: Task = {
-          id: `drive-${normalizedCode}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          ma: extractedCode,
+          id: `drive-${normCode(assignedMa)}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          ma: assignedMa,
           nguon: 'Thường trực Đảng ủy',
           vanBan: docSymbol || 'Minh chứng Google Drive',
           linhVuc: '',
           noiDung:
             analysis?.summary ||
-            `Nhiệm vụ ${extractedCode} (tự động ghi nhận từ minh chứng Google Drive: ${raw.name})`,
+            `Nhiệm vụ ${assignedMa} (tự động ghi nhận từ minh chứng Google Drive: ${raw.name})`,
           donVi: unitName,
           han: newDeadline,
           hanGoc: newDeadline ? ngayVN(newDeadline) : undefined,
@@ -1387,6 +1498,16 @@ export function applyDriveSync({
         matchedTask = newTask;
         createdTaskCount++;
       }
+    } else if (docKey && unitName) {
+      matchedTask = nextTasks.find(
+        (t) => khoaVB(t.vanBan) === docKey && matchesUnitForTask(t, unitName)
+      );
+    }
+
+    if (!matchedTask) {
+      matchedTask = nextTasks.find(
+        (t) => Array.isArray(t.minhChung) && t.minhChung.some((m) => m.fileId === raw.id)
+      );
     }
 
     if (matchedTask) {
@@ -1406,6 +1527,7 @@ export function applyDriveSync({
         dateSource,
         docDateRaw: analysis?.docDateRaw || undefined,
         extractedDeadline: analysis?.extractedDeadline || undefined,
+        docTitle: analysis?.docTitle || undefined,
         aiSummary: analysis?.summary || undefined,
         keyResults: analysis?.keyResults || undefined,
         documentRole: analysis?.documentRole || undefined,
@@ -1422,8 +1544,14 @@ export function applyDriveSync({
       const analysisUpdatedDate = Boolean(
         analysis?.docDate && prevEvidence?.docDate !== analysis.docDate
       );
-      const analysisUpdatedMetrics = Boolean(
-        analysis?.keyResults && prevEvidence?.keyResults !== analysis.keyResults
+      const analysisUpdatedContent = Boolean(
+        analysis &&
+          (prevEvidence?.docDate !== analysis.docDate ||
+            prevEvidence?.docSymbol !== analysis.docSymbol ||
+            prevEvidence?.keyResults !== analysis.keyResults ||
+            prevEvidence?.aiSummary !== analysis.summary ||
+            prevEvidence?.docTitle !== analysis.docTitle ||
+            prevEvidence?.analyzedAt !== analysis.analyzedAt)
       );
 
       if (existingIdx === -1) {
@@ -1455,31 +1583,59 @@ export function applyDriveSync({
       }
 
       const prevStatus = matchedTask.trangThai || 'Đang thực hiện';
+      const labelUnit = unitName || folderName;
+      const dateNote = docDate ? ngayVN(docDate) : '';
+      const deadlineEval =
+        matchedTask.han && hopLeISO(matchedTask.han) && docDate && hopLeISO(docDate)
+          ? docDate > matchedTask.han
+            ? ` · Trễ hạn ${Math.max(1, diffDaysISO(docDate, matchedTask.han))} ngày`
+            : ' · Đúng hạn'
+          : '';
+      const sourceTag = dateSource === 'document' ? 'ngày ban hành VB' : '';
+      const metaParts: string[] = [];
+      if (docSymbol) metaParts.push(`Số ${docSymbol}`);
+      if (dateNote) {
+        metaParts.push(`${sourceTag ? `${sourceTag}: ` : ''}${dateNote}${deadlineEval}`);
+      }
+      const summaryHeader = `[Minh chứng Drive · ${labelUnit}] ${raw.name}${
+        metaParts.length > 0 ? ` (${metaParts.join(', ')})` : ''
+      }`;
+      const cleanSummary = (analysis?.summary || '').trim();
+      const cleanKeyResults = (analysis?.keyResults || '').trim();
+      const bodyParts: string[] = [];
+      if (
+        cleanSummary &&
+        (!cleanKeyResults || !cleanKeyResults.includes(cleanSummary.slice(0, 40)))
+      ) {
+        bodyParts.push(cleanSummary);
+      }
+      if (cleanKeyResults) {
+        bodyParts.push(cleanKeyResults);
+      }
+      const metricsNote = bodyParts.join('\n').trim();
+      const summaryLine = metricsNote ? `${summaryHeader}\n${metricsNote}` : summaryHeader;
+
+      const currentResult = String(matchedTask.ketQua || '').trim();
+      const hasBareBlockWithoutMetrics = Boolean(
+        metricsNote &&
+          currentResult.split('\n').some((line, idx, arr) => {
+            if (!line.startsWith('[Minh chứng Drive') || !line.includes(raw.name)) return false;
+            const nextLine = arr[idx + 1];
+            return !nextLine || nextLine.startsWith('[Minh chứng');
+          })
+      );
+
       if (
         isNewOrModified ||
         prevStatus !== 'Đã hoàn thành' ||
         analysisUpdatedDate ||
-        analysisUpdatedMetrics
+        analysisUpdatedContent ||
+        hasBareBlockWithoutMetrics
       ) {
-        const labelUnit = unitName || folderName;
-        const dateNote = docDate ? ngayVN(docDate) : '';
-        const deadlineEval =
-          matchedTask.han && hopLeISO(matchedTask.han) && docDate && hopLeISO(docDate)
-            ? docDate > matchedTask.han
-              ? ` · Trễ hạn ${Math.max(1, diffDaysISO(docDate, matchedTask.han))} ngày`
-              : ' · Đúng hạn'
-            : '';
-        const sourceTag = dateSource === 'document' ? 'ngày ban hành VB' : '';
-        const metricsNote = analysis?.keyResults || analysis?.summary || '';
-        const summaryHeader = `[Minh chứng Drive · ${labelUnit}] ${raw.name}${
-          dateNote ? ` (${sourceTag ? `${sourceTag}: ` : ''}${dateNote}${deadlineEval})` : ''
-        }`;
-        const summaryLine = metricsNote ? `${summaryHeader}\n${metricsNote}` : summaryHeader;
-
-        const currentResult = String(matchedTask.ketQua || '').trim();
         if (!currentResult.includes(raw.name)) {
           matchedTask.ketQua = currentResult ? `${currentResult}\n${summaryLine}` : summaryLine;
-        } else if (analysisUpdatedDate || analysisUpdatedMetrics) {
+          updatedTaskIds.add(matchedTask.id);
+        } else if (analysisUpdatedDate || analysisUpdatedContent || hasBareBlockWithoutMetrics) {
           // Replace older summary block for the same file with newly detected date/metrics
           const lines = currentResult.split('\n');
           const nextLines: string[] = [];
@@ -1499,7 +1655,11 @@ export function applyDriveSync({
             }
             nextLines.push(line);
           }
-          matchedTask.ketQua = nextLines.join('\n').trim();
+          const updatedResultText = nextLines.join('\n').trim();
+          if (updatedResultText !== currentResult) {
+            matchedTask.ketQua = updatedResultText;
+            updatedTaskIds.add(matchedTask.id);
+          }
         }
 
         const history = matchedTask.lichSu || [];
@@ -1545,6 +1705,7 @@ export function applyDriveSync({
         dateSource,
         docDateRaw: analysis?.docDateRaw || undefined,
         extractedDeadline: analysis?.extractedDeadline || undefined,
+        docTitle: analysis?.docTitle || undefined,
         aiSummary: analysis?.summary || undefined,
         keyResults: analysis?.keyResults || undefined,
         documentRole: analysis?.documentRole || undefined,
@@ -1573,6 +1734,7 @@ export function applyDriveSync({
       dateSource,
       docDateRaw: analysis?.docDateRaw || undefined,
       extractedDeadline: analysis?.extractedDeadline || undefined,
+      docTitle: analysis?.docTitle || undefined,
       aiSummary: analysis?.summary || undefined,
       keyResults: analysis?.keyResults || undefined,
       documentRole: analysis?.documentRole || undefined,
@@ -1732,20 +1894,66 @@ export function computeLiveCommuneDataset(
 
   const todayISO = isoHomNay();
   const nv: Record<string, [string, string]> = { ...(baseData.nv || {}) };
+  const unitNv: Record<string, Record<string, [string, string]>> = {};
   const ds: Record<string, CommuneTaskDetail> = {};
 
   for (const t of tasks) {
     const taskKey = (t.ma || '').trim() || t.id;
-    if (taskKey) {
+    if (taskKey && !nv[taskKey]) {
       nv[taskKey] = [t.noiDung || taskKey, t.han || ''];
     }
   }
 
   const computedRows: CommuneRow[] = baseData.rows.map((baseRow) => {
-    const unitTasks = tasks.filter((t) => {
+    const rawUnitTasks = tasks.filter((t) => {
       const owners = [...tachDV(t.donVi), ...tachDV(t.phoiHop)];
       return owners.some((o) => unitMatchesTaskOwner(o, baseRow.xa));
     });
+
+    // Deduplicate identical tasks for the same unit (same doc/code + same normalized content)
+    const dedupedUnitMap = new Map<string, Task>();
+    for (const t of rawUnitTasks) {
+      const docOrCodeKey =
+        khoaVB(coerceTaskText(t.vanBan)) ||
+        coerceTaskText(t.ma).trim().toUpperCase() ||
+        t.id;
+      const normContent = coerceTaskText(t.noiDung)
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+      const dedupKey = `${docOrCodeKey}::${normContent}`;
+      const existing = dedupedUnitMap.get(dedupKey);
+      if (!existing) {
+        dedupedUnitMap.set(dedupKey, t);
+      } else {
+        // Prefer the more complete/updated record and merge Drive evidences
+        const mergedMcMap = new Map<string, DriveEvidenceItem>();
+        for (const mc of existing.minhChung || []) {
+          if (mc?.fileId) mergedMcMap.set(mc.fileId, mc);
+        }
+        for (const mc of t.minhChung || []) {
+          if (mc?.fileId && !mergedMcMap.has(mc.fileId)) mergedMcMap.set(mc.fileId, mc);
+        }
+        const existingDone = existing.trangThai === 'Đã hoàn thành' ? 1 : 0;
+        const nextDone = t.trangThai === 'Đã hoàn thành' ? 1 : 0;
+        const pickNew =
+          nextDone > existingDone ||
+          (nextDone === existingDone &&
+            Number(t.tienDo ?? 0) > Number(existing.tienDo ?? 0)) ||
+          (nextDone === existingDone &&
+            Number(t.tienDo ?? 0) === Number(existing.tienDo ?? 0) &&
+            String(t.capNhat || '') > String(existing.capNhat || ''));
+        const chosen = pickNew ? t : existing;
+        const fallback = pickNew ? existing : t;
+        dedupedUnitMap.set(dedupKey, {
+          ...chosen,
+          vbGiaoFile: chosen.vbGiaoFile || fallback.vbGiaoFile,
+          minhChungFile: chosen.minhChungFile || fallback.minhChungFile,
+          minhChung: [...mergedMcMap.values()],
+        });
+      }
+    }
+    const unitTasks = [...dedupedUnitMap.values()];
 
     if (!unitTasks.length) {
       const baseDetail = (baseData.ds || {})[baseRow.xa];
@@ -1756,11 +1964,22 @@ export function computeLiveCommuneDataset(
         qh: Array.isArray(baseDetail?.qh) ? baseDetail.qh : [],
         tn: baseDetail?.tn,
         qn: baseDetail?.qn,
+        codes: baseDetail?.codes,
       };
       return baseRow;
     }
 
-    const detail: CommuneTaskDetail = { ht: [], tre: [], dth: [], qh: [], tn: {}, qn: {} };
+    const detail: CommuneTaskDetail = {
+      ht: [],
+      tre: [],
+      dth: [],
+      qh: [],
+      tn: {},
+      qn: {},
+      codes: {},
+    };
+    const unitTaskMap: Record<string, [string, string]> = {};
+    const usedEntryKeys = new Set<string>();
     let ht = 0;
     let ht_tre = 0;
     let dth = 0;
@@ -1772,6 +1991,14 @@ export function computeLiveCommuneDataset(
 
     for (const t of unitTasks) {
       const ma = (t.ma || '').trim() || t.id;
+      let entryKey = ma;
+      if (usedEntryKeys.has(entryKey)) {
+        entryKey = `${ma}__${t.id}`;
+      }
+      usedEntryKeys.add(entryKey);
+      unitTaskMap[entryKey] = [t.noiDung || ma, t.han || ''];
+      if (detail.codes) detail.codes[entryKey] = ma;
+
       const st = tinhTrang(t);
       const unitEvidences = (t.minhChung || []).filter(
         (m) => !m.unitName || unitNamesMatch(m.unitName, baseRow.xa)
@@ -1804,25 +2031,27 @@ export function computeLiveCommuneDataset(
           const daysLate = Math.max(1, diffDaysISO(latestEvDate, t.han));
           ht_tre++;
           tre_ngay += daysLate;
-          detail.tre.push(ma);
-          if (detail.tn) detail.tn[ma] = daysLate;
+          detail.tre.push(entryKey);
+          if (detail.tn) detail.tn[entryKey] = daysLate;
           latePenaltyTasks += 2 + daysLate / 10;
         } else {
           ht++;
-          detail.ht.push(ma);
+          detail.ht.push(entryKey);
         }
       } else if (st.k === 'quahan') {
         const daysOver = t.han && hopLeISO(t.han) ? Math.max(1, diffDaysISO(todayISO, t.han)) : 1;
         qh++;
         qh_ngay += daysOver;
-        detail.qh.push(ma);
-        if (detail.qn) detail.qn[ma] = daysOver;
+        detail.qh.push(entryKey);
+        if (detail.qn) detail.qn[entryKey] = daysOver;
         overduePenaltyTasks += 3 + daysOver / 10;
       } else {
         dth++;
-        detail.dth.push(ma);
+        detail.dth.push(entryKey);
       }
     }
+
+    unitNv[baseRow.xa] = unitTaskMap;
 
     const giao = unitTasks.length;
     const totalDone = ht + ht_tre;
@@ -1891,349 +2120,8 @@ export function computeLiveCommuneDataset(
     moc: `${p2(new Date().getDate())}/${p2(new Date().getMonth() + 1)}/${new Date().getFullYear()}`,
     rows: ranked,
     nv,
+    unitNv,
     ds,
-  };
-}
-
-function buildDriveVideoFileName(title: string, originalFileName: string): string {
-  const extMatch = /(\.[a-zA-Z0-9]{2,5})$/.exec(originalFileName || '');
-  const ext = extMatch ? extMatch[1].toLowerCase() : '.mp4';
-  const cleanTitle = String(title || '')
-    .replace(/[\\/:*?"<>|\x00-\x1f]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const base =
-    cleanTitle ||
-    String(originalFileName || 'video')
-      .replace(/\.[^.]+$/, '')
-      .replace(/[\\/:*?"<>|\x00-\x1f]/g, ' ')
-      .trim() ||
-    `Video_${Date.now()}`;
-  const trimmedBase = base.slice(0, 140);
-  if (trimmedBase.toLowerCase().endsWith(ext)) {
-    return trimmedBase;
-  }
-  return `${trimmedBase}${ext}`;
-}
-
-export async function ensureDriveVideoFolder(
-  accessToken: string,
-  rootFolderUrlOrId: string = DEFAULT_DRIVE_FOLDER_URL
-): Promise<DriveVideoFolderInfo> {
-  const rootId = extractDriveFolderId(rootFolderUrlOrId, DEFAULT_DRIVE_FOLDER_ID);
-  const rootFolder = await resolveTargetFolder(accessToken, rootId);
-  const children = await listFolderChildren(accessToken, rootFolder.id);
-  const targetNorm = normUnitText(DRIVE_VIDEO_FOLDER_NAME);
-
-  const existing = children.find(
-    (item) =>
-      item.mimeType === FOLDER_MIME &&
-      normUnitText(item.name) === targetNorm
-  );
-  if (existing) {
-    return {
-      folderId: existing.id,
-      folderName: existing.name || DRIVE_VIDEO_FOLDER_NAME,
-      folderUrl: existing.webViewLink || buildDriveFolderUrl(existing.id),
-      rootFolderId: rootFolder.id,
-    };
-  }
-
-  const createRes = await fetch(
-    'https://www.googleapis.com/drive/v3/files?fields=id,name,webViewLink&supportsAllDrives=true',
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-      },
-      body: JSON.stringify({
-        name: DRIVE_VIDEO_FOLDER_NAME,
-        mimeType: FOLDER_MIME,
-        parents: [rootFolder.id],
-      }),
-    }
-  );
-
-  if (createRes.status === 401) {
-    throw new DriveAuthExpiredError();
-  }
-  if (!createRes.ok) {
-    let detail = '';
-    try {
-      const errJson = (await createRes.json()) as { error?: { message?: string } };
-      detail = errJson?.error?.message || '';
-    } catch {
-      // ignore
-    }
-    if (
-      createRes.status === 403 &&
-      /insufficient|permission|scope/i.test(detail)
-    ) {
-      throw new DriveAuthExpiredError(
-        'Phiên Google Drive hiện tại chưa có quyền tạo thư mục lưu video. Vui lòng bấm "Kết nối Google Drive" để cấp quyền lưu tệp.'
-      );
-    }
-    throw new Error(
-      detail || `Không thể tạo thư mục "${DRIVE_VIDEO_FOLDER_NAME}" trên Google Drive (${createRes.status}).`
-    );
-  }
-
-  const created = (await createRes.json()) as {
-    id: string;
-    name?: string;
-    webViewLink?: string;
-  };
-  return {
-    folderId: created.id,
-    folderName: created.name || DRIVE_VIDEO_FOLDER_NAME,
-    folderUrl: created.webViewLink || buildDriveFolderUrl(created.id),
-    rootFolderId: rootFolder.id,
-  };
-}
-
-export async function listDriveVideosInFolder(
-  accessToken: string,
-  videoFolderId: string
-): Promise<DriveUploadedVideoFile[]> {
-  const folderUrl = buildDriveFolderUrl(videoFolderId);
-  const all: DriveUploadedVideoFile[] = [];
-  let pageToken = '';
-  const fields =
-    'nextPageToken,files(id,name,mimeType,size,webViewLink,createdTime,modifiedTime)';
-
-  do {
-    const params = new URLSearchParams({
-      q: `'${videoFolderId}' in parents and trashed = false and mimeType != '${FOLDER_MIME}'`,
-      fields,
-      pageSize: '200',
-      supportsAllDrives: 'true',
-      includeItemsFromAllDrives: 'true',
-      orderBy: 'createdTime desc',
-    });
-    if (pageToken) params.set('pageToken', pageToken);
-    const data = await driveFetch<{
-      nextPageToken?: string;
-      files?: Array<{
-        id: string;
-        name: string;
-        mimeType?: string;
-        size?: string;
-        webViewLink?: string;
-        createdTime?: string;
-        modifiedTime?: string;
-      }>;
-    }>(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, accessToken);
-
-    for (const f of data.files || []) {
-      const mime = String(f.mimeType || '').toLowerCase();
-      const lowerName = String(f.name || '').toLowerCase();
-      const looksLikeVideo =
-        mime.startsWith('video/') ||
-        /\.(mp4|m4v|webm|mov|ogg|ogv)$/i.test(lowerName);
-      if (!looksLikeVideo) continue;
-      all.push({
-        fileId: f.id,
-        name: f.name,
-        mimeType: f.mimeType || 'video/mp4',
-        size: Number(f.size || 0),
-        webViewLink:
-          f.webViewLink || `https://drive.google.com/file/d/${encodeURIComponent(f.id)}/view`,
-        createdTime: f.createdTime,
-        modifiedTime: f.modifiedTime,
-        folderId: videoFolderId,
-        folderUrl,
-      });
-    }
-    pageToken = data.nextPageToken || '';
-  } while (pageToken);
-
-  return all;
-}
-
-function uploadDriveResumableChunk(
-  uploadUrl: string,
-  chunkBlob: Blob,
-  start: number,
-  endExclusive: number,
-  totalSize: number,
-  mimeType: string,
-  onProgress?: (percent: number) => void
-): Promise<{ done: boolean; file?: { id: string; name: string; mimeType?: string; size?: string; webViewLink?: string; createdTime?: string; modifiedTime?: string } }> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('PUT', uploadUrl, true);
-    xhr.setRequestHeader('Content-Type', mimeType || 'video/mp4');
-    xhr.setRequestHeader(
-      'Content-Range',
-      `bytes ${start}-${endExclusive - 1}/${totalSize}`
-    );
-
-    xhr.upload.onprogress = (evt) => {
-      if (evt.lengthComputable && totalSize > 0) {
-        const uploaded = Math.min(totalSize, start + evt.loaded);
-        const pct = Math.min(99, Math.round((uploaded / totalSize) * 100));
-        onProgress?.(pct);
-      }
-    };
-
-    xhr.onload = () => {
-      if (xhr.status === 308) {
-        resolve({ done: false });
-        return;
-      }
-      if (xhr.status === 200 || xhr.status === 201) {
-        try {
-          const parsed = JSON.parse(xhr.responseText || '{}') as {
-            id: string;
-            name: string;
-            mimeType?: string;
-            size?: string;
-            webViewLink?: string;
-            createdTime?: string;
-            modifiedTime?: string;
-          };
-          resolve({ done: true, file: parsed });
-          return;
-        } catch {
-          reject(new Error('Không đọc được thông tin tệp sau khi lưu lên Google Drive.'));
-          return;
-        }
-      }
-      if (xhr.status === 401) {
-        reject(new DriveAuthExpiredError());
-        return;
-      }
-      reject(new Error(`Lỗi tải video lên Google Drive (mã ${xhr.status}).`));
-    };
-
-    xhr.onerror = () => {
-      reject(new Error('Kết nối tới Google Drive bị gián đoạn trong khi tải video lên.'));
-    };
-
-    xhr.send(chunkBlob);
-  });
-}
-
-export async function uploadVideoToAdminDrive(options: {
-  accessToken: string;
-  rootFolderUrl?: string;
-  file: File;
-  title: string;
-  onProgress?: (percent: number) => void;
-}): Promise<{ folder: DriveVideoFolderInfo; file: DriveUploadedVideoFile }> {
-  const {
-    accessToken,
-    rootFolderUrl = DEFAULT_DRIVE_FOLDER_URL,
-    file,
-    title,
-    onProgress,
-  } = options;
-
-  const folder = await ensureDriveVideoFolder(accessToken, rootFolderUrl);
-  const driveFileName = buildDriveVideoFileName(title, file.name);
-  const mimeType = file.type || 'video/mp4';
-
-  const initRes = await fetch(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,mimeType,size,webViewLink,createdTime,modifiedTime',
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Type': mimeType,
-        'X-Upload-Content-Length': String(file.size),
-      },
-      body: JSON.stringify({
-        name: driveFileName,
-        parents: [folder.folderId],
-      }),
-    }
-  );
-
-  if (initRes.status === 401) {
-    throw new DriveAuthExpiredError();
-  }
-  if (!initRes.ok) {
-    let detail = '';
-    try {
-      const errJson = (await initRes.json()) as { error?: { message?: string } };
-      detail = errJson?.error?.message || '';
-    } catch {
-      // ignore
-    }
-    if (
-      initRes.status === 403 &&
-      /insufficient|permission|scope/i.test(detail)
-    ) {
-      throw new DriveAuthExpiredError(
-        'Phiên Google Drive chưa có quyền tải video lên. Vui lòng kết nối lại Google Drive để cấp quyền.'
-      );
-    }
-    throw new Error(detail || `Không thể khởi tạo phiên lưu video lên Google Drive (${initRes.status}).`);
-  }
-
-  const uploadUrl = initRes.headers.get('location') || initRes.headers.get('Location');
-  if (!uploadUrl) {
-    throw new Error('Google Drive không trả về đường dẫn phiên tải lên.');
-  }
-
-  const chunkSize = 8 * 1024 * 1024; // 8 MiB (multiple of 256 KiB per Drive resumable spec)
-  let offset = 0;
-  let uploadedFileMeta:
-    | {
-        id: string;
-        name: string;
-        mimeType?: string;
-        size?: string;
-        webViewLink?: string;
-        createdTime?: string;
-        modifiedTime?: string;
-      }
-    | undefined;
-
-  while (offset < file.size) {
-    const end = Math.min(file.size, offset + chunkSize);
-    const chunk = file.slice(offset, end);
-    const res = await uploadDriveResumableChunk(
-      uploadUrl,
-      chunk,
-      offset,
-      end,
-      file.size,
-      mimeType,
-      onProgress
-    );
-    offset = end;
-    if (res.done && res.file) {
-      uploadedFileMeta = res.file;
-      break;
-    }
-    onProgress?.(Math.min(99, Math.round((offset / file.size) * 100)));
-  }
-
-  if (!uploadedFileMeta?.id) {
-    throw new Error('Chưa nhận được xác nhận tệp đã lưu từ Google Drive.');
-  }
-
-  onProgress?.(100);
-  const webViewLink =
-    uploadedFileMeta.webViewLink ||
-    `https://drive.google.com/file/d/${encodeURIComponent(uploadedFileMeta.id)}/view`;
-
-  return {
-    folder,
-    file: {
-      fileId: uploadedFileMeta.id,
-      name: uploadedFileMeta.name || driveFileName,
-      mimeType: uploadedFileMeta.mimeType || mimeType,
-      size: Number(uploadedFileMeta.size || file.size),
-      webViewLink,
-      createdTime: uploadedFileMeta.createdTime,
-      modifiedTime: uploadedFileMeta.modifiedTime,
-      folderId: folder.folderId,
-      folderUrl: folder.folderUrl,
-    },
   };
 }
 

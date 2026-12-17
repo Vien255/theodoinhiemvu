@@ -16,6 +16,10 @@ interface AdminTabProps {
   currentUser: AdminAccount | null;
   unitNames: string[];
   partyUnitNames?: string[];
+  hasDriveToken?: boolean;
+  isConnectingDrive?: boolean;
+  isSyncingDrive?: boolean;
+  onConnectDrive?: () => Promise<void> | void;
   onGoogleLogin: () => Promise<void>;
   onPhoneAccess: (phone: string) => Promise<void>;
   onLogout: () => Promise<void> | void;
@@ -29,6 +33,10 @@ export function AdminTab({
   currentUser,
   unitNames,
   partyUnitNames = [],
+  hasDriveToken = false,
+  isConnectingDrive = false,
+  isSyncingDrive = false,
+  onConnectDrive,
   onGoogleLogin,
   onPhoneAccess,
   onLogout,
@@ -255,7 +263,8 @@ export function AdminTab({
               <b>Chỉ tiêu KT-XH</b> và <b>Nhật ký cập nhật</b> đã mở sẵn chế độ xem công khai cho
               những ai có địa chỉ liên kết — không cần nhập số điện thoại. Cán bộ được phân quyền{' '}
               <b>Nhập nhiệm vụ</b> hoặc <b>Quản trị viên</b> vui lòng đăng nhập bằng tài khoản
-              Gmail đã được cấp quyền bên dưới.
+              Gmail đã được cấp quyền bên dưới (tài khoản quản trị sẽ tự động đăng nhập và liên kết
+              Google Drive).
             </p>
 
             {authGateError && (
@@ -439,7 +448,46 @@ export function AdminTab({
           </div>
 
           {isAdmin && (
-            <div className="drive-stats-strip" style={{ marginTop: '14px' }}>
+            <>
+              <div
+                className="drive-connected-bar"
+                style={{
+                  marginTop: '12px',
+                  paddingTop: '12px',
+                  borderTop: '1px solid var(--line)',
+                }}
+              >
+                <div className="drive-user">
+                  <span
+                    className={`admin-role-tag ${hasDriveToken ? 'is-editor' : 'is-viewer'}`}
+                  >
+                    {isSyncingDrive
+                      ? 'Google Drive: Đang tự động đồng bộ…'
+                      : hasDriveToken
+                        ? 'Google Drive: Đã tự động đăng nhập & liên kết'
+                        : 'Google Drive: Chưa có phiên liên kết tạm thời'}
+                  </span>
+                  {!hasDriveToken ? (
+                    <span className="chuthich">
+                      Sau khi tải lại trang, nhấn kết nối lại để khôi phục phiên đọc Google Drive.
+                    </span>
+                  ) : null}
+                </div>
+                {!hasDriveToken && onConnectDrive ? (
+                  <div className="drive-actions">
+                    <button
+                      type="button"
+                      className="btn nho chinh"
+                      disabled={isConnectingDrive}
+                      onClick={() => void onConnectDrive()}
+                    >
+                      {isConnectingDrive ? 'Đang kết nối Drive…' : 'Kết nối lại Google Drive'}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="drive-stats-strip" style={{ marginTop: '14px' }}>
               <div>
                 <span className="chuthich">Tổng số tài khoản</span>
                 <b className="num">{accountStats.total}</b>
@@ -472,6 +520,7 @@ export function AdminTab({
                 </b>
               </div>
             </div>
+            </>
           )}
         </div>
       </div>

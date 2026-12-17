@@ -1,14 +1,19 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { parseDriveFolderOverride, unitNamesMatch } from '../services/googleDrive';
+import {
+  parseDriveFolderOverride,
+  unitMatchesTaskOwner,
+  unitNamesMatch,
+} from '../services/googleDrive';
 import type {
   CommuneDataset,
   CommuneRow,
+  DriveEvidenceItem,
   DriveFolderInfo,
   DriveScannedFile,
   Task,
   UnitDriveMapping,
 } from '../types/mission';
-import { boDau, gioVN, ngayVN } from '../utils/missionHelpers';
+import { boDau, gioVN, ngayVN, tachDV } from '../utils/missionHelpers';
 
 interface CommuneRankingTabProps {
   data: CommuneDataset | null;
@@ -267,43 +272,82 @@ export function CommuneRankingTab({
     );
   };
 
-  const evidenceByCode = useMemo(() => {
-    const map = new Map<string, { drive: NonNullable<Task['minhChung']>; localFile?: string }>();
+  const tasksByCode = useMemo(() => {
+    const map = new Map<string, Task[]>();
     for (const t of tasks) {
-      const drive = Array.isArray(t.minhChung) ? t.minhChung : [];
-      const localFile = t.minhChungFile?.name;
-      if (drive.length === 0 && !localFile) continue;
-      if (t.ma) {
-        map.set(t.ma.trim().toUpperCase(), { drive, localFile });
-      }
-      if (t.id) {
-        map.set(t.id.trim().toUpperCase(), { drive, localFile });
+      const keys = new Set<string>();
+      if (t.ma) keys.add(t.ma.trim().toUpperCase());
+      if (t.id) keys.add(t.id.trim().toUpperCase());
+      for (const k of keys) {
+        const arr = map.get(k);
+        if (arr) arr.push(t);
+        else map.set(k, [t]);
       }
     }
     return map;
   }, [tasks]);
 
+  const getEvidenceForUnitTask = (unitName: string, code: string) => {
+    const candidates = tasksByCode.get(String(code).trim().toUpperCase()) || [];
+    const unitMatchedTasks = candidates.filter((t) => {
+      const owners = [...tachDV(t.donVi), ...tachDV(t.phoiHop)];
+      return owners.some((o) => unitMatchesTaskOwner(o, unitName));
+    });
+    const sourceTasks = unitMatchedTasks.length > 0 ? unitMatchedTasks : candidates;
+    const driveMap = new Map<string, DriveEvidenceItem>();
+    const localFiles: string[] = [];
+    for (const t of sourceTasks) {
+      for (const mc of t.minhChung || []) {
+        if (!mc || !mc.fileId) continue;
+        if (mc.unitName && !unitNamesMatch(mc.unitName, unitName)) continue;
+        if (!driveMap.has(mc.fileId)) driveMap.set(mc.fileId, mc);
+      }
+      if (t.minhChungFile?.name && !localFiles.includes(t.minhChungFile.name)) {
+        localFiles.push(t.minhChungFile.name);
+      }
+    }
+    return { drive: [...driveMap.values()], localFiles };
+  };
+
   const renderTaskList = (
+    unitName: string,
     list: string[],
+    codes: Record<string, string> | undefined,
     start: number,
     badge?: (m: string) => { cls: string; label: string },
     liClass?: string
   ) => {
     if (!list.length || !data) return null;
+    const seenItems = new Set<string>();
+    const dedupedList: string[] = [];
+    for (const m of list) {
+      const n = data.unitNv?.[unitName]?.[m] || (data.nv || {})[m] || ['', ''];
+      const displayMa = (codes?.[m] || m).trim().toUpperCase();
+      const descNorm = String(n[0] || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+      const sig = descNorm ? `${displayMa}::${descNorm}` : m;
+      if (seenItems.has(sig)) continue;
+      seenItems.add(sig);
+      dedupedList.push(m);
+    }
+
     return (
       <ol start={start}>
-        {list.map((m, idx) => {
-          const n = (data.nv || {})[m] || ['', ''];
+        {dedupedList.map((m, idx) => {
+          const n = data.unitNv?.[unitName]?.[m] || (data.nv || {})[m] || ['', ''];
+          const displayMa = codes?.[m] || m;
           const b = badge ? badge(m) : null;
-          const evInfo = evidenceByCode.get(String(m).trim().toUpperCase());
-          const evs = evInfo?.drive || [];
-          const localFile = evInfo?.localFile;
+          const evInfo = getEvidenceForUnitTask(unitName, displayMa);
+          const evs = evInfo.drive;
+          const localFileText = evInfo.localFiles.join(', ');
           return (
             <li key={`${m}-${idx}`} className={liClass}>
               {b ? <span className={`xh-nhan ${b.cls}`}>{b.label}</span> : null}
-              <span className="ma">{m}</span>: {n[0] || 'Chưa có mô tả'}
+              <span className="ma">{displayMa}</span>: {n[0] || 'Chưa có mô tả'}
               {n[1] ? <span className="ghi"> (hạn {NGAY(n[1])})</span> : null}
-              {evs.length > 0 || localFile ? (
+              {evs.length > 0 || localFileText ? (
                 <span className="ghi">
                   {' '}
                   · Minh chứng:{' '}
@@ -320,7 +364,7 @@ export function CommuneRankingTab({
                       </a>
                     </Fragment>
                   ))}
-                  {localFile ? `${evs.length > 0 ? ', ' : ''}${localFile}` : ''}
+                  {localFileText ? `${evs.length > 0 ? ', ' : ''}${localFileText}` : ''}
                 </span>
               ) : null}
             </li>
@@ -333,13 +377,16 @@ export function CommuneRankingTab({
   const renderDetail = (r: CommuneRow) => {
     if (!data) return null;
     const rawD = (data.ds || {})[r.xa];
+    const dedupeKeys = (arr: unknown) =>
+      Array.isArray(arr) ? [...new Set(arr.filter((x): x is string => typeof x === 'string'))] : [];
     const d = {
-      ht: Array.isArray(rawD?.ht) ? rawD.ht : [],
-      tre: Array.isArray(rawD?.tre) ? rawD.tre : [],
-      dth: Array.isArray(rawD?.dth) ? rawD.dth : [],
-      qh: Array.isArray(rawD?.qh) ? rawD.qh : [],
+      ht: dedupeKeys(rawD?.ht),
+      tre: dedupeKeys(rawD?.tre),
+      dth: dedupeKeys(rawD?.dth),
+      qh: dedupeKeys(rawD?.qh),
       tn: rawD?.tn || {},
       qn: rawD?.qn || {},
+      codes: rawD?.codes,
     };
     const tn = d.tn;
     const qn = d.qn;
@@ -491,11 +538,11 @@ export function CommuneRankingTab({
                 ⚠ Quá hạn: {d.qh.length} nhiệm vụ
                 {r.qh_ngay ? `, tổng ${r.qh_ngay} ngày quá hạn` : ''}
               </h3>
-              <p className="ghi" style={{ margin: '2px 0 6px' }}>
+              <p className="ghi" style={{ margin: '2px 0 0' }}>
                 <b>Cần khắc phục:</b> khẩn trương hoàn thành, ban hành văn bản và tải lên thư mục
-                nhiệm vụ trên Drive; mỗi ngày quá hạn tiếp tục bị trừ điểm.
+                nhiệm vụ trên Drive; mỗi ngày quá hạn tiếp tục bị trừ điểm (chi tiết xem mục Chưa
+                hoàn thành bên dưới).
               </p>
-              {renderTaskList(d.qh, 1, badgeQH, 'xh-qh')}
             </div>
           )}
 
@@ -505,16 +552,15 @@ export function CommuneRankingTab({
                 Hoàn thành trễ hạn: {r.ht_tre} nhiệm vụ
                 {r.tre_ngay ? `, tổng ${r.tre_ngay} ngày trễ` : ''}
               </h3>
-              <p className="ghi" style={{ margin: '2px 0 6px' }}>
+              <p className="ghi" style={{ margin: '2px 0 0' }}>
                 <b>Cần khắc phục:</b> nếu văn bản thực hiện đã ban hành trong hạn, đề nghị tải văn
                 bản lên đúng thư mục và đặt tên tệp theo mẫu{' '}
                 <i>Mã nhiệm vụ_Số ký hiệu_ngày.tháng.năm</i> (ví dụ NV-BT-146_KH
-                21-KH-UBND_21.10.2026.pdf) để hệ thống tính lại theo ngày văn bản; các nhiệm vụ sau
-                cần rút kinh nghiệm, bảo đảm thời hạn.
+                21-KH-UBND_21.10.2026.pdf) để hệ thống tính lại theo ngày văn bản; các nhiệm vụ trễ
+                hạn được liệt kê ở mục Đã hoàn thành bên dưới.
               </p>
-              {d.tre.length > 0 && renderTaskList(d.tre, 1, badgeTre)}
               {treKhac > 0 && (
-                <p className="ghi">
+                <p className="ghi" style={{ marginTop: '6px' }}>
                   {d.tre.length > 0 ? 'Ngoài ra còn ' : ''}
                   {treKhac} nhiệm vụ hoàn thành trễ hạn theo kết quả rà soát ngày 27/11/2026 chưa xác
                   định được mã nhiệm vụ – đề nghị đơn vị đối chiếu, bổ sung văn bản minh chứng có ghi số,
@@ -532,8 +578,8 @@ export function CommuneRankingTab({
               </h3>
               {xong ? (
                 <>
-                  {renderTaskList(d.tre, 1, badgeTre)}
-                  {renderTaskList(d.ht, d.tre.length + 1)}
+                  {renderTaskList(r.xa, d.tre, d.codes, 1, badgeTre)}
+                  {renderTaskList(r.xa, d.ht, d.codes, d.tre.length + 1)}
                 </>
               ) : (
                 <p className="ghi">Không có</p>
@@ -552,8 +598,8 @@ export function CommuneRankingTab({
               </h3>
               {chua ? (
                 <>
-                  {renderTaskList(d.qh, 1, badgeQH, 'xh-qh')}
-                  {renderTaskList(d.dth, d.qh.length + 1)}
+                  {renderTaskList(r.xa, d.qh, d.codes, 1, badgeQH, 'xh-qh')}
+                  {renderTaskList(r.xa, d.dth, d.codes, d.qh.length + 1)}
                 </>
               ) : (
                 <p className="ghi">Không có</p>

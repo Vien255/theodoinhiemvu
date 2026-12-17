@@ -1,17 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
-  DRIVE_VIDEO_FOLDER_NAME,
   buildEffectiveUnitMappings,
   isDriveFileAnalyzable,
   parseDriveFolderOverride,
-  type DriveUploadedVideoFile,
 } from '../services/googleDrive';
-import {
-  formatVideoSize,
-  type VideoDriveFolderConfig,
-  type VideoItem,
-} from '../services/videoLibrary';
 import type {
   DriveFolderInfo,
   DriveScannedFile,
@@ -55,6 +48,7 @@ interface DriveSyncTabProps {
   onSignOut: () => void;
   onSyncNow: () => void;
   onAnalyzeAllDocs: () => void;
+  onReanalyzeAllDocs?: () => void;
   onAnalyzeSingleFile: (file: DriveScannedFile) => void;
   unitNames: string[];
   discoveredFolders: DriveFolderInfo[];
@@ -66,14 +60,6 @@ interface DriveSyncTabProps {
   tasks: Task[];
   onSelectTask: (taskId: string) => void;
   onCreateTaskFromFile: (file: DriveScannedFile) => void;
-  videoDriveFolder: VideoDriveFolderConfig | null;
-  appVideos: VideoItem[];
-  driveVideos: DriveUploadedVideoFile[];
-  loadingDriveVideos: boolean;
-  driveVideoError: string | null;
-  onEnsureAndLoadVideoFolder: () => void;
-  onSyncAppVideoToDrive?: (video: VideoItem) => void;
-  syncingAppVideoId?: string | null;
 }
 
 export function DriveSyncTab({
@@ -101,6 +87,7 @@ export function DriveSyncTab({
   onSignOut,
   onSyncNow,
   onAnalyzeAllDocs,
+  onReanalyzeAllDocs,
   onAnalyzeSingleFile,
   unitNames,
   discoveredFolders,
@@ -112,81 +99,16 @@ export function DriveSyncTab({
   tasks,
   onSelectTask,
   onCreateTaskFromFile,
-  videoDriveFolder,
-  appVideos,
-  driveVideos,
-  loadingDriveVideos,
-  driveVideoError,
-  onEnsureAndLoadVideoFolder,
-  onSyncAppVideoToDrive,
-  syncingAppVideoId,
 }: DriveSyncTabProps) {
   const [fileQuery, setFileQuery] = useState('');
   const [unitFilter, setUnitFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'matched' | 'unmatched'>('all');
-  const [videoSearchQuery, setVideoSearchQuery] = useState('');
 
   useEffect(() => {
     setFileQuery('');
     setUnitFilter('');
     setStatusFilter('all');
   }, [scope]);
-
-  const effectiveVideoFolderUrl = useMemo(
-    () =>
-      videoDriveFolder?.folderUrl ||
-      appVideos.find((v) => v.driveFolderUrl)?.driveFolderUrl ||
-      '',
-    [videoDriveFolder, appVideos]
-  );
-
-  const combinedDriveVideos = useMemo(() => {
-    const q = boDau(videoSearchQuery.trim());
-    const seenIds = new Set<string>();
-    const rows: Array<{
-      key: string;
-      title: string;
-      fileName: string;
-      size: number;
-      createdAt: string;
-      webViewLink?: string;
-      source: 'drive' | 'app';
-      appVideo?: VideoItem;
-    }> = [];
-
-    for (const appVideo of appVideos) {
-      if (appVideo.driveFileId) seenIds.add(appVideo.driveFileId);
-      rows.push({
-        key: `app-${appVideo.id}`,
-        title: appVideo.title,
-        fileName: appVideo.fileName,
-        size: appVideo.size,
-        createdAt: appVideo.createdAt,
-        webViewLink: appVideo.driveWebViewLink,
-        source: appVideo.driveWebViewLink ? 'drive' : 'app',
-        appVideo,
-      });
-    }
-
-    for (const df of driveVideos) {
-      if (seenIds.has(df.fileId)) continue;
-      seenIds.add(df.fileId);
-      rows.push({
-        key: `drive-${df.fileId}`,
-        title: df.name.replace(/\.[^.]+$/, ''),
-        fileName: df.name,
-        size: df.size,
-        createdAt: df.createdTime || df.modifiedTime || '',
-        webViewLink: df.webViewLink,
-        source: 'drive',
-      });
-    }
-
-    if (!q) return rows;
-    return rows.filter((r) =>
-      boDau(`${r.title} ${r.fileName}`).includes(q)
-    );
-  }, [appVideos, driveVideos, videoSearchQuery]);
 
   const isPartyScope = scope === 'party';
 
@@ -220,6 +142,7 @@ export function DriveSyncTab({
             f.folderName,
             f.matchedTaskMa || '',
             f.docSymbol || '',
+            f.docTitle || '',
             f.aiSummary || '',
             f.keyResults || '',
           ].join(' ')
@@ -231,7 +154,12 @@ export function DriveSyncTab({
   }, [scannedFiles, fileQuery, unitFilter, statusFilter]);
 
   const analyzableCount = useMemo(
-    () => scannedFiles.filter((f) => isDriveFileAnalyzable(f.mimeType)).length,
+    () => scannedFiles.filter((f) => isDriveFileAnalyzable(f.mimeType, f.name)).length,
+    [scannedFiles]
+  );
+
+  const hasAnalyzedFiles = useMemo(
+    () => scannedFiles.some((f) => Boolean(f.analyzedAt)),
     [scannedFiles]
   );
 
@@ -376,8 +304,7 @@ export function DriveSyncTab({
                     }
                   />
                   <span className="chuthich">
-                    Ứng dụng yêu cầu quyền đọc thư mục minh chứng và lưu video tải lên vào mục{' '}
-                    <b>{DRIVE_VIDEO_FOLDER_NAME}</b> trên Google Drive quản trị.
+                    Ứng dụng yêu cầu quyền đọc thư mục minh chứng trên Google Drive quản trị.
                   </span>
                 </div>
               ) : (
@@ -406,12 +333,23 @@ export function DriveSyncTab({
                       className="btn"
                       onClick={onAnalyzeAllDocs}
                       disabled={isBusy || analyzableCount === 0}
-                      title="Đọc nội dung tài liệu PDF, Word, Google Docs để trích xuất ngày ban hành văn bản"
+                      title="Đọc nội dung tài liệu PDF, Word, Excel, Google Docs/Sheets để trích xuất kết quả và ngày ban hành"
                     >
                       {analyzingProgress
                         ? `Đang phân tích (${analyzingProgress.done}/${analyzingProgress.total})…`
                         : 'Phân tích nội dung tài liệu'}
                     </button>
+                    {onReanalyzeAllDocs && hasAnalyzedFiles ? (
+                      <button
+                        type="button"
+                        className="btn nho"
+                        onClick={onReanalyzeAllDocs}
+                        disabled={isBusy || analyzableCount === 0}
+                        title="Đọc lại toàn bộ tài liệu minh chứng để cập nhật kết quả chi tiết hơn"
+                      >
+                        Trích lại tất cả
+                      </button>
+                    ) : null}
                     <button type="button" className="btn nho" onClick={onSignOut}>
                       Ngắt kết nối
                     </button>
@@ -640,7 +578,7 @@ export function DriveSyncTab({
                 ) : (
                   filteredFiles.map((f) => {
                     const matchedTask = f.matchedTaskId ? taskById.get(f.matchedTaskId) : undefined;
-                    const analyzable = isDriveFileAnalyzable(f.mimeType);
+                    const analyzable = isDriveFileAnalyzable(f.mimeType, f.name);
                     const isRowAnalyzing = analyzingFileId === f.fileId;
                     return (
                       <tr key={`${f.folderId}-${f.fileId}`}>
@@ -655,6 +593,15 @@ export function DriveSyncTab({
                             {f.name}
                           </a>
                           {f.docSymbol ? <small>Số/KH: {f.docSymbol}</small> : null}
+                          {f.docTitle &&
+                          (!f.aiSummary ||
+                            !f.aiSummary
+                              .toLowerCase()
+                              .includes(f.docTitle.slice(0, 28).toLowerCase())) ? (
+                            <small style={{ color: 'var(--ink-1)', fontWeight: 600 }}>
+                              Trích yếu: {f.docTitle}
+                            </small>
+                          ) : null}
                           {f.aiSummary ? (
                             <small style={{ color: 'var(--ink-2)' }}>{f.aiSummary}</small>
                           ) : null}
@@ -762,157 +709,6 @@ export function DriveSyncTab({
                 )}
               </tbody>
             </table>
-          </div>
-        </div>
-      </div>
-
-      {/* Panel 4: Mục lưu Video tải lên trên Google Drive quản trị */}
-      <div className="panel">
-        <header>
-          <h2>Mục lưu Video tải lên trên Google Drive quản trị</h2>
-          <span className="chuthich">
-            Mỗi video tải lên từ thanh bên trái sẽ tự động lưu bản sao vào thư mục con &ldquo;
-            {DRIVE_VIDEO_FOLDER_NAME}&rdquo; trong Drive quản trị
-          </span>
-        </header>
-        <div className="than">
-          <div className="drive-config">
-            <div className="drive-connected-bar">
-              <div className="drive-user">
-                {effectiveVideoFolderUrl ? (
-                  <span className="pill xong">
-                    <i className="cham good" />
-                    Đã sẵn sàng thư mục &ldquo;{DRIVE_VIDEO_FOLDER_NAME}&rdquo;
-                  </span>
-                ) : (
-                  <span className="pill saphan">
-                    <i className="cham warn" />
-                    Chưa khởi tạo thư mục &ldquo;{DRIVE_VIDEO_FOLDER_NAME}&rdquo; trên Drive
-                  </span>
-                )}
-                {videoDriveFolder?.updatedAt ? (
-                  <span className="chuthich">
-                    Cập nhật: {gioVN(videoDriveFolder.updatedAt)}
-                  </span>
-                ) : null}
-              </div>
-
-              <div className="drive-actions" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                {effectiveVideoFolderUrl ? (
-                  <a
-                    href={effectiveVideoFolderUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn chinh"
-                    style={{ textDecoration: 'none' }}
-                  >
-                    Mở mục &ldquo;{DRIVE_VIDEO_FOLDER_NAME}&rdquo; trên Drive
-                  </a>
-                ) : null}
-                {hasToken ? (
-                  <button
-                    type="button"
-                    className={effectiveVideoFolderUrl ? 'btn' : 'btn chinh'}
-                    disabled={loadingDriveVideos}
-                    onClick={onEnsureAndLoadVideoFolder}
-                  >
-                    {loadingDriveVideos
-                      ? 'Đang kiểm tra thư mục Drive…'
-                      : effectiveVideoFolderUrl
-                        ? 'Quét lại mục Video trên Drive'
-                        : `Tạo & mở mục "${DRIVE_VIDEO_FOLDER_NAME}"`}
-                  </button>
-                ) : (
-                  <button type="button" className="btn" onClick={onSignIn} disabled={isLoggingIn}>
-                    {isLoggingIn
-                      ? 'Đang kết nối Google…'
-                      : 'Kết nối Google để đồng bộ mục Video'}
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {driveVideoError ? (
-              <div className="canhbao" role="alert" style={{ marginBottom: 0 }}>
-                <span className="bieu" aria-hidden="true">
-                  !
-                </span>
-                <p>{driveVideoError}</p>
-              </div>
-            ) : null}
-
-            <div className="loc" style={{ marginBottom: 0 }}>
-              <label className="o rong">
-                <span>Tìm video theo tên</span>
-                <input
-                  type="search"
-                  value={videoSearchQuery}
-                  onChange={(e) => setVideoSearchQuery(e.target.value)}
-                  placeholder="Nhập tên video hoặc tên tệp để tìm lại..."
-                />
-              </label>
-            </div>
-
-            <div className="cuon">
-              <table className="tk">
-                <thead>
-                  <tr>
-                    <th style={{ textAlign: 'left' }}>Tên video hiển thị</th>
-                    <th style={{ textAlign: 'left' }}>Tên tệp</th>
-                    <th>Dung lượng</th>
-                    <th style={{ textAlign: 'left' }}>Thời gian tải lên</th>
-                    <th style={{ textAlign: 'left' }}>Lưu trên Google Drive</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {combinedDriveVideos.length === 0 ? (
-                    <tr>
-                      <td colSpan={5} style={{ textAlign: 'left', color: 'var(--ink-2)' }}>
-                        {videoSearchQuery.trim()
-                          ? 'Không tìm thấy video nào khớp từ khóa tìm kiếm.'
-                          : 'Chưa có video nào trong thư viện hoặc mục lưu trên Google Drive.'}
-                      </td>
-                    </tr>
-                  ) : (
-                    combinedDriveVideos.map((row) => (
-                      <tr key={row.key}>
-                        <td style={{ textAlign: 'left', fontWeight: 600 }}>{row.title}</td>
-                        <td style={{ textAlign: 'left', color: 'var(--ink-2)' }}>{row.fileName}</td>
-                        <td className="num">{formatVideoSize(row.size)}</td>
-                        <td style={{ textAlign: 'left' }}>
-                          {row.createdAt ? gioVN(row.createdAt) : '—'}
-                        </td>
-                        <td style={{ textAlign: 'left' }}>
-                          {row.webViewLink ? (
-                            <a
-                              href={row.webViewLink}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="lienket"
-                            >
-                              Mở video trên Drive
-                            </a>
-                          ) : row.appVideo && onSyncAppVideoToDrive ? (
-                            <button
-                              type="button"
-                              className="btn nho"
-                              disabled={syncingAppVideoId === row.appVideo.id}
-                              onClick={() => onSyncAppVideoToDrive(row.appVideo!)}
-                            >
-                              {syncingAppVideoId === row.appVideo.id
-                                ? 'Đang lưu lên Drive…'
-                                : 'Lưu vào Drive'}
-                            </button>
-                          ) : (
-                            <span style={{ color: 'var(--ink-3)' }}>Chưa đồng bộ Drive</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
           </div>
         </div>
       </div>
