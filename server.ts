@@ -1089,8 +1089,8 @@ function getGeminiClient(apiKey: string): GoogleGenAI {
   return client;
 }
 
-const AI_DOC_CACHE_TTL_MS = 15 * 60 * 1000;
-const AI_DOC_CACHE_MAX = 80;
+const AI_DOC_CACHE_TTL_MS = 60 * 60 * 1000;
+const AI_DOC_CACHE_MAX = 200;
 const aiDocResponseCache = new Map<string, { expiresAt: number; payload: unknown }>();
 const aiDocInFlight = new Map<string, Promise<unknown>>();
 
@@ -1160,27 +1160,40 @@ function condenseDocumentTextForAI(text: string, maxChars = 46000): string {
   );
 }
 
+function isModelFallbackEligibleError(err: unknown): boolean {
+  const info = extractGeminiErrorDetail(err);
+  const combined = `${info.code ?? ''} ${info.status ?? ''} ${info.message}`.toLowerCase();
+  return (
+    info.code === 429 ||
+    info.code === 404 ||
+    combined.includes('resource_exhausted') ||
+    combined.includes('quota') ||
+    isTransientGeminiError(err)
+  );
+}
+
 async function generateContentWithRetry(
   ai: GoogleGenAI,
   request: Omit<GenerateContentRequest, 'model'> & { model?: string }
 ) {
   const primaryModel = request.model || 'gemini-4-hydrogen';
+  const fallbackModel = 'gemini-3.5-flash-lite';
   const modelCandidates =
-    primaryModel === 'gemini-4-hydrogen'
-      ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
-      : [primaryModel, 'gemini-3.1-flash-lite'];
+    primaryModel === fallbackModel ? [primaryModel] : [primaryModel, fallbackModel];
 
   let lastError: unknown;
-  for (const modelName of modelCandidates) {
+  for (let mIdx = 0; mIdx < modelCandidates.length; mIdx++) {
+    const modelName = modelCandidates[mIdx];
+    const hasNextModel = mIdx < modelCandidates.length - 1;
     const baseConfig =
       request.config && typeof request.config === 'object'
         ? { ...(request.config as Record<string, unknown>) }
         : undefined;
-    if (modelName === 'gemini-3.1-flash-lite' && baseConfig && 'thinkingConfig' in baseConfig) {
+    if (modelName === fallbackModel && baseConfig && 'thinkingConfig' in baseConfig) {
       delete baseConfig.thinkingConfig;
     }
 
-    const maxAttempts = modelName === primaryModel ? 3 : 2;
+    const maxAttempts = modelName === primaryModel ? 2 : 2;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         return await ai.models.generateContent({
@@ -1190,12 +1203,16 @@ async function generateContentWithRetry(
         } as GenerateContentRequest);
       } catch (err) {
         lastError = err;
-        if (!isTransientGeminiError(err)) {
+        const transient = isTransientGeminiError(err);
+        if (!transient) {
+          if (hasNextModel && isModelFallbackEligibleError(err)) {
+            break;
+          }
           throw err;
         }
         if (attempt < maxAttempts) {
           const jitter = Math.floor(Math.random() * 150);
-          await delayMs(300 * Math.pow(2, attempt - 1) + jitter);
+          await delayMs(250 * Math.pow(2, attempt - 1) + jitter);
         }
       }
     }
@@ -2260,7 +2277,7 @@ async function startServer() {
         // Only require Gemini to emit fullText when no extracted text exists (e.g. scanned PDF / image)
         const needAiFullText = !directExtractedText;
         const decomposeCacheKey = makeAiDocCacheKey([
-          'decompose-v2',
+          'decompose-v3',
           mimeType,
           fileName,
           needAiFullText ? '1' : '0',
@@ -2274,36 +2291,40 @@ async function startServer() {
         const responsePayload = await runCachedAiDocTask(decomposeCacheKey, async () => {
           const promptText = [
             'Bạn là chuyên viên văn phòng Đảng ủy và UBND cấp xã tại Việt Nam.',
-            `Hãy đọc nhanh và chính xác văn bản "${fileName}" và thực hiện ĐỒNG THỜI hai việc:`,
+            `Hãy đọc kỹ và phân tích toàn bộ văn bản "${fileName}", sau đó thực hiện ĐỒNG THỜI hai việc:`,
             '',
             needAiFullText
               ? 'VIỆC 1 — ĐỌC TOÀN VĂN VĂN BẢN (OCR) & THÔNG TIN ĐẦU VĂN BẢN:'
               : 'VIỆC 1 — TRÍCH XUẤT THÔNG TIN ĐẦU VĂN BẢN (ĐÃ CÓ NGUYÊN VĂN KÈM THEO):',
             needAiFullText
               ? '- Đọc (OCR nếu là bản scan/ảnh chụp) nội dung chính văn bản vào `fullText` (số ký hiệu, ngày tháng, trích yếu, các điều/mục, bảng phân công, người ký).'
-              : '- Đã có phần chữ trích xuất thô kèm theo nên KHÔNG cần chép lại nguyên văn; chỉ cần trích xuất nhanh thông tin đầu văn bản.',
+              : '- Đã có phần chữ trích xuất thô kèm theo nên KHÔNG cần chép lại nguyên văn; chỉ cần trích xuất thông tin đầu văn bản.',
             '- Trích xuất `docSymbol` (số, ký hiệu, vd "12-CV/ĐU"), `docDate` (YYYY-MM-DD), `docDateRaw`, `docTitle` (tên loại + trích yếu), `nguonSuggested` (' +
               (nguonOptions.length
                 ? nguonOptions.join(' | ')
                 : 'Ban Thường vụ Tỉnh ủy | Ban Thường vụ Đảng ủy | Thường trực Đảng ủy | UBND xã') +
               '; không rõ thì "").',
             '',
-            'VIỆC 2 — TỔNG HỢP 1 NHIỆM VỤ CHUNG CỦA VĂN BẢN (`tasks`):',
-            '- Mỗi văn bản giao nhiệm vụ chỉ tương ứng với 1 MÃ NHIỆM VỤ DUY NHẤT (trả về mảng `tasks` gồm tối đa 1 phần tử).',
-            '- Tổng hợp ĐẦY ĐỦ tất cả cơ quan, đơn vị thực hiện/chủ trì vào `donVi` (ngăn cách bởi "; "). Các cơ quan phối hợp ghi vào `phoiHop` (ngăn cách bởi "; ", không trùng `donVi`).',
+            'VIỆC 2 — PHÂN RẢ NHIỆM VỤ CỤ THỂ CHO TỪNG ĐƠN VỊ (`tasks`):',
+            '- Cùng một văn bản có thể giao NHIỀU NHIỆM VỤ KHÁC NHAU cho CÁC ĐƠN VỊ KHÁC NHAU. Hãy đọc từng điều, mục, gạch đầu dòng, hoặc từng dòng bảng phân công để phân rả thành danh sách các nhiệm vụ riêng biệt theo từng đơn vị.',
+            '- NGUYÊN TẮC TÁCH:',
+            '  1) Mỗi đơn vị được giao phần việc riêng biệt (hoặc mảng công việc/chỉ tiêu/thời hạn riêng) PHẢI là 1 phần tử riêng trong mảng `tasks` với `donVi` là tên đơn vị đó và `noiDung` mô tả cụ thể, đầy đủ nhiệm vụ của riêng đơn vị đó.',
+            '  2) Nếu 1 đơn vị được giao nhiều đầu việc liên quan nhau trong cùng văn bản, có thể gộp các đầu việc của chính đơn vị đó thành 1 phần tử rõ ràng theo từng gạch đầu dòng (hoặc tách riêng nếu có hạn hoàn thành / lĩnh vực khác hẳn nhau).',
+            '  3) Chỉ giữ nhiều đơn vị trong cùng 1 phần tử khi văn bản giao một nhiệm vụ chung giống hệt nhau (ví dụ: "Các cơ quan, đơn vị thực hiện..."), nhưng nếu sau đó có phân công cụ thể từng đơn vị thì ưu tiên tách riêng từng đơn vị.',
             unitOptions.length
               ? `- Chuẩn hóa tên cơ quan vào \`donVi\` và \`phoiHop\` theo danh sách sau nếu tương ứng: ${unitOptions.join(' | ')}. Nếu không có trong danh sách thì giữ tên gốc trong văn bản.`
-              : '- Ghi rõ các cơ quan thực hiện/chủ trì vào `donVi` (ngăn cách bởi "; ").',
+              : '- Ghi rõ tên cơ quan chủ trì vào `donVi` và cơ quan phối hợp vào `phoiHop` (ngăn cách bởi "; " nếu có nhiều đơn vị phối hợp).',
+            '- `phoiHop`: các cơ quan phối hợp cho riêng nhiệm vụ đó (ngăn cách bởi "; ", không trùng `donVi`).',
             linhVucOptions.length
-              ? `- \`linhVuc\` chọn trong: ${linhVucOptions.join(' | ')} (không rõ -> "").`
+              ? `- \`linhVuc\` chọn chính xác theo nội dung từng nhiệm vụ trong: ${linhVucOptions.join(' | ')} (không rõ -> "").`
               : '- `linhVuc` ghi lĩnh vực hoặc "".',
             dauMoiOptions.length
-              ? `- \`dauMoi\` chọn trong: ${dauMoiOptions.join(' | ')} (không rõ -> "").`
+              ? `- \`dauMoi\` chọn cơ quan đầu mối cho nhiệm vụ đó trong: ${dauMoiOptions.join(' | ')} (không rõ -> "").`
               : '- `dauMoi` ghi "" nếu không có.',
-            '- `noiDung`: mô tả rõ ràng, đầy đủ nhiệm vụ & chỉ tiêu trọng tâm của văn bản.',
-            '- `han`: hạn hoàn thành dạng YYYY-MM-DD (mốc sớm nhất hoặc hạn chung; không có -> "").',
+            '- `noiDung`: mô tả rõ ràng, chi tiết nhiệm vụ cụ thể của đơn vị đó (giữ nguyên số liệu, chỉ tiêu, yêu cầu báo cáo, địa bàn nếu có).',
+            '- `han`: hạn hoàn thành riêng của nhiệm vụ đó dạng YYYY-MM-DD (nếu không ghi riêng thì lấy hạn chung của văn bản; không có -> "").',
             '- `hanRaw`: cụm từ thời hạn nguyên văn (hoặc "").',
-            '- `sourceQuote`: trích dẫn ngắn câu/điều/mục làm căn cứ.',
+            '- `sourceQuote`: trích dẫn chính xác câu/điều/mục/dòng bảng làm căn cứ phân công cho đơn vị đó.',
           ].join('\n');
 
           const finalParts: Array<
@@ -2424,66 +2445,10 @@ async function startServer() {
               .map((s) => s.replace(/\s+/g, ' ').trim())
               .filter(Boolean);
 
-          let cleanTasks = rawTasks;
-          if (rawTasks.length > 1) {
+          const cleanTasks = rawTasks.slice(0, 40).map((item) => {
             const donViList: string[] = [];
             const donViKeys = new Set<string>();
-            for (const item of rawTasks) {
-              for (const u of splitUnits(item.donVi)) {
-                const k = u.toLowerCase();
-                if (!donViKeys.has(k)) {
-                  donViKeys.add(k);
-                  donViList.push(u);
-                }
-              }
-            }
-            const phoiHopList: string[] = [];
-            const phoiHopKeys = new Set<string>();
-            for (const item of rawTasks) {
-              for (const u of splitUnits(item.phoiHop)) {
-                const k = u.toLowerCase();
-                if (!donViKeys.has(k) && !phoiHopKeys.has(k)) {
-                  phoiHopKeys.add(k);
-                  phoiHopList.push(u);
-                }
-              }
-            }
-            const contentLines: string[] = [];
-            const contentSeen = new Set<string>();
-            for (const item of rawTasks) {
-              const text = item.noiDung.trim();
-              if (!text) continue;
-              const formatted =
-                item.donVi && rawTasks.length > 1 && !text.toLowerCase().includes(item.donVi.toLowerCase())
-                  ? `- ${item.donVi}: ${text}`
-                  : text;
-              const key = formatted.toLowerCase();
-              if (!contentSeen.has(key)) {
-                contentSeen.add(key);
-                contentLines.push(formatted);
-              }
-            }
-            const validHans = rawTasks.map((t) => t.han).filter(Boolean).sort();
-            const quotes = [
-              ...new Set(rawTasks.map((t) => t.sourceQuote).filter(Boolean)),
-            ];
-            cleanTasks = [
-              {
-                donVi: donViList.join('; ').slice(0, 600),
-                phoiHop: phoiHopList.join('; ').slice(0, 600),
-                dauMoi: rawTasks.find((t) => t.dauMoi)?.dauMoi || '',
-                noiDung: contentLines.join('\n').slice(0, 3000),
-                linhVuc: rawTasks.find((t) => t.linhVuc)?.linhVuc || '',
-                han: validHans[0] || '',
-                hanRaw: rawTasks.find((t) => t.hanRaw)?.hanRaw || '',
-                sourceQuote: quotes.join(' | ').slice(0, 600),
-              },
-            ];
-          } else if (rawTasks.length === 1) {
-            const only = rawTasks[0];
-            const donViList: string[] = [];
-            const donViKeys = new Set<string>();
-            for (const u of splitUnits(only.donVi)) {
+            for (const u of splitUnits(item.donVi)) {
               const k = u.toLowerCase();
               if (!donViKeys.has(k)) {
                 donViKeys.add(k);
@@ -2492,21 +2457,19 @@ async function startServer() {
             }
             const phoiHopList: string[] = [];
             const phoiHopKeys = new Set<string>();
-            for (const u of splitUnits(only.phoiHop)) {
+            for (const u of splitUnits(item.phoiHop)) {
               const k = u.toLowerCase();
               if (!donViKeys.has(k) && !phoiHopKeys.has(k)) {
                 phoiHopKeys.add(k);
                 phoiHopList.push(u);
               }
             }
-            cleanTasks = [
-              {
-                ...only,
-                donVi: donViList.join('; '),
-                phoiHop: phoiHopList.join('; '),
-              },
-            ];
-          }
+            return {
+              ...item,
+              donVi: donViList.join('; ').slice(0, 600),
+              phoiHop: phoiHopList.join('; ').slice(0, 600),
+            };
+          });
 
           return {
             docSymbol: String(parsed.docSymbol || '').trim().slice(0, 120),

@@ -9,10 +9,8 @@ import type {
   VanBanDoc,
 } from '../types/mission';
 import {
-  deleteTaskAssignmentFile,
   formatFileSize,
   getTaskAssignmentFile,
-  MAX_TASK_FILE_BYTES,
   uploadTaskAssignmentFile,
   type TaskWriterContext,
 } from '../services/firestoreSync';
@@ -45,7 +43,7 @@ import { CoordinatingUnitsField, formatUnitList, parseUnitList } from './Coordin
 import { LeadershipAssignmentField } from './LeadershipAssignmentField';
 import { StatusPill } from './StatusPill';
 
-const MAX_READABLE_EVIDENCE_BYTES = 10 * 1024 * 1024;
+const MAX_AUTO_READ_BYTES = 15 * 1024 * 1024;
 
 export interface ExternalKetQuaDraft {
   taskId: string;
@@ -125,13 +123,13 @@ export function TaskDetailModal({
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [fileError, setFileError] = useState('');
   const [readingDoc, setReadingDoc] = useState(false);
   const [docReadNote, setDocReadNote] = useState('');
   const [detectedSymbolValue, setDetectedSymbolValue] = useState('');
 
   const [pendingEvidenceFile, setPendingEvidenceFile] = useState<File | null>(null);
-  const [pendingEvidenceCanStore, setPendingEvidenceCanStore] = useState(true);
   const [removeExistingEvidenceFile, setRemoveExistingEvidenceFile] = useState(false);
   const [readingEvidence, setReadingEvidence] = useState(false);
   const [evidenceReadNote, setEvidenceReadNote] = useState('');
@@ -170,12 +168,12 @@ export function TaskDetailModal({
       setEditing(false);
       setConfirmDelete(false);
       setSaving(false);
+      setUploadProgress(null);
       setFileError('');
       setReadingDoc(false);
       setDocReadNote('');
       setDetectedSymbolValue('');
       setPendingEvidenceFile(null);
-      setPendingEvidenceCanStore(true);
       setRemoveExistingEvidenceFile(false);
       setReadingEvidence(false);
       setEvidenceReadNote('');
@@ -516,14 +514,16 @@ export function TaskDetailModal({
       setFileError('Tệp văn bản giao nhiệm vụ trống, vui lòng chọn tệp khác.');
       return;
     }
-    if (file.size > MAX_TASK_FILE_BYTES) {
-      setFileError(
-        `Tệp "${file.name}" (${formatFileSize(file.size)}) vượt quá giới hạn 700 KB. Vui lòng nén nhẹ tệp PDF/ảnh.`
+    setPendingFile(file);
+    setRemoveExistingFile(false);
+
+    if (file.size > MAX_AUTO_READ_BYTES) {
+      setReadingDoc(false);
+      setDocReadNote(
+        `Đã chọn tệp lớn "${file.name}" (${formatFileSize(file.size)}) — hệ thống sẽ tự chia gói lưu trọn vẹn lên Firebase khi bấm Lưu thay đổi.`
       );
       return;
     }
-    setPendingFile(file);
-    setRemoveExistingFile(false);
 
     const runId = ++parseRunIdRef.current;
     const evRunId = ++evidenceRunIdRef.current;
@@ -600,28 +600,24 @@ export function TaskDetailModal({
       setEvidenceError('Tệp minh chứng trống, vui lòng chọn tệp khác.');
       return;
     }
-    if (file.size > MAX_READABLE_EVIDENCE_BYTES) {
-      setEvidenceError(
-        `Tệp "${file.name}" (${formatFileSize(file.size)}) vượt quá giới hạn đọc 10 MB.`
-      );
-      return;
-    }
 
-    const canStore = file.size <= MAX_TASK_FILE_BYTES;
     setEditing(true);
     setPendingEvidenceFile(file);
-    setPendingEvidenceCanStore(canStore);
     setRemoveExistingEvidenceFile(false);
     setExtractedResultSnippet('');
     setExtractedResultDate('');
 
+    if (file.size > MAX_AUTO_READ_BYTES) {
+      setReadingEvidence(false);
+      setEvidenceReadNote(
+        `Đã chọn tệp lớn (${formatFileSize(file.size)}) — sẽ tự động chia gói lưu trọn vẹn lên Firebase khi bấm Lưu thay đổi.`
+      );
+      return;
+    }
+
     const runId = ++evidenceRunIdRef.current;
     setReadingEvidence(true);
-    setEvidenceReadNote(
-      canStore
-        ? 'Đang tự động đọc tệp và trích tóm tắt kết quả, số liệu chính…'
-        : `Tệp (${formatFileSize(file.size)}) lớn hơn 700 KB nên chỉ đọc trích tóm tắt (không lưu tệp gốc lên Firebase)…`
-    );
+    setEvidenceReadNote('Đang tự động đọc tệp và trích tóm tắt kết quả, số liệu chính…');
 
     void (async () => {
       try {
@@ -634,9 +630,7 @@ export function TaskDetailModal({
           bytes,
           kind: 'evidence',
           applyMode: 'auto',
-          canStoreNotice: canStore
-            ? 'Đã tự động đọc tệp và trích xuất tóm tắt kết quả vào ô Kết quả.'
-            : 'Đã trích tóm tắt kết quả từ tệp (>700 KB không lưu tệp đính kèm, bấm Lưu thay đổi để lưu Kết quả).',
+          canStoreNotice: 'Đã tự động đọc tệp và trích xuất tóm tắt kết quả vào ô Kết quả.',
           runId,
         });
       } catch {
@@ -656,31 +650,29 @@ export function TaskDetailModal({
   const handleSave = async () => {
     if (!onUpdateTask || saving) return;
     setSaving(true);
+    setUploadProgress(pendingFile || pendingEvidenceFile ? 0 : null);
     setFileError('');
     setEvidenceError('');
 
     try {
       let nextVbGiaoFile = removeExistingFile ? undefined : task.vbGiaoFile;
       if (pendingFile) {
-        nextVbGiaoFile = await uploadTaskAssignmentFile(writer || adminUid, pendingFile, task.id);
-      }
-      if ((pendingFile || removeExistingFile) && task.vbGiaoFile?.id) {
-        void deleteTaskAssignmentFile(task.vbGiaoFile.id);
+        nextVbGiaoFile = await uploadTaskAssignmentFile(
+          writer || adminUid,
+          pendingFile,
+          task.id,
+          (pct) => setUploadProgress(pct)
+        );
       }
 
       let nextMinhChungFile = removeExistingEvidenceFile ? undefined : task.minhChungFile;
-      if (pendingEvidenceFile && pendingEvidenceCanStore) {
+      if (pendingEvidenceFile) {
         nextMinhChungFile = await uploadTaskAssignmentFile(
           writer || adminUid,
           pendingEvidenceFile,
-          task.id
+          task.id,
+          (pct) => setUploadProgress(pct)
         );
-      }
-      if (
-        ((pendingEvidenceFile && pendingEvidenceCanStore) || removeExistingEvidenceFile) &&
-        task.minhChungFile?.id
-      ) {
-        void deleteTaskAssignmentFile(task.minhChungFile.id);
       }
 
       const nowISO = new Date().toISOString();
@@ -737,6 +729,7 @@ export function TaskDetailModal({
       );
     } finally {
       setSaving(false);
+      setUploadProgress(null);
     }
   };
 
@@ -893,7 +886,7 @@ export function TaskDetailModal({
                     </>
                   ) : (
                     <span className="chuthich">
-                      Chưa có tệp văn bản giao nhiệm vụ đính kèm (tối đa 700 KB)
+                      Chưa có tệp văn bản giao nhiệm vụ đính kèm (lưu không giới hạn kích thước trên Firebase)
                     </span>
                   )}
                 </div>
@@ -1209,11 +1202,7 @@ export function TaskDetailModal({
                     <>
                       <b>{pendingEvidenceFile.name}</b>
                       <span className="chuthich">
-                        ({formatFileSize(pendingEvidenceFile.size)}
-                        {pendingEvidenceCanStore
-                          ? ' · tệp minh chứng mới chờ lưu'
-                          : ' · chỉ đọc trích số liệu, không đính kèm >700 KB'}
-                        )
+                        ({formatFileSize(pendingEvidenceFile.size)} · tệp minh chứng mới chờ lưu)
                       </span>
                     </>
                   ) : !removeExistingEvidenceFile && task.minhChungFile ? (
@@ -1659,7 +1648,11 @@ export function TaskDetailModal({
                 disabled={saving}
                 onClick={() => void handleSave()}
               >
-                {saving ? 'Đang lưu…' : 'Lưu thay đổi'}
+                {saving
+                  ? uploadProgress !== null
+                    ? `Đang tải tệp (${uploadProgress}%)…`
+                    : 'Đang lưu…'
+                  : 'Lưu thay đổi'}
               </button>
             </div>
           </div>

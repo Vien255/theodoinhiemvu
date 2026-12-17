@@ -819,13 +819,76 @@ async function extractPreprocessedTextForServer(options: {
   }
 }
 
-class ApiServerUnavailableError extends Error {
-  reason: 'auth-cookie' | 'unreachable';
+type ServerFallbackReason =
+  | 'auth-cookie'
+  | 'unreachable'
+  | 'quota'
+  | 'service-unavailable'
+  | 'forbidden';
 
-  constructor(reason: 'auth-cookie' | 'unreachable', message: string) {
+class ApiServerUnavailableError extends Error {
+  reason: ServerFallbackReason;
+
+  constructor(reason: ServerFallbackReason, message: string) {
     super(message);
     this.name = 'ApiServerUnavailableError';
     this.reason = reason;
+  }
+}
+
+async function runBrowserOcrFallback(
+  targetMime: string,
+  bytes: Uint8Array,
+  maxPdfPages = 10
+): Promise<string> {
+  if (typeof document === 'undefined') return '';
+  if (targetMime !== 'application/pdf' && !targetMime.startsWith('image/')) {
+    return '';
+  }
+
+  const { createWorker } = await import('tesseract.js');
+  const worker = await createWorker(['vie', 'eng']).catch(() => createWorker('vie'));
+
+  try {
+    if (targetMime.startsWith('image/')) {
+      const blob = new Blob([new Uint8Array(bytes)], { type: targetMime });
+      const res = await worker.recognize(blob);
+      return (res.data?.text || '').trim();
+    }
+
+    const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(bytes) });
+    try {
+      const doc = await loadingTask.promise;
+      const limit = Math.min(doc.numPages, maxPdfPages);
+      const pageTexts: string[] = [];
+
+      for (let p = 1; p <= limit; p++) {
+        const page = await doc.getPage(p);
+        const viewport = page.getViewport({ scale: 1.8 });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.floor(viewport.width));
+        canvas.height = Math.max(1, Math.floor(viewport.height));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) continue;
+
+        await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+        const ocrRes = await worker.recognize(canvas);
+        const txt = (ocrRes.data?.text || '').trim();
+        if (txt) {
+          pageTexts.push(doc.numPages > 1 ? `[Trang ${p}/${doc.numPages}]\n${txt}` : txt);
+        }
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+
+      return pageTexts.join('\n\n').trim();
+    } finally {
+      void loadingTask.destroy();
+    }
+  } catch {
+    return '';
+  } finally {
+    await worker.terminate().catch(() => undefined);
   }
 }
 
@@ -1025,7 +1088,24 @@ async function postDocumentAiEndpoint<T>(options: {
 
   const data = (await res.json()) as T & { error?: string };
   if (!res.ok) {
-    throw new Error(data.error || `${fallbackErrorPrefix} (${res.status}).`);
+    const errMsg = data.error || `${fallbackErrorPrefix} (${res.status}).`;
+    const isQuotaOrUnavailable =
+      res.status === 429 ||
+      res.status === 503 ||
+      res.status === 502 ||
+      res.status === 504 ||
+      res.status === 403 ||
+      /hạn mức|quota|resource_exhausted|gemini_api_key|quá tải|429|503/i.test(errMsg);
+    if (isQuotaOrUnavailable) {
+      const reason: ServerFallbackReason =
+        res.status === 429 || /hạn mức|quota|resource_exhausted|429/i.test(errMsg)
+          ? 'quota'
+          : res.status === 403
+            ? 'forbidden'
+            : 'service-unavailable';
+      throw new ApiServerUnavailableError(reason, errMsg);
+    }
+    throw new Error(errMsg);
   }
   return data;
 }
@@ -1133,7 +1213,7 @@ export async function analyzeAssignmentDocWithAI(options: {
       };
     } catch (err) {
       if (err instanceof ApiServerUnavailableError) {
-        const fallbackText =
+        let fallbackText =
           (typeof preExtractedText === 'string' && preExtractedText.trim().length >= 40
             ? preExtractedText.trim()
             : await extractPreprocessedTextForServer({
@@ -1142,7 +1222,13 @@ export async function analyzeAssignmentDocWithAI(options: {
                 bytes: effectiveBytes,
                 maxPdfPages: 40,
               })) || '';
-        if (fallbackText.length >= 40) {
+        if (
+          fallbackText.length < 40 &&
+          (targetMime === 'application/pdf' || targetMime.startsWith('image/'))
+        ) {
+          fallbackText = await runBrowserOcrFallback(targetMime, effectiveBytes, 5);
+        }
+        if (fallbackText.length >= 20) {
           const localInfo = extractMetadataFromVietnameseText(fallbackText, fileName);
           return {
             docSymbol: localInfo.docSymbol,
@@ -1372,6 +1458,44 @@ function findMatchingUnitsInClause(
   return found;
 }
 
+function extractClauseDeadlineInfo(text: string): { han: string; hanRaw: string } {
+  const fromStandard = extractDeadlineFromText(text);
+  if (fromStandard) {
+    return { han: fromStandard, hanRaw: ngayVN(fromStandard) };
+  }
+  const normalized = normalizeTextForRegex(text);
+  const inlineDateRe =
+    /(?:trước|chậm nhất(?:\s+là)?|đến hết|hạn|hoàn thành|thời hạn)[^.\n]{0,36}?(\d{1,2})[./-](\d{1,2})[./-](20\d{2})/imu;
+  const m = inlineDateRe.exec(normalized);
+  if (m) {
+    const iso = `${m[3]}-${p2(m[2])}-${p2(m[1])}`;
+    if (hopLeISO(iso)) {
+      return { han: iso, hanRaw: m[0].trim() };
+    }
+  }
+  const tableEndDateRe = /(?:^|[·|\s])(\d{1,2})[./-](\d{1,2})[./-](20\d{2})(?:$|\s|[·|])/mu;
+  const tm = tableEndDateRe.exec(normalized);
+  if (tm) {
+    const iso = `${tm[3]}-${p2(tm[2])}-${p2(tm[1])}`;
+    if (hopLeISO(iso)) {
+      return { han: iso, hanRaw: `${tm[1]}/${tm[2]}/${tm[3]}` };
+    }
+  }
+  return { han: '', hanRaw: '' };
+}
+
+function inferLinhVucFromText(text: string, linhVucOptions: string[]): string {
+  const norm = boDau(text);
+  return (
+    linhVucOptions.find((lv) =>
+      boDau(lv)
+        .split(/[\s\-–]+/)
+        .filter((w) => w.length >= 4)
+        .some((w) => norm.includes(w))
+    ) || ''
+  );
+}
+
 function decomposeAssignmentDocLocally(options: {
   fileName: string;
   extractedText: string;
@@ -1415,92 +1539,208 @@ function decomposeAssignmentDocLocally(options: {
 
   const matchers = buildUnitMatchers(unitOptions);
   const assignCueRe =
-    /\b(?:giao|chu tri|thuc hien|tham muu|trien khai|to chuc|bao cao|don vi|chi dao|phan cong|nhiem vu|de nghi|phoi hop)\b/i;
+    /\b(?:giao|chu tri|thuc hien|tham muu|trien khai|to chuc|bao cao|don vi|chi dao|phan cong|nhiem vu|de nghi|phoi hop|kiem tra|ra soat|xay dung|ban hanh|chuan bi|tuyen truyen|dam bao|huong dan|tong hop)\b/i;
+  const newClauseStartRe =
+    /^(?:\d+[.)]\s*|[a-zđ][.)]\s*|[-+•*]\s+|(?:Điều|Khoản|Mục|Phần)\s+\d+|[IVX]+\.\s+)/iu;
 
-  const donViList: string[] = [];
-  const donViKeys = new Set<string>();
-  const phoiHopList: string[] = [];
-  const phoiHopKeys = new Set<string>();
-  const quotes: string[] = [];
-  const actionLines: string[] = [];
-
+  // Group wrapped PDF/DOCX lines into logical assignment clauses while keeping table rows separate
+  const groupedBlocks: string[] = [];
   for (const line of bodyLines) {
     const lineNorm = boDau(line).replace(/[_\-.,/()[\]]+/g, ' ').replace(/\s+/g, ' ').trim();
-    const isCue = assignCueRe.test(lineNorm) || line.includes('·') || line.includes('|');
+    const startsWithUnitLabel =
+      /^(?:giao\s+)?[^:.]{3,65}\s*:/i.test(line) &&
+      findMatchingUnitsInClause(lineNorm.slice(0, 80), matchers).length > 0;
+    const isTableRow = line.includes('·') || line.includes('|');
+    const isNewStart = newClauseStartRe.test(line) || startsWithUnitLabel || isTableRow;
+
+    if (groupedBlocks.length === 0 || isNewStart) {
+      groupedBlocks.push(line);
+    } else {
+      const prev = groupedBlocks[groupedBlocks.length - 1];
+      if (prev.includes('·') || prev.includes('|') || prev.length > 420) {
+        groupedBlocks.push(line);
+      } else {
+        groupedBlocks[groupedBlocks.length - 1] = `${prev} ${line}`;
+      }
+    }
+  }
+
+  // Split semicolon-separated sub-clauses when different units appear in each sub-clause
+  const candidateClauses: string[] = [];
+  for (const block of groupedBlocks) {
+    if (block.includes(';')) {
+      const subParts = block
+        .split(/\s*;\s*/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const unitHitsInParts = subParts.filter((p) => {
+        const pNorm = boDau(p).replace(/[_\-.,/()[\]]+/g, ' ').replace(/\s+/g, ' ').trim();
+        return findMatchingUnitsInClause(pNorm, matchers).length > 0;
+      });
+      if (subParts.length > 1 && unitHitsInParts.length >= 2) {
+        candidateClauses.push(...subParts);
+        continue;
+      }
+    }
+    candidateClauses.push(block);
+  }
+
+  const docLinhVuc = inferLinhVucFromText(
+    `${info.docTitle}\n${bodyLines.join('\n')}`,
+    linhVucOptions
+  );
+  const docHan = info.extractedDeadline;
+  const docHanRaw = docHan ? ngayVN(docHan) : '';
+  const docDauMoi =
+    dauMoiOptions.find((dm) =>
+      boDau(`${info.docTitle}\n${bodyLines.join('\n')}`).includes(boDau(dm))
+    ) || '';
+
+  interface UnitAccumulator {
+    donVi: string;
+    phoiHopList: string[];
+    phoiHopKeys: Set<string>;
+    clauses: string[];
+    quotes: string[];
+    hans: string[];
+    hanRaws: string[];
+  }
+
+  const perUnitMap = new Map<string, UnitAccumulator>();
+
+  for (const clause of candidateClauses) {
+    const clauseNorm = boDau(clause).replace(/[_\-.,/()[\]]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const isCue =
+      assignCueRe.test(clauseNorm) ||
+      clause.includes('·') ||
+      clause.includes('|') ||
+      newClauseStartRe.test(clause) ||
+      /:\s*\S+/.test(clause);
     if (!isCue) continue;
 
-    const phoiHopSplit = lineNorm.split(/\bphoi hop(?:\s+voi)?\b/i);
+    const phoiHopSplit = clauseNorm.split(/\bphoi hop(?:\s+voi)?\b/i);
     const leadPart = phoiHopSplit[0] || '';
     const coordPart = phoiHopSplit.slice(1).join(' ');
 
     const matchedLead = findMatchingUnitsInClause(leadPart, matchers);
     const matchedCoord = coordPart ? findMatchingUnitsInClause(coordPart, matchers) : [];
 
-    for (const u of matchedLead) {
-      const k = u.toLowerCase();
-      if (!donViKeys.has(k)) {
-        donViKeys.add(k);
-        donViList.push(u);
-      }
-    }
-    for (const u of matchedCoord) {
-      const k = u.toLowerCase();
-      if (!donViKeys.has(k) && !phoiHopKeys.has(k)) {
-        phoiHopKeys.add(k);
-        phoiHopList.push(u);
-      }
-    }
+    if (matchedLead.length === 0) continue;
 
-    if (matchedLead.length > 0 || matchedCoord.length > 0) {
-      if (quotes.length < 3) quotes.push(line.slice(0, 200));
-      actionLines.push(line);
+    const cleanClause = clause
+      .replace(/^(?:\d+[.)]|[a-zđ][.)]|[-+•*])\s*/iu, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const clauseDate = extractClauseDeadlineInfo(clause);
+
+    for (const unit of matchedLead) {
+      const unitKey = unit.toLowerCase();
+      let acc = perUnitMap.get(unitKey);
+      if (!acc) {
+        acc = {
+          donVi: unit,
+          phoiHopList: [],
+          phoiHopKeys: new Set<string>(),
+          clauses: [],
+          quotes: [],
+          hans: [],
+          hanRaws: [],
+        };
+        perUnitMap.set(unitKey, acc);
+      }
+
+      for (const cu of matchedCoord) {
+        const ck = cu.toLowerCase();
+        if (ck !== unitKey && !acc.phoiHopKeys.has(ck)) {
+          acc.phoiHopKeys.add(ck);
+          acc.phoiHopList.push(cu);
+        }
+      }
+      if (!acc.clauses.some((c) => c.toLowerCase() === cleanClause.toLowerCase())) {
+        acc.clauses.push(cleanClause);
+      }
+      if (acc.quotes.length < 3) {
+        acc.quotes.push(clause.slice(0, 220));
+      }
+      if (clauseDate.han) {
+        acc.hans.push(clauseDate.han);
+        if (clauseDate.hanRaw) acc.hanRaws.push(clauseDate.hanRaw);
+      }
     }
   }
 
-  // Fallback scan of all body lines if no cue lines matched any unit
-  if (donViList.length === 0) {
+  const tasks: DecomposedTaskCandidate[] = [];
+  for (const acc of perUnitMap.values()) {
+    const bodyText = acc.clauses
+      .map((c) => (acc.clauses.length > 1 && !c.startsWith('-') ? `- ${c}` : c))
+      .join('\n')
+      .trim()
+      .slice(0, 3000);
+    const clauseHan = acc.hans.sort()[0] || docHan;
+    const clauseHanRaw = acc.hanRaws[0] || (clauseHan ? ngayVN(clauseHan) : docHanRaw);
+    const unitLinhVuc =
+      inferLinhVucFromText(`${bodyText}\n${info.docTitle}`, linhVucOptions) || docLinhVuc;
+    const unitDauMoi = dauMoiOptions.includes(acc.donVi) ? acc.donVi : docDauMoi;
+
+    tasks.push({
+      donVi: acc.donVi,
+      phoiHop: acc.phoiHopList.join('; '),
+      dauMoi: unitDauMoi,
+      noiDung: bodyText,
+      linhVuc: unitLinhVuc,
+      han: clauseHan,
+      hanRaw: clauseHanRaw,
+      sourceQuote: acc.quotes.join(' | ').slice(0, 600),
+    });
+  }
+
+  // Fallback if no unit-specific clauses were matched
+  if (tasks.length === 0) {
+    const fallbackUnits: string[] = [];
+    const seenFallback = new Set<string>();
     for (const line of bodyLines) {
       const lineNorm = boDau(line).replace(/[_\-.,/()[\]]+/g, ' ').replace(/\s+/g, ' ').trim();
       for (const u of findMatchingUnitsInClause(lineNorm, matchers)) {
         const k = u.toLowerCase();
-        if (!donViKeys.has(k)) {
-          donViKeys.add(k);
-          donViList.push(u);
+        if (!seenFallback.has(k)) {
+          seenFallback.add(k);
+          fallbackUnits.push(u);
         }
       }
     }
-  }
 
-  const fullNorm = boDau(`${info.docTitle}\n${bodyLines.join('\n')}`);
-  const linhVuc =
-    linhVucOptions.find((lv) =>
-      boDau(lv)
-        .split(/[\s\-–]+/)
-        .filter((w) => w.length >= 4)
-        .some((w) => fullNorm.includes(w))
-    ) || '';
+    const fallbackContent = [info.docTitle, info.keyResults || bodyLines.slice(0, 4).join('\n')]
+      .filter(Boolean)
+      .join('\n')
+      .trim()
+      .slice(0, 3000);
 
-  const dauMoi =
-    donViList.find((u) => dauMoiOptions.includes(u)) ||
-    dauMoiOptions.find((dm) => fullNorm.includes(boDau(dm))) ||
-    '';
-
-  const noiDungParts: string[] = [];
-  if (info.docTitle) noiDungParts.push(info.docTitle);
-  for (const al of actionLines.slice(0, 5)) {
-    if (!noiDungParts.some((p) => p.includes(al.slice(0, 40)))) {
-      noiDungParts.push(al);
+    if (fallbackUnits.length > 1) {
+      for (const unit of fallbackUnits) {
+        tasks.push({
+          donVi: unit,
+          phoiHop: '',
+          dauMoi: dauMoiOptions.includes(unit) ? unit : docDauMoi,
+          noiDung: fallbackContent,
+          linhVuc: docLinhVuc,
+          han: docHan,
+          hanRaw: docHanRaw,
+          sourceQuote: '',
+        });
+      }
+    } else {
+      tasks.push({
+        donVi: fallbackUnits[0] || '',
+        phoiHop: '',
+        dauMoi: docDauMoi,
+        noiDung: fallbackContent,
+        linhVuc: docLinhVuc,
+        han: docHan,
+        hanRaw: docHanRaw,
+        sourceQuote: '',
+      });
     }
   }
-  if (noiDungParts.length === 0 && info.keyResults) {
-    noiDungParts.push(info.keyResults);
-  }
-  if (noiDungParts.length === 0) {
-    noiDungParts.push(bodyLines.slice(0, 4).join('\n'));
-  }
-
-  const han = info.extractedDeadline;
-  const hanRaw = han ? ngayVN(han) : '';
 
   return {
     docSymbol: info.docSymbol,
@@ -1510,18 +1750,7 @@ function decomposeAssignmentDocLocally(options: {
     docTitle: info.docTitle,
     nguonSuggested,
     fullText: info.extractedText.slice(0, 60000),
-    tasks: [
-      {
-        donVi: donViList.join('; '),
-        phoiHop: phoiHopList.join('; '),
-        dauMoi,
-        noiDung: noiDungParts.join('\n').trim().slice(0, 3000),
-        linhVuc,
-        han,
-        hanRaw,
-        sourceQuote: quotes.join(' | ').slice(0, 600),
-      },
-    ],
+    tasks,
     analyzedAt: new Date().toISOString(),
     usedLocalFallback: true,
   };
@@ -1608,7 +1837,7 @@ export async function decomposeAssignmentDocWithAI(options: {
       });
     } catch (err) {
       if (err instanceof ApiServerUnavailableError) {
-        const localText =
+        let localText =
           (typeof preExtractedText === 'string' && preExtractedText.trim().length >= 40
             ? preExtractedText.trim()
             : await extractPreprocessedTextForServer({
@@ -1617,7 +1846,13 @@ export async function decomposeAssignmentDocWithAI(options: {
                 bytes: effectiveBytes,
                 maxPdfPages: 40,
               })) || '';
-        if (localText.length >= 40) {
+        if (
+          localText.length < 40 &&
+          (targetMime === 'application/pdf' || targetMime.startsWith('image/'))
+        ) {
+          localText = await runBrowserOcrFallback(targetMime, effectiveBytes, 10);
+        }
+        if (localText.length >= 20) {
           return decomposeAssignmentDocLocally({
             fileName,
             extractedText: localText,

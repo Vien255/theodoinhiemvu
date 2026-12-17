@@ -461,6 +461,21 @@ export function generateNextTaskCode(
   return candidate;
 }
 
+export function generateSequentialTaskCodes(
+  nguon: string | undefined,
+  existingTasks: Array<Pick<Task, 'ma'>>,
+  count: number
+): string[] {
+  const virtualTasks: Array<Pick<Task, 'ma'>> = existingTasks.map((t) => ({ ma: t.ma }));
+  const codes: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const code = generateNextTaskCode(nguon, virtualTasks);
+    codes.push(code);
+    virtualTasks.push({ ma: code });
+  }
+  return codes;
+}
+
 export const TT_TEN: Record<StatusKey, string> = {
   quahan: 'Quá hạn',
   saphan: 'Đến hạn trong 7 ngày',

@@ -195,13 +195,41 @@ service cloud.firestore {
 
     function isValidTaskFile(data) {
       return data.keys().hasAll(['fileId', 'name', 'mimeType', 'size', 'dataBase64', 'createdByUid', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['fileId', 'name', 'mimeType', 'size', 'dataBase64', 'taskId', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['fileId', 'name', 'mimeType', 'size', 'dataBase64', 'chunkCount', 'taskId', 'createdByUid', 'createdAt', 'updatedAt']) &&
         isValidId(data.fileId) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 240 &&
         data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 160 &&
-        data.size is int && data.size > 0 && data.size <= 750000 &&
-        data.dataBase64 is string && data.dataBase64.size() > 0 && data.dataBase64.size() <= 1000000 &&
+        data.size is int && data.size > 0 &&
+        (
+          (
+            ('chunkCount' in data) &&
+            data.chunkCount is int &&
+            data.chunkCount >= 1 &&
+            data.chunkCount <= 20000 &&
+            data.dataBase64 is string &&
+            data.dataBase64.size() == 0
+          ) ||
+          (
+            (!('chunkCount' in data) || data.chunkCount == 0) &&
+            data.size <= 750000 &&
+            data.dataBase64 is string &&
+            data.dataBase64.size() > 0 &&
+            data.dataBase64.size() <= 1000000
+          )
+        ) &&
         (!('taskId' in data) || (data.taskId is string && data.taskId.size() <= 128)) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTaskFileChunk(data) {
+      return data.keys().hasAll(['fileId', 'chunkId', 'index', 'dataBase64', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['fileId', 'chunkId', 'index', 'dataBase64', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        isValidId(data.fileId) &&
+        isValidId(data.chunkId) &&
+        data.index is int && data.index >= 0 && data.index <= 20000 &&
+        data.dataBase64 is string && data.dataBase64.size() > 0 && data.dataBase64.size() <= 800000 &&
         isValidId(data.createdByUid) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -535,6 +563,25 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time;
       allow delete: if isAdmin() && isValidId(fileId);
+    }
+
+    match /taskFiles/{fileId}/chunks/{chunkId} {
+      allow get: if isValidId(fileId) && isValidId(chunkId);
+      allow create: if isValidId(fileId) &&
+        isValidId(chunkId) &&
+        isValidTaskFileChunk(incoming()) &&
+        incoming().fileId == fileId &&
+        incoming().chunkId == chunkId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/taskFiles/$(fileId)) &&
+        getAfter(/databases/$(database)/documents/taskFiles/$(fileId)).data.createdByUid == incoming().createdByUid &&
+        (
+          (isTaskEditorMember() && incoming().createdByUid == request.auth.uid) ||
+          isPhoneTaskEditorWrite(incoming().createdByUid)
+        );
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(fileId) && isValidId(chunkId);
     }
 
     match /test/connection {

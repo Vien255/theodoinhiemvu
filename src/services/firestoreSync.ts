@@ -1017,44 +1017,6 @@ export async function ensureViewerMirrorSync(adminUid: string): Promise<void> {
     if (hasWrites) {
       await batch.commit();
     }
-
-    // Backfill missing taskFiles individually so >10 MiB cumulative files never fail the core batch
-    if (wsTasksSnap.exists()) {
-      const taskList = Array.isArray(wsTasksSnap.data().tasks)
-        ? (wsTasksSnap.data().tasks as Task[])
-        : [];
-      const fileIds = [
-        ...new Set(taskList.map((t) => t.vbGiaoFile?.id).filter((id): id is string => Boolean(id))),
-      ];
-      for (const fileId of fileIds) {
-        try {
-          const mirrorFileRef = doc(db, 'viewerSpaces', viewerKey, 'taskFiles', fileId);
-          const mirrorSnap = await getDoc(mirrorFileRef);
-          if (!mirrorSnap.exists()) {
-            const origSnap = await getDoc(doc(db, 'taskFiles', fileId));
-            if (origSnap.exists()) {
-              const fd = origSnap.data();
-              const mirrorPayload: Record<string, unknown> = {
-                fileId,
-                name: String(fd.name || 'van-ban-giao').slice(0, 240),
-                mimeType: String(fd.mimeType || 'application/octet-stream').slice(0, 160),
-                size: Number(fd.size || 1),
-                dataBase64: String(fd.dataBase64 || ''),
-                createdByUid: adminUid,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              };
-              if (typeof fd.taskId === 'string' && fd.taskId) {
-                mirrorPayload.taskId = fd.taskId.slice(0, 128);
-              }
-              await setDoc(mirrorFileRef, mirrorPayload);
-            }
-          }
-        } catch (fileErr) {
-          console.warn('Viewer mirror taskFile sync skipped:', fileId, fileErr);
-        }
-      }
-    }
   } catch (err) {
     console.warn('Viewer mirror sync warning:', err);
   }
@@ -2224,7 +2186,10 @@ export async function deleteFirestoreAccount(
   }
 }
 
-export const MAX_TASK_FILE_BYTES = 700 * 1024; // 700 KB raw (~933 KB base64, safe under Firestore 1 MiB limit)
+export const MAX_TASK_FILE_BYTES = 700 * 1024; // Ngưỡng lưu gọn trong 1 tài liệu Firestore; tệp lớn hơn tự động chia gói không giới hạn
+const TASK_FILE_CHUNK_BYTES = 540 * 1024; // 552,960 bytes (chia hết cho 3 -> base64 không bị đệm giữa các gói, ~737 KB < 1 MiB)
+const TASK_FILE_CHUNKS_PER_BATCH = 6; // ~4.4 MB/batch < 10 MiB giới hạn batch Firestore
+const TASK_FILE_MAX_CHUNKS = 20000;
 
 export interface TaskAssignmentFileData extends TaskAssignmentFileMeta {
   dataBase64: string;
@@ -2232,6 +2197,15 @@ export interface TaskAssignmentFileData extends TaskAssignmentFileMeta {
 }
 
 const taskFileCache = new Map<string, TaskAssignmentFileData>();
+
+function setCachedTaskFile(fileId: string, record: TaskAssignmentFileData): void {
+  if (record.size > 25 * 1024 * 1024) return;
+  if (taskFileCache.size >= 8) {
+    const oldestKey = taskFileCache.keys().next().value;
+    if (oldestKey) taskFileCache.delete(oldestKey);
+  }
+  taskFileCache.set(fileId, record);
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   const chunkSize = 0x8000;
@@ -2252,6 +2226,10 @@ export function inferTaskFileMime(file: File): string {
     return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
   }
   if (ext === 'doc') return 'application/msword';
+  if (ext === 'xlsx') {
+    return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  }
+  if (ext === 'csv') return 'text/csv';
   if (ext === 'png') return 'image/png';
   if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
   if (ext === 'webp') return 'image/webp';
@@ -2269,81 +2247,169 @@ export function formatFileSize(bytes: number): string {
 export async function uploadTaskAssignmentFile(
   writerInput: TaskWriterContext | string,
   file: File,
-  taskId?: string
+  taskId?: string,
+  onProgress?: (percent: number) => void
 ): Promise<TaskAssignmentFileMeta> {
   const writer = normalizeTaskWriter(writerInput);
   if (!file || file.size <= 0) {
     throw new Error('Tệp văn bản giao nhiệm vụ trống hoặc không hợp lệ.');
   }
-  if (file.size > MAX_TASK_FILE_BYTES) {
-    throw new Error(
-      `Tệp "${file.name}" (${formatFileSize(file.size)}) vượt quá giới hạn 700 KB để lưu trực tiếp trên Firebase. Vui lòng nén nhẹ tệp PDF/ảnh hoặc tách trang văn bản giao.`
-    );
-  }
 
   const buf = await file.arrayBuffer();
   const bytes = new Uint8Array(buf);
-  const dataBase64 = bytesToBase64(bytes);
-  if (!dataBase64 || dataBase64.length > 1000000) {
-    throw new Error('Dung lượng mã hóa của tệp vượt quá giới hạn cho phép của Firebase.');
-  }
-
+  const size = bytes.byteLength;
   const fileId = `tf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const name = file.name.trim().slice(0, 240) || 'van-ban-giao';
   const mimeType = inferTaskFileMime(file);
-  const size = bytes.byteLength;
   const uploadedAt = new Date().toISOString();
   const path = `taskFiles/${fileId}`;
 
   try {
-    const batch = writeBatch(db);
-    let viewerKey: string | null = writer.viewerKey || null;
     let actorRefId = writer.uid;
+    let proofIdToWrite: string | null = null;
 
     if (writer.authMethod === 'phone') {
-      if (!writer.editorKey || !viewerKey) {
+      if (!writer.editorKey || !writer.viewerKey) {
         throw new Error('Số điện thoại này chưa được phân quyền nhập nhiệm vụ.');
       }
-      const proofId = generateProofId();
-      actorRefId = proofId;
-      batch.set(doc(db, 'editorSpaces', writer.editorKey, 'activity', proofId), {
-        proofId,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      viewerKey = await getOrEnsureViewerKey(writer.uid);
+      proofIdToWrite = generateProofId();
+      actorRefId = proofIdToWrite;
     }
 
-    const payload: Record<string, unknown> = {
+    if (size <= MAX_TASK_FILE_BYTES) {
+      const dataBase64 = bytesToBase64(bytes);
+      if (!dataBase64 || dataBase64.length > 1000000) {
+        throw new Error('Dung lượng mã hóa của tệp vượt quá giới hạn 1 tài liệu Firestore.');
+      }
+
+      const batch = writeBatch(db);
+      if (proofIdToWrite && writer.editorKey) {
+        batch.set(doc(db, 'editorSpaces', writer.editorKey, 'activity', proofIdToWrite), {
+          proofId: proofIdToWrite,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      const payload: Record<string, unknown> = {
+        fileId,
+        name,
+        mimeType,
+        size,
+        dataBase64,
+        createdByUid: actorRefId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (taskId) {
+        payload.taskId = taskId.slice(0, 128);
+      }
+
+      batch.set(doc(db, 'taskFiles', fileId), payload);
+      await batch.commit();
+      onProgress?.(100);
+
+      setCachedTaskFile(fileId, {
+        id: fileId,
+        name,
+        mimeType,
+        size,
+        uploadedAt,
+        dataBase64,
+        taskId,
+      });
+
+      return {
+        id: fileId,
+        name,
+        mimeType,
+        size,
+        uploadedAt,
+      };
+    }
+
+    // Large file: split into ~540 KB chunks in /taskFiles/{fileId}/chunks/{cN}
+    const chunkCount = Math.ceil(size / TASK_FILE_CHUNK_BYTES);
+    if (chunkCount > TASK_FILE_MAX_CHUNKS) {
+      throw new Error('Tệp quá lớn vượt quá khả năng xử lý của trình duyệt.');
+    }
+
+    const base64Chunks: string[] = [];
+    const firstBatchEnd = Math.min(chunkCount, TASK_FILE_CHUNKS_PER_BATCH);
+
+    const firstBatch = writeBatch(db);
+    if (proofIdToWrite && writer.editorKey) {
+      firstBatch.set(doc(db, 'editorSpaces', writer.editorKey, 'activity', proofIdToWrite), {
+        proofId: proofIdToWrite,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const manifestPayload: Record<string, unknown> = {
       fileId,
       name,
       mimeType,
       size,
-      dataBase64,
+      dataBase64: '',
+      chunkCount,
       createdByUid: actorRefId,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
     if (taskId) {
-      payload.taskId = taskId.slice(0, 128);
+      manifestPayload.taskId = taskId.slice(0, 128);
+    }
+    firstBatch.set(doc(db, 'taskFiles', fileId), manifestPayload);
+
+    for (let i = 0; i < firstBatchEnd; i++) {
+      const start = i * TASK_FILE_CHUNK_BYTES;
+      const end = Math.min(size, start + TASK_FILE_CHUNK_BYTES);
+      const chunkBase64 = bytesToBase64(bytes.subarray(start, end));
+      base64Chunks.push(chunkBase64);
+      const chunkId = `c${i}`;
+      firstBatch.set(doc(db, 'taskFiles', fileId, 'chunks', chunkId), {
+        fileId,
+        chunkId,
+        index: i,
+        dataBase64: chunkBase64,
+        createdByUid: actorRefId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await firstBatch.commit();
+    onProgress?.(Math.round((firstBatchEnd / chunkCount) * 100));
+
+    for (let batchStart = firstBatchEnd; batchStart < chunkCount; batchStart += TASK_FILE_CHUNKS_PER_BATCH) {
+      const batchEnd = Math.min(chunkCount, batchStart + TASK_FILE_CHUNKS_PER_BATCH);
+      const chunkBatch = writeBatch(db);
+      for (let i = batchStart; i < batchEnd; i++) {
+        const start = i * TASK_FILE_CHUNK_BYTES;
+        const end = Math.min(size, start + TASK_FILE_CHUNK_BYTES);
+        const chunkBase64 = bytesToBase64(bytes.subarray(start, end));
+        base64Chunks.push(chunkBase64);
+        const chunkId = `c${i}`;
+        chunkBatch.set(doc(db, 'taskFiles', fileId, 'chunks', chunkId), {
+          fileId,
+          chunkId,
+          index: i,
+          dataBase64: chunkBase64,
+          createdByUid: actorRefId,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await chunkBatch.commit();
+      onProgress?.(Math.round((batchEnd / chunkCount) * 100));
     }
 
-    batch.set(doc(db, 'taskFiles', fileId), payload);
-    if (viewerKey) {
-      batch.set(doc(db, 'viewerSpaces', viewerKey, 'taskFiles', fileId), payload);
-    }
-    await batch.commit();
-
-    const record: TaskAssignmentFileData = {
+    setCachedTaskFile(fileId, {
       id: fileId,
       name,
       mimeType,
       size,
       uploadedAt,
-      dataBase64,
+      dataBase64: base64Chunks.join(''),
       taskId,
-    };
-    taskFileCache.set(fileId, record);
+    });
 
     return {
       id: fileId,
@@ -2362,39 +2428,88 @@ export async function uploadTaskAssignmentFile(
 
 export async function getTaskAssignmentFile(
   meta: TaskAssignmentFileMeta,
-  viewerKey?: string
+  viewerKey?: string,
+  onProgress?: (percent: number) => void
 ): Promise<TaskAssignmentFileData> {
   const cached = taskFileCache.get(meta.id);
-  if (cached) return cached;
+  if (cached) {
+    onProgress?.(100);
+    return cached;
+  }
 
-  const docRef = viewerKey
-    ? doc(db, 'viewerSpaces', viewerKey, 'taskFiles', meta.id)
-    : doc(db, 'taskFiles', meta.id);
-  const path = viewerKey
-    ? `viewerSpaces/${viewerKey}/taskFiles/${meta.id}`
-    : `taskFiles/${meta.id}`;
+  const primaryRef = doc(db, 'taskFiles', meta.id);
+  const primaryPath = `taskFiles/${meta.id}`;
   try {
-    const snap = await getDoc(docRef);
+    let snap = await getDoc(primaryRef);
+    let resolvedFileRoot: 'primary' | 'mirror' = 'primary';
+
+    if (!snap.exists() && viewerKey) {
+      const mirrorSnap = await getDoc(doc(db, 'viewerSpaces', viewerKey, 'taskFiles', meta.id));
+      if (mirrorSnap.exists()) {
+        snap = mirrorSnap;
+        resolvedFileRoot = 'mirror';
+      }
+    }
+
     if (!snap.exists()) {
       throw new Error(`Không tìm thấy tệp "${meta.name}" trên kho lưu trữ Firebase.`);
     }
+
     const d = snap.data();
+    const chunkCount =
+      typeof d.chunkCount === 'number' && Number.isFinite(d.chunkCount) && d.chunkCount > 0
+        ? Math.floor(d.chunkCount)
+        : 0;
+
+    let dataBase64 = String(d.dataBase64 || '');
+    if (chunkCount > 0) {
+      const parts: string[] = new Array<string>(chunkCount);
+      const parallelWindow = 6;
+      for (let start = 0; start < chunkCount; start += parallelWindow) {
+        const end = Math.min(chunkCount, start + parallelWindow);
+        const batchIndices: number[] = [];
+        for (let i = start; i < end; i++) batchIndices.push(i);
+        const chunkSnaps = await Promise.all(
+          batchIndices.map((idx) =>
+            resolvedFileRoot === 'mirror' && viewerKey
+              ? getDoc(doc(db, 'viewerSpaces', viewerKey, 'taskFiles', meta.id, 'chunks', `c${idx}`))
+              : getDoc(doc(db, 'taskFiles', meta.id, 'chunks', `c${idx}`))
+          )
+        );
+        for (let j = 0; j < batchIndices.length; j++) {
+          const idx = batchIndices[j];
+          const cSnap = chunkSnaps[j];
+          if (!cSnap.exists()) {
+            throw new Error(`Thiếu gói dữ liệu #${idx + 1} của tệp "${meta.name}" trên Firebase.`);
+          }
+          parts[idx] = String(cSnap.data().dataBase64 || '');
+        }
+        onProgress?.(Math.round((end / chunkCount) * 100));
+      }
+      dataBase64 = parts.join('');
+    } else {
+      onProgress?.(100);
+    }
+
     const record: TaskAssignmentFileData = {
       id: String(d.fileId || meta.id),
       name: String(d.name || meta.name),
       mimeType: String(d.mimeType || meta.mimeType),
       size: Number(d.size || meta.size || 0),
       uploadedAt: tsToIso(d.updatedAt || d.createdAt || meta.uploadedAt),
-      dataBase64: String(d.dataBase64 || ''),
+      dataBase64,
       taskId: typeof d.taskId === 'string' ? d.taskId : undefined,
     };
-    taskFileCache.set(meta.id, record);
+    setCachedTaskFile(meta.id, record);
     return record;
   } catch (err) {
-    if (err instanceof Error && err.message.includes('Không tìm thấy tệp')) {
+    if (
+      err instanceof Error &&
+      (err.message.includes('Không tìm thấy tệp') || err.message.includes('Thiếu gói dữ liệu'))
+    ) {
       throw err;
     }
-    handleFirestoreError(err, OperationType.GET, path);
+    handleFirestoreError(err, OperationType.GET, primaryPath);
   }
 }
 
@@ -2402,7 +2517,27 @@ export async function deleteTaskAssignmentFile(fileId: string): Promise<void> {
   if (!fileId) return;
   taskFileCache.delete(fileId);
   try {
-    await deleteDoc(doc(db, 'taskFiles', fileId));
+    const ref = doc(db, 'taskFiles', fileId);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const d = snap.data();
+      const chunkCount =
+        typeof d.chunkCount === 'number' && Number.isFinite(d.chunkCount) && d.chunkCount > 0
+          ? Math.floor(d.chunkCount)
+          : 0;
+      if (chunkCount > 0) {
+        const parallelWindow = 10;
+        for (let start = 0; start < chunkCount; start += parallelWindow) {
+          const end = Math.min(chunkCount, start + parallelWindow);
+          const promises: Promise<void>[] = [];
+          for (let i = start; i < end; i++) {
+            promises.push(deleteDoc(doc(db, 'taskFiles', fileId, 'chunks', `c${i}`)));
+          }
+          await Promise.all(promises);
+        }
+      }
+      await deleteDoc(ref);
+    }
     if (cachedViewerKey) {
       await deleteDoc(doc(db, 'viewerSpaces', cachedViewerKey, 'taskFiles', fileId));
     }
@@ -2410,4 +2545,5 @@ export async function deleteTaskAssignmentFile(fileId: string): Promise<void> {
     // non-fatal cleanup error
   }
 }
+
 

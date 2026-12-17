@@ -301,6 +301,16 @@ export async function analyzeDriveFileWithAI(options: {
     error?: string;
   };
   if (!apiRes.ok) {
+    if (
+      apiRes.status === 429 ||
+      apiRes.status === 503 ||
+      apiRes.status === 502 ||
+      apiRes.status === 504 ||
+      apiRes.status === 403
+    ) {
+      const fallback = localFallbackIfTextAvailable();
+      if (fallback) return fallback;
+    }
     throw new Error(data.error || `Lỗi phân tích tài liệu (${apiRes.status}).`);
   }
 

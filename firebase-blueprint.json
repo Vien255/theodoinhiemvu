@@ -334,12 +334,16 @@
         },
         "size": {
           "type": "integer",
-          "description": "Original byte size (max 700 KB)"
+          "description": "Original byte size (supports inline small files and chunked large files)"
         },
         "dataBase64": {
           "type": "string",
-          "description": "Base64-encoded file payload",
+          "description": "Base64-encoded file payload for small inline files, or empty string when chunked",
           "maxLength": 1000000
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Number of chunks in /taskFiles/{fileId}/chunks when file exceeds inline size (0 or omitted when inline)"
         },
         "taskId": {
           "type": "string",
@@ -348,7 +352,7 @@
         },
         "createdByUid": {
           "type": "string",
-          "description": "Admin UID who uploaded the file",
+          "description": "Admin UID or editor proof ID who uploaded the file",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
@@ -364,6 +368,52 @@
         }
       },
       "required": ["fileId", "name", "mimeType", "size", "dataBase64", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "TaskAssignmentFileChunkDoc": {
+      "title": "TaskAssignmentFileChunkDoc",
+      "description": "Chunk payload belonging to a large file in /taskFiles/{fileId}/chunks/{chunkId}.",
+      "type": "object",
+      "properties": {
+        "fileId": {
+          "type": "string",
+          "description": "Parent file ID matching /taskFiles/{fileId}",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkId": {
+          "type": "string",
+          "description": "Chunk document ID (e.g. c0, c1, ...)",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "index": {
+          "type": "integer",
+          "description": "Zero-based sequential chunk index"
+        },
+        "dataBase64": {
+          "type": "string",
+          "description": "Base64-encoded chunk bytes (~540 KB raw)",
+          "minLength": 1,
+          "maxLength": 800000
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "Creator UID or phone-editor proof ID matching parent file",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when chunk was created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when chunk was updated"
+        }
+      },
+      "required": ["fileId", "chunkId", "index", "dataBase64", "createdByUid", "createdAt", "updatedAt"]
     },
     "WorkspaceViewerConfigDoc": {
       "title": "WorkspaceViewerConfigDoc",
@@ -601,7 +651,11 @@
     },
     "/taskFiles/{fileId}": {
       "schema": { "$ref": "#/entities/TaskAssignmentFileDoc" },
-      "description": "Uploaded assignment document files attached to individual tasks (public get by ID; verified Gmail admin/editor writes)"
+      "description": "Uploaded assignment or evidence document files (public get by ID; verified Gmail admin/editor or phone editor writes)"
+    },
+    "/taskFiles/{fileId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/TaskAssignmentFileChunkDoc" },
+      "description": "Ordered base64 chunks for large files exceeding Firestore 1 MiB single-document limit"
     },
     "/test/connection": {
       "schema": { "$ref": "#/entities/ConnectionCheck" },

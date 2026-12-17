@@ -1936,7 +1936,29 @@ export default function App() {
   const handleUpdateTask = useCallback(
     (updated: Task) => {
       if (!canEditTasks) return;
+      const prevTask = tasksRef.current.find((t) => t.id === updated.id);
       const nextTasks = tasksRef.current.map((t) => (t.id === updated.id ? chuanNgayNV(updated) : t));
+      if (prevTask) {
+        const activeFileIds = new Set<string>();
+        for (const t of nextTasks) {
+          if (t.vbGiaoFile?.id) activeFileIds.add(t.vbGiaoFile.id);
+          if (t.minhChungFile?.id) activeFileIds.add(t.minhChungFile.id);
+        }
+        if (
+          prevTask.vbGiaoFile?.id &&
+          prevTask.vbGiaoFile.id !== updated.vbGiaoFile?.id &&
+          !activeFileIds.has(prevTask.vbGiaoFile.id)
+        ) {
+          void deleteTaskAssignmentFile(prevTask.vbGiaoFile.id);
+        }
+        if (
+          prevTask.minhChungFile?.id &&
+          prevTask.minhChungFile.id !== updated.minhChungFile?.id &&
+          !activeFileIds.has(prevTask.minhChungFile.id)
+        ) {
+          void deleteTaskAssignmentFile(prevTask.minhChungFile.id);
+        }
+      }
       persistTasks(nextTasks);
       notify(`Đã cập nhật nhiệm vụ ${updated.ma}.`);
     },
@@ -1988,11 +2010,16 @@ export default function App() {
       if (viewingDocTaskId && idSet.has(viewingDocTaskId)) {
         setViewingDocTaskId(null);
       }
+      const activeFileIds = new Set<string>();
+      for (const t of nextTasks) {
+        if (t.vbGiaoFile?.id) activeFileIds.add(t.vbGiaoFile.id);
+        if (t.minhChungFile?.id) activeFileIds.add(t.minhChungFile.id);
+      }
       for (const rem of removed) {
-        if (rem.vbGiaoFile?.id) {
+        if (rem.vbGiaoFile?.id && !activeFileIds.has(rem.vbGiaoFile.id)) {
           void deleteTaskAssignmentFile(rem.vbGiaoFile.id);
         }
-        if (rem.minhChungFile?.id) {
+        if (rem.minhChungFile?.id && !activeFileIds.has(rem.minhChungFile.id)) {
           void deleteTaskAssignmentFile(rem.minhChungFile.id);
         }
       }
